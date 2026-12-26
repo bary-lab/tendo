@@ -87,3 +87,9 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Concise declarative `.tendo` language supporting `rig`, `bone`, `slot` (auto-CDT + auto-geodesic skinning), `ik`, `fabrik`, `transform`, `physics`, `anim`, and `key` (with `ease`/`snappy`/`stepped`/custom Bézier curves and blendshapes) in ~15 readable lines.
   - `compile_dsl` compiles AST + layered PNG folder or PSD directly into a ready-to-render/export `(RigAsset, TextureAtlas)`.
 - Tests: 27/27 passing, 0 warnings, clippy clean.
+
+## v0.13.0 — Automated Animation QA & Self-Healing (`eval --autofix`)
+- Implemented `src/eval.rs`:
+  - Detects all 6 production anomalies: mesh triangle inversion/hull self-intersection, skinning tear/pinch & unnormalized weights, extreme bone hyper-stretch, loop seam jumps, atlas overlap/UV out-of-bounds, and under-damped physics instability.
+  - `evaluate_and_autofix` deterministically repairs UVs, re-normalizes & Laplacian-smooths weights, upgrades LBS -> DQS on collapsing joints, clamps hyper-stretched scale keyframes, stitches loop seams, and stabilizes physics damping, then re-evaluates to verify score = 100.
+- Tests: 28/28 passing, 0 warnings, clippy clean.
