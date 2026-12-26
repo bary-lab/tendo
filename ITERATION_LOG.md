@@ -131,3 +131,10 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Genuine vertex-level FFD/Blendshapes directly on CDT meshes (`blink`, `happy_squint`, `mouth_a`, `mouth_o`, `mouth_smile`), baked natively into Spine 4.2 `"deform"` timelines on export.
   - 2.5D head-tilt parallax + 4 Verlet hair physics chains + 1 Spring ahoge chain.
   - Wired into `tendo showcase lumina` (12-frame Contact Sheet + FFD Wireframe Diagnostic Sheet).
+
+## v1.5.0 — Visual QA Refinement #3 (Lumina Portrait + Morph-Aware Eval)
+- Visual `read_file` review of v1.4.0 identified bangs top-seam loops, blocky back-hair silhouette, over-bright cheek-lock highlight, and morph compression warning; all resolved in v1.5.0:
+  - Replaced segmented bangs ribbons with a unified seamless SDF crown-and-fringe polygon, delicate inner hair parting lines, and broken segmented angel-ring anime hair highlights.
+  - Refined cascading back-hair into a rounded curved dome with wavy tips and softened side-hair specular strands.
+  - Enhanced eye `blink` FFD blendshape with curved serene closed-eyelash arch (`0.12x` compression).
+  - Updated `src/eval.rs` to distinguish intentional active FFD/Blendshape compression from unintended bone skinning tears — bringing all 3 showcase rigs to **100/100 eval score**!

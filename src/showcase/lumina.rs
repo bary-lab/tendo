@@ -207,43 +207,48 @@ fn synthesize_lumina_layers() -> Vec<LayerImage> {
         c1: Color::from_rgba8(178, 112, 212, 255),
     };
 
-    // 1. Long cascading anime back hair (behind shoulders & neck)
+    // 1. Lush curved cascading anime back hair (smooth curved dome + flowing wavy tips)
     let mut hair_back_cv = VectorCanvas::new(CANVAS, CANVAS);
     let back_mass = vec![
-        w2c(-86.0, 118.0),
-        w2c(-38.0, 156.0),
-        w2c(38.0, 156.0),
-        w2c(86.0, 118.0),
-        w2c(114.0, 22.0),
-        w2c(126.0, -118.0),
-        w2c(82.0, -164.0),
-        w2c(36.0, -148.0),
-        w2c(0.0, -168.0),
-        w2c(-36.0, -148.0),
-        w2c(-82.0, -164.0),
-        w2c(-126.0, -118.0),
-        w2c(-114.0, 22.0),
+        w2c(-76.0, 122.0),
+        w2c(-46.0, 152.0),
+        w2c(0.0, 162.0),
+        w2c(46.0, 152.0),
+        w2c(76.0, 122.0),
+        w2c(104.0, 62.0),
+        w2c(118.0, -32.0),
+        w2c(122.0, -124.0),
+        w2c(86.0, -162.0),
+        w2c(52.0, -142.0),
+        w2c(26.0, -168.0),
+        w2c(0.0, -148.0),
+        w2c(-26.0, -168.0),
+        w2c(-52.0, -142.0),
+        w2c(-86.0, -162.0),
+        w2c(-122.0, -124.0),
+        w2c(-118.0, -32.0),
+        w2c(-104.0, 62.0),
     ];
-    hair_back_cv.polygon(&back_mass, 12.0, Some(&hair_grad_v), Some(ink), false);
-    // Clipped sakura-violet lower gradient glow on hair tips
+    hair_back_cv.polygon(&back_mass, 14.0, Some(&hair_grad_v), Some(ink), false);
+    // Clipped sakura-violet ombré glow on lower hair tips
     hair_back_cv.ellipse_clipped(
-        w2c(0.0, -130.0),
-        130.0,
-        70.0,
+        w2c(0.0, -135.0),
+        132.0,
+        74.0,
         0.0,
         &Brush::RadialGradient {
-            center: w2c(0.0, -145.0),
-            radius: 135.0,
-            inner: Color::from_rgba8(220, 130, 240, 160),
+            center: w2c(0.0, -150.0),
+            radius: 138.0,
+            inner: Color::from_rgba8(230, 138, 248, 175),
             outer: Color::from_rgba8(90, 60, 160, 0),
         },
         false,
     );
-    // Subtle dark shadow behind neck
+    // Soft ambient shadow behind neck & shoulders
     hair_back_cv.ellipse_clipped(
-        w2c(0.0, -52.0),
-        68.0,
-        55.0,
+        w2c(0.0, -68.0),
+        74.0,
+        58.0,
         0.0,
         &Brush::Solid(Color::from_rgba8(28, 20, 62, 165)),
         false,
@@ -487,32 +492,32 @@ fn synthesize_lumina_layers() -> Vec<LayerImage> {
         None,
     );
 
-    // 9 & 10. Face-framing Left & Right Cheek Hair Locks (Verlet physics chains!)
+    // 9 & 10. Face-framing Left & Right Cheek Hair Locks (Verlet physics chains, hand-painted sheen!)
     let build_side_lock = |side: f32| -> VectorCanvas {
         let mut cv = VectorCanvas::new(CANVAS, CANVAS);
         let lock = sample_smooth_ribbon(
             &[
-                (w2c(side * 66.0, 96.0), 18.0),
-                (w2c(side * 82.0, 32.0), 17.0),
-                (w2c(side * 84.0, -40.0), 13.5),
-                (w2c(side * 72.0, -104.0), 7.5),
-                (w2c(side * 60.0, -142.0), 1.8),
+                (w2c(side * 66.0, 102.0), 15.0),
+                (w2c(side * 82.0, 36.0), 16.5),
+                (w2c(side * 84.0, -38.0), 13.0),
+                (w2c(side * 72.0, -104.0), 7.2),
+                (w2c(side * 60.0, -144.0), 1.6),
             ],
             8,
         );
         cv.tapered_ribbon(&lock, Some(&hair_tip_grad), Some(ink), false, false);
-        // Inner soft lavender strand highlight
+        // Subtle translucent specular sheen (refined width & alpha)
         let shine = sample_smooth_ribbon(
             &[
-                (w2c(side * 74.0, 60.0), 3.6),
-                (w2c(side * 82.0, 10.0), 4.0),
-                (w2c(side * 78.0, -48.0), 2.4),
+                (w2c(side * 76.0, 54.0), 1.8),
+                (w2c(side * 84.0, 12.0), 2.4),
+                (w2c(side * 80.0, -38.0), 1.4),
             ],
             6,
         );
         cv.tapered_ribbon(
             &shine,
-            Some(&Brush::Solid(Color::from_rgba8(215, 185, 255, 130))),
+            Some(&Brush::Solid(Color::from_rgba8(230, 205, 255, 85))),
             None,
             true,
             true,
@@ -522,63 +527,87 @@ fn synthesize_lumina_layers() -> Vec<LayerImage> {
     let side_hair_l = build_side_lock(-1.0);
     let side_hair_r = build_side_lock(1.0);
 
-    // 11. Forehead Anime Bangs + Angel-Ring Halo Highlight + Twin Cyan Hairpins!
+    // 11. Unified Seamless Forehead Anime Bangs + Segmented Angel-Ring Highlight + Cyber Hairpin!
     let mut bangs_cv = VectorCanvas::new(CANVAS, CANVAS);
-    // Crown dome
-    let crown_poly = vec![
-        w2c(-82.0, 76.0),
-        w2c(-70.0, 128.0),
-        w2c(-28.0, 156.0),
-        w2c(28.0, 156.0),
-        w2c(70.0, 128.0),
-        w2c(82.0, 76.0),
-        w2c(54.0, 72.0),
-        w2c(0.0, 82.0),
-        w2c(-54.0, 72.0),
+    // Unified crown + parted fringe silhouette as ONE seamless SDF polygon (zero sausage top seams!)
+    let bangs_unified = vec![
+        w2c(-82.0, 66.0),
+        w2c(-76.0, 114.0),
+        w2c(-46.0, 146.0),
+        w2c(0.0, 158.0),
+        w2c(46.0, 146.0),
+        w2c(76.0, 114.0),
+        w2c(82.0, 66.0),
+        w2c(66.0, 38.0),
+        w2c(52.0, 74.0),
+        w2c(34.0, 40.0),
+        w2c(16.0, 76.0),
+        w2c(-2.0, 44.0),
+        w2c(-18.0, 78.0),
+        w2c(-38.0, 40.0),
+        w2c(-54.0, 74.0),
+        w2c(-68.0, 42.0),
     ];
-    bangs_cv.polygon(&crown_poly, 8.0, Some(&hair_grad_v), Some(ink), false);
-    // 5 sweeping tapered anime bang strands parting naturally across forehead
-    let bang_specs: &[&[(f32, f32, f32)]] = &[
-        &[(-62.0, 108.0, 14.0), (-64.0, 68.0, 10.5), (-52.0, 38.0, 1.8)],
-        &[(-34.0, 118.0, 14.5), (-32.0, 76.0, 9.5), (-22.0, 44.0, 1.6)],
-        &[(0.0, 124.0, 15.0), (2.0, 82.0, 9.8), (-4.0, 46.0, 1.5)],
-        &[(34.0, 118.0, 14.5), (36.0, 74.0, 9.5), (26.0, 42.0, 1.6)],
-        &[(62.0, 108.0, 14.0), (66.0, 68.0, 10.5), (54.0, 36.0, 1.8)],
-    ];
-    for strand in bang_specs {
-        let pts: Vec<(Vec2, f32)> = strand.iter().map(|&(x, y, r)| (w2c(x, y), r)).collect();
-        let rib = sample_smooth_ribbon(&pts, 6);
-        bangs_cv.tapered_ribbon(&rib, Some(&hair_grad_v), Some(soft_ink), false, false);
+    bangs_cv.polygon(&bangs_unified, 3.0, Some(&hair_grad_v), Some(ink), false);
+    // Clipped subtle lower fringe ombré & inner strand depth shadows (no hard top loops!)
+    bangs_cv.ellipse_clipped(
+        w2c(0.0, 46.0),
+        88.0,
+        36.0,
+        0.0,
+        &Brush::RadialGradient {
+            center: w2c(0.0, 38.0),
+            radius: 90.0,
+            inner: Color::from_rgba8(195, 132, 235, 95),
+            outer: Color::from_rgba8(85, 65, 150, 0),
+        },
+        false,
+    );
+    // Delicate inner hair parting lines (tapered softly from mid-fringe upward)
+    for &(x0, y0, x1, y1) in &[
+        (-52.0, 74.0, -44.0, 114.0),
+        (-18.0, 78.0, -14.0, 118.0),
+        (16.0, 76.0, 14.0, 118.0),
+        (52.0, 74.0, 44.0, 114.0),
+    ] {
+        bangs_cv.tapered_capsule(
+            w2c(x0, y0),
+            w2c(x1, y1),
+            1.3,
+            0.5,
+            Some(&Brush::Solid(Color::from_rgba8(52, 34, 86, 175))),
+            None,
+        );
     }
-    // Signature anime horizontal hair-halo gleam!
-    let halo = sample_smooth_ribbon(
-        &[
-            (w2c(-48.0, 98.0), 3.0),
-            (w2c(-18.0, 106.0), 5.0),
-            (w2c(18.0, 106.0), 5.0),
-            (w2c(48.0, 98.0), 3.0),
-        ],
-        6,
-    );
-    bangs_cv.tapered_ribbon(
-        &halo,
-        Some(&Brush::Solid(Color::from_rgba8(225, 210, 255, 165))),
-        None,
-        true,
-        true,
-    );
-    // Cute glowing cyan cyber-X hairpin on right temple!
+    // Segmented anime angel-ring hair highlights (delicate broken arcs, not one solid bar!)
+    let halo_segs: &[&[(f32, f32, f32)]] = &[
+        &[(-52.0, 94.0, 1.8), (-36.0, 102.0, 3.8), (-22.0, 104.0, 2.2)],
+        &[(-12.0, 106.0, 2.4), (0.0, 108.0, 4.4), (12.0, 106.0, 2.4)],
+        &[(22.0, 104.0, 2.2), (36.0, 102.0, 3.8), (52.0, 94.0, 1.8)],
+    ];
+    for seg in halo_segs {
+        let pts: Vec<(Vec2, f32)> = seg.iter().map(|&(x, y, r)| (w2c(x, y), r)).collect();
+        let rib = sample_smooth_ribbon(&pts, 5);
+        bangs_cv.tapered_ribbon(
+            &rib,
+            Some(&Brush::Solid(Color::from_rgba8(236, 222, 255, 160))),
+            None,
+            true,
+            true,
+        );
+    }
+    // Cute glowing cyan & sakura cyber-X hairpin on right temple!
     bangs_cv.rounded_box(
-        w2c(48.0, 84.0),
-        Vec2::new(11.0, 3.2),
+        w2c(48.0, 82.0),
+        Vec2::new(11.0, 3.0),
         1.5,
         0.42,
         Some(&Brush::Solid(Color::from_rgba8(85, 248, 255, 255))),
         Some(Stroke::new(1.2, anime_ink())),
     );
     bangs_cv.rounded_box(
-        w2c(48.0, 84.0),
-        Vec2::new(11.0, 3.2),
+        w2c(48.0, 82.0),
+        Vec2::new(11.0, 3.0),
         1.5,
         -0.42,
         Some(&Brush::Solid(Color::from_rgba8(255, 120, 210, 255))),
@@ -622,15 +651,17 @@ fn attach_eye_blendshapes(skel: &mut SkeletonData, slot_name: &str, eye_center: 
     let mut blink_deltas = Vec::with_capacity(mesh.vertices.len());
     let mut happy_deltas = Vec::with_capacity(mesh.vertices.len());
 
-    let closed_y = eye_center.y - 4.0;
+    let closed_y = eye_center.y - 4.5;
     for &v in &mesh.vertices {
+        let dx = (v.x - eye_center.x) / 24.0;
         let dy = v.y - eye_center.y;
-        // Blink: gently pull upper & lower halves toward the closed lash curve (leaving tiny non-zero height so zero triangles invert!)
-        let target_y = closed_y + dy * 0.16;
+        // Graceful closed-eyelash gentle upward smile arch when blinking (0.12x residual thickness)
+        let arch = (1.0 - dx * dx).max(0.0) * 2.2;
+        let target_y = closed_y + arch + dy * 0.12;
         blink_deltas.push(Vec2::new(0.0, target_y - v.y));
 
-        // Happy squint: lift lower eyelid upward into smiling arc!
-        let happy_dy = if dy < 0.0 { -dy * 0.45 } else { -dy * 0.08 };
+        // Happy squint: lift lower eyelid smoothly into joyful crescent!
+        let happy_dy = if dy < 0.0 { -dy * 0.48 } else { -dy * 0.10 };
         happy_deltas.push(Vec2::new(0.0, happy_dy));
     }
 

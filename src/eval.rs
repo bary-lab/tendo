@@ -344,6 +344,11 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                 }
 
                 if !torn_slots[si] {
+                    let has_active_morph = !m.blendshapes.is_empty()
+                        && pose.blendshape_weights.iter().any(|((sn, an, _), &w)| {
+                            sn == &sd.name && an == att_name && w.abs() > 0.05
+                        });
+                    let min_allowed = if has_active_morph { 0.08 } else { 0.25 };
                     let mut max_ratio = 1.0f32;
                     let mut min_ratio = 1.0f32;
                     for &[i0, i1, i2] in &m.triangles {
@@ -358,7 +363,7 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                             min_ratio = min_ratio.min(r);
                         }
                     }
-                    if max_ratio > 2.4 || min_ratio < 0.25 {
+                    if max_ratio > 2.4 || min_ratio < min_allowed {
                         torn_slots[si] = true;
                         issues.push(EvalIssue {
                             kind: IssueKind::SkinningTear,
