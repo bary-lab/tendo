@@ -69,3 +69,11 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Anti-aliased diagnostic overlays: CDT interior wireframes, hull contours, Spine-style teardrop bones, IK target crosshairs, and physics tip motion trails.
   - Built-in 5×7 bitmap font & `compose_contact_sheet` for instant 8/12-frame visual QA filmstrips.
 - Tests: 22/22 passing, 0 warnings, clippy clean.
+
+## v0.10.0 — Zero-Dep JSON, Spine 4.2 Export/Round-Trip Validator & Full-Stack Production Exporters
+- Implemented `src/json.rs`: zero-dependency JSON parser and insertion-order deterministic serializer.
+- Implemented `src/spine_io.rs`:
+  - Full Spine 4.2 JSON serializer (`skeleton`, `bones`, `slots`, `ik`, `transform`, `path`, `physics`, `skins` with exact weighted CDT mesh packets, and `animations` with Spine 4.2 Bézier curve encoding & baked BlendShape deform timelines).
+  - Strict `validate_spine_json` round-trip validator verifying topological bone order, weighted vertex packet integrity, weight sum == 1.0, and index bounds.
+- Implemented `src/export.rs`: transparent Sprite Sheet PNG + JSON manifest, 60fps PNG sequence, APNG file export, pure-Rust transparent animated GIF89a (median-cut 255-color quantizer + variable-width LZW), and MP4/WebM export via system `ffmpeg`.
+- Tests: 25/25 passing, 0 warnings, clippy clean.

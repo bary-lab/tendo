@@ -5,7 +5,9 @@
 pub mod animation;
 pub mod atlas;
 pub mod constraints;
+pub mod export;
 pub mod image;
+pub mod json;
 pub mod math;
 pub mod mesh_gen;
 pub mod physics;
@@ -13,3 +15,4 @@ pub mod psd;
 pub mod renderer;
 pub mod skeleton;
 pub mod skinning;
+pub mod spine_io;
