@@ -6,7 +6,7 @@ use std::collections::BinaryHeap;
 
 use crate::math::{DualQuat2D, Vec2, point_segment_distance};
 use crate::skeleton::{
-    BoneWeight, MeshAttachment, SkeletonData, SkeletonPose, SkinningMode,
+    BoneWeight, ClippingAttachment, MeshAttachment, SkeletonData, SkeletonPose, SkinningMode,
 };
 
 /// Configuration for automatic geodesic + heat-diffusion bone weight binding.
@@ -289,6 +289,100 @@ pub fn auto_bind_weights(
         }
         mesh.weights.push(influences);
     }
+}
+
+/// Bind every vertex of a `ClippingAttachment` (assumed in bind world space) rigidly to `bone_idx`.
+pub fn bind_clipping_to_bone(
+    skel: &SkeletonData,
+    clip: &mut ClippingAttachment,
+    bone_idx: usize,
+) {
+    let inv = skel.inv_bind_world[bone_idx];
+    clip.weights = clip
+        .vertices
+        .iter()
+        .map(|&p| {
+            vec![BoneWeight {
+                bone_index: bone_idx,
+                bind_local: inv.transform_point(p),
+                weight: 1.0,
+            }]
+        })
+        .collect();
+}
+
+/// Deform a `ClippingAttachment`'s polygon vertices into world space for `pose`,
+/// supporting FFD offsets, BlendShapes (e.g., blinking eye sclera mask), and skeletal weights.
+pub fn deform_clipping_vertices(
+    skel: &SkeletonData,
+    pose: &SkeletonPose,
+    slot_name: &str,
+    slot_bone: usize,
+    clip: &ClippingAttachment,
+) -> Vec<Vec2> {
+    let n = clip.vertices.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut morph_deltas = vec![Vec2::ZERO; n];
+    let mut has_morph = false;
+
+    if let Some(ffd) = pose
+        .ffd_offsets
+        .get(&(slot_name.to_string(), clip.name.clone()))
+    {
+        for (i, d) in ffd.iter().take(n).enumerate() {
+            if d.length_sq() > 1e-10 {
+                morph_deltas[i] += *d;
+                has_morph = true;
+            }
+        }
+    }
+    for shape in &clip.blendshapes {
+        let key = (
+            slot_name.to_string(),
+            clip.name.clone(),
+            shape.name.clone(),
+        );
+        if let Some(&w) = pose.blendshape_weights.get(&key)
+            && w.abs() > 1e-6
+        {
+            has_morph = true;
+            for (i, &d) in shape.deltas.iter().take(n).enumerate() {
+                morph_deltas[i] += d * w;
+            }
+        }
+    }
+
+    if clip.weights.len() != n {
+        let m = pose.bones[slot_bone].world;
+        return clip
+            .vertices
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| m.transform_point(if has_morph { v + morph_deltas[i] } else { v }))
+            .collect();
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (vi, &delta) in morph_deltas.iter().enumerate() {
+        let mut acc = Vec2::ZERO;
+        let mut wsum = 0.0f32;
+        for bw in &clip.weights[vi] {
+            let p_local = if has_morph {
+                skel.inv_bind_world[bw.bone_index].transform_point(clip.vertices[vi] + delta)
+            } else {
+                bw.bind_local
+            };
+            acc += pose.bones[bw.bone_index].world.transform_point(p_local) * bw.weight;
+            wsum += bw.weight;
+        }
+        if wsum > 1e-6 && (wsum - 1.0).abs() > 1e-4 {
+            acc = acc * (1.0 / wsum);
+        }
+        out.push(acc);
+    }
+    out
 }
 
 /// Bind every vertex of `mesh` rigidly (weight 1.0) to a single bone.

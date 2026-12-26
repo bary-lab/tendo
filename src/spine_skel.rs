@@ -27,8 +27,8 @@ use crate::constraints::{
 use crate::math::{Aabb, Color, Vec2};
 use crate::physics::{PhysicsChainData, PhysicsSolver};
 use crate::skeleton::{
-    Attachment, BlendMode, BoneData, BoneWeight, InheritMode, MeshAttachment, PathAttachment,
-    RegionAttachment, SkeletonData, SkinningMode, SlotData,
+    Attachment, BlendMode, BoneData, BoneWeight, ClippingAttachment, InheritMode, MeshAttachment,
+    PathAttachment, RegionAttachment, SkeletonData, SkinningMode, SlotData,
 };
 
 const SPINE_VERSION: &str = "4.2.36";
@@ -37,6 +37,7 @@ const SPINE_VERSION: &str = "4.2.36";
 const ATT_REGION: u8 = 0;
 const ATT_MESH: u8 = 2;
 const ATT_PATH: u8 = 4;
+const ATT_CLIPPING: u8 = 6;
 
 // Timeline type tags
 const SLOT_ATTACHMENT: u8 = 0;
@@ -643,6 +644,29 @@ fn write_attachment(w: &mut SkelWriter, key_name: &str, att: &Attachment) {
                 w.write_f32(l);
             }
         }
+        Attachment::Clipping(c) => {
+            w.write_u8(ATT_CLIPPING);
+            w.write_string_ref(Some(&c.end_slot));
+            w.write_varint(c.vertices.len() as i32, true);
+            let weighted = c.weights.len() == c.vertices.len() && !c.weights.is_empty();
+            w.write_bool(weighted);
+            if weighted {
+                for infs in &c.weights {
+                    w.write_varint(infs.len() as i32, true);
+                    for bw in infs {
+                        w.write_varint(bw.bone_index as i32, true);
+                        w.write_f32(bw.bind_local.x);
+                        w.write_f32(bw.bind_local.y);
+                        w.write_f32(bw.weight);
+                    }
+                }
+            } else {
+                for &v in &c.vertices {
+                    w.write_f32(v.x);
+                    w.write_f32(v.y);
+                }
+            }
+        }
     }
 }
 
@@ -862,8 +886,10 @@ fn write_animation(w: &mut SkelWriter, rig: &RigAsset, clip: &AnimationClip) {
         let Some(si) = skel.find_slot(&sname) else {
             continue;
         };
-        let Some(Attachment::Mesh(mesh)) = skel.default_skin.get(&sname, &aname) else {
-            continue;
+        let (v_count, shapes) = match skel.default_skin.get(&sname, &aname) {
+            Some(Attachment::Mesh(mesh)) => (mesh.vertices.len(), &mesh.blendshapes),
+            Some(Attachment::Clipping(clip)) => (clip.vertices.len(), &clip.blendshapes),
+            _ => continue,
         };
         let group = &bs_groups[&(sname.clone(), aname.clone())];
         let mut times: Vec<f32> = group
@@ -875,10 +901,10 @@ fn write_animation(w: &mut SkelWriter, rig: &RigAsset, clip: &AnimationClip) {
 
         let mut frames = Vec::with_capacity(times.len());
         for &t in &times {
-            let mut sum_deltas = vec![Vec2::ZERO; mesh.vertices.len()];
+            let mut sum_deltas = vec![Vec2::ZERO; v_count];
             for g in group {
                 if let Some(wt) = sample_scalar(&g.frames, t)
-                    && let Some(shape) = mesh.blendshapes.iter().find(|s| s.name == g.shape_name)
+                    && let Some(shape) = shapes.iter().find(|s| s.name == g.shape_name)
                 {
                     for (dst, &d) in sum_deltas.iter_mut().zip(shape.deltas.iter()) {
                         *dst += d * wt;
@@ -1312,6 +1338,47 @@ fn read_attachment(
                 lengths,
             }))
         }
+        ATT_CLIPPING => {
+            let end_slot = r.read_string_ref()?.unwrap_or_default();
+            let v_count = r.read_varint(true)? as usize;
+            let weighted = r.read_bool()?;
+            let mut vertices = Vec::with_capacity(v_count);
+            let mut weights = Vec::new();
+            if weighted {
+                weights.reserve(v_count);
+                for _ in 0..v_count {
+                    let b_cnt = r.read_varint(true)? as usize;
+                    let mut infs = Vec::with_capacity(b_cnt);
+                    let mut bw_v = Vec2::ZERO;
+                    for _ in 0..b_cnt {
+                        let bi = r.read_varint(true)? as usize;
+                        let lp = Vec2::new(r.read_f32()?, r.read_f32()?);
+                        let wt = r.read_f32()?;
+                        if bi < skel.bind_world.len() {
+                            bw_v += skel.bind_world[bi].transform_point(lp) * wt;
+                        }
+                        infs.push(BoneWeight {
+                            bone_index: bi,
+                            bind_local: lp,
+                            weight: wt,
+                        });
+                    }
+                    vertices.push(bw_v);
+                    weights.push(infs);
+                }
+            } else {
+                for _ in 0..v_count {
+                    vertices.push(Vec2::new(r.read_f32()?, r.read_f32()?));
+                }
+            }
+            Ok(Attachment::Clipping(ClippingAttachment {
+                name: key_name.to_string(),
+                end_slot,
+                vertices,
+                weights,
+                blendshapes: Vec::new(),
+            }))
+        }
         other => Err(format!("unsupported attachment tag {other} in .skel")),
     }
 }
@@ -1529,6 +1596,7 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
         let aname = r.read_string_ref()?.ok_or("deform missing attachment")?;
         let v_count = match skel.default_skin.get(&sname, &aname) {
             Some(Attachment::Mesh(m)) => m.vertices.len(),
+            Some(Attachment::Clipping(c)) => c.vertices.len(),
             _ => 0,
         };
         let frame_cnt = r.read_varint(true)? as usize;

@@ -318,11 +318,28 @@ pub struct PathAttachment {
     pub lengths: Vec<f32>,
 }
 
+/// Spine 4.2 / Live2D-class polygon stencil clipping mask attachment.
+/// Clips all slots drawn after this slot up to and including `end_slot`!
+/// Supports optional bone weights and FFD BlendShapes (e.g., animated sclera blink mask).
+#[derive(Debug, Clone)]
+pub struct ClippingAttachment {
+    pub name: String,
+    /// Name of the final slot included in the clipped region (inclusive).
+    pub end_slot: String,
+    /// Polygon vertices in slot-bone local space (if unweighted) or bind world space (if weighted).
+    pub vertices: Vec<Vec2>,
+    /// Optional skeletal weights matching `vertices.len()`.
+    pub weights: Vec<Vec<BoneWeight>>,
+    /// Optional vertex-level FFD BlendShapes (e.g., `blink`, `happy_squint`).
+    pub blendshapes: Vec<BlendShape>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Attachment {
     Region(RegionAttachment),
     Mesh(MeshAttachment),
     Path(PathAttachment),
+    Clipping(ClippingAttachment),
 }
 
 impl Attachment {
@@ -331,6 +348,7 @@ impl Attachment {
             Self::Region(r) => &r.name,
             Self::Mesh(m) => &m.name,
             Self::Path(p) => &p.name,
+            Self::Clipping(c) => &c.name,
         }
     }
 }

@@ -7,7 +7,7 @@ use crate::constraints::ConstraintRig;
 use crate::image::RgbaImage;
 use crate::math::{Affine2D, Color, Vec2};
 use crate::skeleton::{Attachment, BlendMode, RegionAttachment, SkeletonData, SkeletonPose};
-use crate::skinning::deform_mesh_vertices;
+use crate::skinning::{deform_clipping_vertices, deform_mesh_vertices};
 
 /// Soft elliptical ground contact shadow rendered beneath a standing/running character.
 #[derive(Debug, Clone, Copy)]
@@ -274,8 +274,55 @@ impl PremulAtlas {
     }
 }
 
+/// Scanline even-odd rasterization of a screen-space clipping polygon into a 1-byte stencil mask.
+fn rasterize_clip_mask(poly: &[Vec2], w: usize, h: usize, mask: &mut Vec<u8>) {
+    mask.clear();
+    mask.resize(w * h, 0);
+    if poly.len() < 3 || w == 0 || h == 0 {
+        return;
+    }
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &p in poly {
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let y0 = (min_y.floor().max(0.0) as usize).min(h);
+    let y1 = ((max_y.ceil().max(0.0) as usize) + 1).min(h);
+    let mut xs: Vec<f32> = Vec::with_capacity(16);
+    let n = poly.len();
+
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        xs.clear();
+        let mut j = n - 1;
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[j];
+            if (a.y > py) != (b.y > py) {
+                let x_int = a.x + (py - a.y) * (b.x - a.x) / (b.y - a.y);
+                xs.push(x_int);
+            }
+            j = i;
+        }
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        let row = y * w;
+        for pair in xs.chunks_exact(2) {
+            let x_start = (pair[0].floor().max(0.0) as usize).min(w);
+            let x_end = (pair[1].ceil().max(0.0) as usize).min(w);
+            for x in x_start..x_end {
+                mask[row + x] = 1;
+            }
+        }
+    }
+}
+
 /// Rasterize a single textured triangle into `fb` using incremental barycentric edge stepping,
-/// incremental UV stepping, premultiplied bilinear lookup, and crack-free fill rule.
+/// incremental UV stepping, optional stencil clipping mask, premultiplied bilinear lookup,
+/// and crack-free fill rule.
 #[allow(clippy::too_many_arguments)]
 fn rasterize_triangle(
     fb: &mut FbPremul,
@@ -288,6 +335,7 @@ fn rasterize_triangle(
     uv2: Vec2,
     tint: Color,
     mode: BlendMode,
+    stencil: Option<&[u8]>,
 ) {
     let a = p0;
     let mut b = p1;
@@ -353,8 +401,19 @@ fn rasterize_triangle(
         let mut u = row_u;
         let mut v = row_v;
 
+        let row_off = y * fb.w;
         for x in min_x..=max_x {
             if w0 >= eps && w1 >= eps && w2 >= eps {
+                if let Some(mask) = stencil
+                    && mask[row_off + x] == 0
+                {
+                    w0 += dx0;
+                    w1 += dx1;
+                    w2 += dx2;
+                    u += du_dx;
+                    v += dv_dx;
+                    continue;
+                }
                 let mut tex = atlas_img.sample_bilinear(u, v);
                 if tex[3] > 1e-5 {
                     if !is_white_tint {
@@ -458,84 +517,120 @@ fn render_frame_cached(
     let mut debug_meshes: Vec<DebugMesh> = Vec::new();
     let collect_mesh_debug = overlay.is_some_and(|o| o.draw_wireframe || o.draw_hull);
 
+    // Active polygon stencil clipping mask state (Spine 4.2 / Live2D ClippingAttachment)
+    let mut stencil_buf: Vec<u8> = Vec::new();
+    let mut clip_end_slot: Option<String> = None;
+
     for &slot_idx in &pose.draw_order {
         if slot_idx >= skel.slots.len() {
             continue;
         }
         let sd = &skel.slots[slot_idx];
         let sp = &pose.slots[slot_idx];
-        if sp.color.a <= 1e-4 {
-            continue;
-        }
-        let Some(att_name) = sp.attachment.as_deref() else {
-            continue;
-        };
-        let Some(att) = skel.default_skin.get(&sd.name, att_name) else {
-            continue;
-        };
+        let end_this_slot = clip_end_slot.as_deref() == Some(sd.name.as_str());
 
-        match att {
-            Attachment::Region(r) => {
-                let Some(region) = atlas.get_region(&r.region_name) else {
-                    continue;
-                };
-                let corners = region_quad_world(r, pose.bones[sd.bone_index].world);
-                let s: [Vec2; 4] = corners.map(|p| world_to_screen(p, cfg, scale));
-                let uvs = [
-                    region.to_atlas_uv(Vec2::new(0.0, 0.0), aw, ah),
-                    region.to_atlas_uv(Vec2::new(1.0, 0.0), aw, ah),
-                    region.to_atlas_uv(Vec2::new(1.0, 1.0), aw, ah),
-                    region.to_atlas_uv(Vec2::new(0.0, 1.0), aw, ah),
-                ];
-                let tint = sp.color.modulate(r.color);
-                rasterize_triangle(
-                    &mut fb, premul, s[0], s[1], s[2], uvs[0], uvs[1], uvs[2], tint, sd.blend,
-                );
-                rasterize_triangle(
-                    &mut fb, premul, s[0], s[2], s[3], uvs[0], uvs[2], uvs[3], tint, sd.blend,
-                );
-            }
-            Attachment::Mesh(m) => {
-                let Some(region) = atlas.get_region(&m.region_name) else {
-                    continue;
-                };
-                let world_verts = deform_mesh_vertices(skel, pose, &sd.name, sd.bone_index, m);
-                let screen_verts: Vec<Vec2> = world_verts
-                    .iter()
-                    .map(|&p| world_to_screen(p, cfg, scale))
-                    .collect();
-                let atlas_uvs: Vec<Vec2> = m
-                    .uvs
-                    .iter()
-                    .map(|&uv| region.to_atlas_uv(uv, aw, ah))
-                    .collect();
-                let tint = sp.color.modulate(m.color);
-
-                for &[i0, i1, i2] in &m.triangles {
-                    let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
-                    rasterize_triangle(
-                        &mut fb,
-                        premul,
-                        screen_verts[a],
-                        screen_verts[b],
-                        screen_verts[c],
-                        atlas_uvs[a],
-                        atlas_uvs[b],
-                        atlas_uvs[c],
-                        tint,
-                        sd.blend,
-                    );
-                }
-
-                if collect_mesh_debug {
-                    let screen_1x: Vec<Vec2> = world_verts
+        if sp.color.a > 1e-4
+            && let Some(att_name) = sp.attachment.as_deref()
+            && let Some(att) = skel.default_skin.get(&sd.name, att_name)
+        {
+            let active_stencil = clip_end_slot.as_ref().map(|_| stencil_buf.as_slice());
+            match att {
+                Attachment::Clipping(clip) => {
+                    let world_poly =
+                        deform_clipping_vertices(skel, pose, &sd.name, sd.bone_index, clip);
+                    let screen_poly: Vec<Vec2> = world_poly
                         .iter()
-                        .map(|&p| world_to_screen(p, cfg, 1.0))
+                        .map(|&p| world_to_screen(p, cfg, scale))
                         .collect();
-                    debug_meshes.push((screen_1x, m.triangles.clone(), m.hull_len));
+                    rasterize_clip_mask(&screen_poly, fb.w, fb.h, &mut stencil_buf);
+                    clip_end_slot = Some(clip.end_slot.clone());
                 }
+                Attachment::Region(r) => {
+                    if let Some(region) = atlas.get_region(&r.region_name) {
+                        let corners = region_quad_world(r, pose.bones[sd.bone_index].world);
+                        let s: [Vec2; 4] = corners.map(|p| world_to_screen(p, cfg, scale));
+                        let uvs = [
+                            region.to_atlas_uv(Vec2::new(0.0, 0.0), aw, ah),
+                            region.to_atlas_uv(Vec2::new(1.0, 0.0), aw, ah),
+                            region.to_atlas_uv(Vec2::new(1.0, 1.0), aw, ah),
+                            region.to_atlas_uv(Vec2::new(0.0, 1.0), aw, ah),
+                        ];
+                        let tint = sp.color.modulate(r.color);
+                        rasterize_triangle(
+                            &mut fb,
+                            premul,
+                            s[0],
+                            s[1],
+                            s[2],
+                            uvs[0],
+                            uvs[1],
+                            uvs[2],
+                            tint,
+                            sd.blend,
+                            active_stencil,
+                        );
+                        rasterize_triangle(
+                            &mut fb,
+                            premul,
+                            s[0],
+                            s[2],
+                            s[3],
+                            uvs[0],
+                            uvs[2],
+                            uvs[3],
+                            tint,
+                            sd.blend,
+                            active_stencil,
+                        );
+                    }
+                }
+                Attachment::Mesh(m) => {
+                    if let Some(region) = atlas.get_region(&m.region_name) {
+                        let world_verts =
+                            deform_mesh_vertices(skel, pose, &sd.name, sd.bone_index, m);
+                        let screen_verts: Vec<Vec2> = world_verts
+                            .iter()
+                            .map(|&p| world_to_screen(p, cfg, scale))
+                            .collect();
+                        let atlas_uvs: Vec<Vec2> = m
+                            .uvs
+                            .iter()
+                            .map(|&uv| region.to_atlas_uv(uv, aw, ah))
+                            .collect();
+                        let tint = sp.color.modulate(m.color);
+
+                        for &[i0, i1, i2] in &m.triangles {
+                            let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
+                            rasterize_triangle(
+                                &mut fb,
+                                premul,
+                                screen_verts[a],
+                                screen_verts[b],
+                                screen_verts[c],
+                                atlas_uvs[a],
+                                atlas_uvs[b],
+                                atlas_uvs[c],
+                                tint,
+                                sd.blend,
+                                active_stencil,
+                            );
+                        }
+
+                        if collect_mesh_debug {
+                            let screen_1x: Vec<Vec2> = world_verts
+                                .iter()
+                                .map(|&p| world_to_screen(p, cfg, 1.0))
+                                .collect();
+                            debug_meshes.push((screen_1x, m.triangles.clone(), m.hull_len));
+                        }
+                    }
+                }
+                Attachment::Path(_) => {}
             }
-            Attachment::Path(_) => {}
+        }
+
+        if end_this_slot {
+            clip_end_slot = None;
         }
     }
 
@@ -1067,5 +1162,102 @@ mod tests {
         let blurred = blend_motion_blur(&frames[0..3], &[0.2, 0.3, 0.5]);
         assert_eq!((blurred.width, blurred.height), (96, 96));
         assert!(blurred.get_pixel(48, 48)[3] > 200);
+    }
+
+    #[test]
+    fn clipping_mask_clips_interior_and_releases_after_end_slot() {
+        use crate::atlas::pack_atlas;
+        use crate::image::LayerImage;
+        use crate::skeleton::{BoneData, ClippingAttachment, SlotData};
+
+        let mut tex = RgbaImage::new(32, 32);
+        tex.fill([40, 180, 255, 255]);
+        let layer = LayerImage {
+            name: "blue".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: tex,
+        };
+        let atlas = pack_atlas("clip_atlas", &[layer], 2, false, false).unwrap();
+
+        let mut skel = SkeletonData::new("clip_test");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let mut s_mask = SlotData::new("mask", root);
+        s_mask.attachment = Some("mask".into());
+        skel.add_slot(s_mask);
+        let mut s_clipped = SlotData::new("iris", root);
+        s_clipped.attachment = Some("iris".into());
+        skel.add_slot(s_clipped);
+        let mut s_unclipped = SlotData::new("badge", root);
+        s_unclipped.attachment = Some("badge".into());
+        skel.add_slot(s_unclipped);
+
+        // Clipping square [-10, 10] x [-10, 10] ending at slot "iris"
+        skel.default_skin.insert(
+            "mask",
+            Attachment::Clipping(ClippingAttachment {
+                name: "mask".into(),
+                end_slot: "iris".into(),
+                vertices: vec![
+                    Vec2::new(-10.0, -10.0),
+                    Vec2::new(10.0, -10.0),
+                    Vec2::new(10.0, 10.0),
+                    Vec2::new(-10.0, 10.0),
+                ],
+                weights: Vec::new(),
+                blendshapes: Vec::new(),
+            }),
+        );
+        // Large iris 60x60 centered at (0, 0) — must be clipped outside [-10, 10]
+        skel.default_skin.insert(
+            "iris",
+            Attachment::Region(RegionAttachment {
+                name: "iris".into(),
+                region_name: "blue".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 60.0,
+                height: 60.0,
+                color: Color::WHITE,
+            }),
+        );
+        // Unclipped badge at (+25, 0) drawn AFTER end_slot — must render visibly!
+        skel.default_skin.insert(
+            "badge",
+            Attachment::Region(RegionAttachment {
+                name: "badge".into(),
+                region_name: "blue".into(),
+                x: 25.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 10.0,
+                height: 10.0,
+                color: Color::WHITE,
+            }),
+        );
+        skel.compute_bind_poses();
+
+        let mut pose = SkeletonPose::from_data(&skel);
+        pose.update_world_transforms(&skel);
+        let cfg = RenderConfig {
+            width: 80,
+            height: 80,
+            ssaa: 1,
+            ..Default::default()
+        };
+        let img = render_frame(&skel, &pose, &atlas, &cfg, None, None, None);
+        // Inside mask (world 0,0 -> screen 40,40): solid blue
+        assert_eq!(img.get_pixel(40, 40)[3], 255);
+        // Outside mask but inside 60x60 iris (world -20,0 -> screen 20,40): clipped to transparent!
+        assert_eq!(img.get_pixel(20, 40)[3], 0);
+        // After end_slot at badge (world +25,0 -> screen 65,40): unclipped and visible!
+        assert_eq!(img.get_pixel(65, 40)[3], 255);
     }
 }

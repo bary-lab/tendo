@@ -313,6 +313,31 @@ pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
                         ("lengths", JsonValue::Array(lens)),
                     ])
                 }
+                Attachment::Clipping(c) => {
+                    let mut verts = Vec::new();
+                    if c.weights.len() == c.vertices.len() && !c.weights.is_empty() {
+                        for infs in &c.weights {
+                            verts.push(JsonValue::int(infs.len() as i64));
+                            for bw in infs {
+                                verts.push(JsonValue::int(bw.bone_index as i64));
+                                verts.push(JsonValue::num(bw.bind_local.x));
+                                verts.push(JsonValue::num(bw.bind_local.y));
+                                verts.push(JsonValue::num(bw.weight));
+                            }
+                        }
+                    } else {
+                        for &v in &c.vertices {
+                            verts.push(JsonValue::num(v.x));
+                            verts.push(JsonValue::num(v.y));
+                        }
+                    }
+                    JsonValue::obj(vec![
+                        ("type", JsonValue::String("clipping".into())),
+                        ("end", JsonValue::String(c.end_slot.clone())),
+                        ("vertexCount", JsonValue::int(c.vertices.len() as i64)),
+                        ("vertices", JsonValue::Array(verts)),
+                    ])
+                }
             };
             att_entries.push((aname.clone(), att_json));
         }
@@ -619,8 +644,10 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
             .push(tl);
     }
     for ((sname, aname), group) in bs_groups {
-        let Some(Attachment::Mesh(mesh)) = skel.default_skin.get(&sname, &aname) else {
-            continue;
+        let (v_count, shapes) = match skel.default_skin.get(&sname, &aname) {
+            Some(Attachment::Mesh(mesh)) => (mesh.vertices.len(), &mesh.blendshapes),
+            Some(Attachment::Clipping(clip)) => (clip.vertices.len(), &clip.blendshapes),
+            _ => continue,
         };
         let mut times: Vec<f32> = group
             .iter()
@@ -631,10 +658,10 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
 
         let mut keys = Vec::with_capacity(times.len());
         for &t in &times {
-            let mut sum_deltas = vec![Vec2::ZERO; mesh.vertices.len()];
+            let mut sum_deltas = vec![Vec2::ZERO; v_count];
             for g in &group {
                 if let Some(w) = sample_scalar(&g.frames, t)
-                    && let Some(shape) = mesh.blendshapes.iter().find(|s| s.name == g.shape_name)
+                    && let Some(shape) = shapes.iter().find(|s| s.name == g.shape_name)
                 {
                     for (dst, &d) in sum_deltas.iter_mut().zip(shape.deltas.iter()) {
                         *dst += d * w;
@@ -935,8 +962,8 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
     };
     use crate::physics::{PhysicsChainData, PhysicsSolver};
     use crate::skeleton::{
-        BoneData, BoneWeight, PathAttachment, RegionAttachment, SkeletonData, SkinningMode,
-        SlotData,
+        BoneData, BoneWeight, ClippingAttachment, PathAttachment, RegionAttachment, SkeletonData,
+        SkinningMode, SlotData,
     };
 
     let root = parse_json(json_str)?;
@@ -1100,6 +1127,70 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                                     skinning: SkinningMode::Dqs,
                                     blendshapes: Vec::new(),
                                     color: Color::WHITE,
+                                }),
+                            );
+                        }
+                        "clipping" => {
+                            let end_slot = att
+                                .get("end")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let v_count = att
+                                .get("vertexCount")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as usize;
+                            let verts_raw = att.get("vertices").and_then(|v| v.as_array());
+                            let mut vertices = Vec::with_capacity(v_count);
+                            let mut weights = Vec::new();
+                            if let Some(vr) = verts_raw {
+                                if vr.len() > v_count * 2 {
+                                    let mut p = 0usize;
+                                    while p < vr.len() && vertices.len() < v_count {
+                                        let b_cnt = vr[p].as_i64().unwrap_or(0) as usize;
+                                        p += 1;
+                                        let mut infs = Vec::with_capacity(b_cnt);
+                                        let mut bw_v = Vec2::ZERO;
+                                        for _ in 0..b_cnt {
+                                            if p + 4 > vr.len() {
+                                                break;
+                                            }
+                                            let bi = vr[p].as_i64().unwrap_or(0) as usize;
+                                            let lp = Vec2::new(
+                                                vr[p + 1].as_f64().unwrap_or(0.0) as f32,
+                                                vr[p + 2].as_f64().unwrap_or(0.0) as f32,
+                                            );
+                                            let wt = vr[p + 3].as_f64().unwrap_or(0.0) as f32;
+                                            p += 4;
+                                            if bi < skel.bind_world.len() {
+                                                bw_v += skel.bind_world[bi].transform_point(lp) * wt;
+                                            }
+                                            infs.push(BoneWeight {
+                                                bone_index: bi,
+                                                bind_local: lp,
+                                                weight: wt,
+                                            });
+                                        }
+                                        vertices.push(bw_v);
+                                        weights.push(infs);
+                                    }
+                                } else {
+                                    for c in vr.chunks_exact(2) {
+                                        vertices.push(Vec2::new(
+                                            c[0].as_f64().unwrap_or(0.0) as f32,
+                                            c[1].as_f64().unwrap_or(0.0) as f32,
+                                        ));
+                                    }
+                                }
+                            }
+                            skel.default_skin.insert(
+                                sname.clone(),
+                                Attachment::Clipping(ClippingAttachment {
+                                    name: aname.clone(),
+                                    end_slot,
+                                    vertices,
+                                    weights,
+                                    blendshapes: Vec::new(),
                                 }),
                             );
                         }

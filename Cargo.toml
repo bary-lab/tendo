@@ -1,6 +1,6 @@
 [package]
 name = "tendo"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
 description = "Pure-Rust AI-native headless 2D skeletal mesh deformation, rigging & animation engine (Spine 4.2 compatible)"
 license = "MIT"
