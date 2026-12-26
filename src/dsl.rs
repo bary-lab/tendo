@@ -35,8 +35,35 @@ pub struct DslRigSpec {
     pub iks: Vec<DslIk>,
     pub fabriks: Vec<DslFabrik>,
     pub transforms: Vec<DslTransform>,
+    pub paths: Vec<DslPathDef>,
+    pub path_constraints: Vec<DslPathConstraint>,
+    pub blendshapes: Vec<DslBlendShape>,
     pub physics: Vec<DslPhysics>,
     pub anims: Vec<DslAnim>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslPathDef {
+    pub name: String,
+    pub bone: String,
+    pub knots: Vec<Vec2>,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslPathConstraint {
+    pub name: String,
+    pub bones: Vec<String>,
+    pub target: String,
+    pub position: f32,
+    pub spacing: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslBlendShape {
+    pub slot: String,
+    pub name: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +182,9 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         iks: Vec::new(),
         fabriks: Vec::new(),
         transforms: Vec::new(),
+        paths: Vec::new(),
+        path_constraints: Vec::new(),
+        blendshapes: Vec::new(),
         physics: Vec::new(),
         anims: Vec::new(),
     };
@@ -395,6 +425,73 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     target,
                     rotate_mix,
                     translate_mix,
+                });
+            }
+            "path" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected path name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let bone = kv.get("bone").copied().unwrap_or("root").to_string();
+                let closed = kv.get("closed").copied() == Some("true");
+                let pts_str = kv
+                    .get("pts")
+                    .ok_or_else(|| format!("line {line_no}: path missing pts=x0,y0;x1,y1;..."))?;
+                let mut knots = Vec::new();
+                for pair in pts_str.split(';').filter(|s| !s.is_empty()) {
+                    let (px, py) = parse_pair(pair, line_no)?;
+                    knots.push(Vec2::new(px, py));
+                }
+                if knots.len() < 2 {
+                    return Err(format!("line {line_no}: path requires >= 2 knots"));
+                }
+                spec.paths.push(DslPathDef {
+                    name,
+                    bone,
+                    knots,
+                    closed,
+                });
+            }
+            "path_constraint" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected path_constraint name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let bones: Vec<String> = kv
+                    .get("bones")
+                    .ok_or_else(|| format!("line {line_no}: path_constraint missing bones=..."))?
+                    .split(',')
+                    .map(String::from)
+                    .collect();
+                let target = kv
+                    .get("target")
+                    .ok_or_else(|| format!("line {line_no}: path_constraint missing target=..."))?
+                    .to_string();
+                let position = kv.get("pos").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0);
+                let spacing = kv.get("spacing").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0);
+                spec.path_constraints.push(DslPathConstraint {
+                    name,
+                    bones,
+                    target,
+                    position,
+                    spacing,
+                });
+            }
+            "blendshape" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected blendshape <slot>.<name>"));
+                }
+                let (slot, name) = tokens[1]
+                    .split_once('.')
+                    .ok_or_else(|| format!("line {line_no}: expected '<slot>.<shape_name>'"))?;
+                let kv = parse_kv(&tokens[2..]);
+                let kind = kv.get("kind").copied().unwrap_or(name).to_string();
+                spec.blendshapes.push(DslBlendShape {
+                    slot: slot.to_string(),
+                    name: name.to_string(),
+                    kind,
                 });
             }
             "physics" => {
@@ -692,6 +789,73 @@ pub fn compile_dsl(
         skel.default_skin.insert(&s.name, Attachment::Mesh(mesh));
     }
 
+    // 3b. Attach procedural parametric BlendShapes declared in DSL (`blink`, `mouth_a`, `mouth_o`, `mouth_smile`, `look_x`)
+    for bs in &spec.blendshapes {
+        if let Some(Attachment::Mesh(mesh)) = skel.default_skin.get_mut(&bs.slot, &bs.slot) {
+            let mut center = Vec2::ZERO;
+            for &v in &mesh.vertices {
+                center += v;
+            }
+            if !mesh.vertices.is_empty() {
+                center = center * (1.0 / mesh.vertices.len() as f32);
+            }
+            let mut deltas = Vec::with_capacity(mesh.vertices.len());
+            for (vi, &v) in mesh.vertices.iter().enumerate() {
+                let dx = v.x - center.x;
+                let dy = v.y - center.y;
+                let d = match bs.kind.as_str() {
+                    "blink" | "eyelid_close" => Vec2::new(0.0, -dy * 0.85),
+                    "mouth_a" => Vec2::new(dx * 0.12, if dy < 0.0 { dy * 1.1 - 3.0 } else { dy * 0.3 + 1.0 }),
+                    "mouth_o" => Vec2::new(-dx * 0.35, if dy < 0.0 { dy * 0.8 - 1.8 } else { dy * 0.5 + 1.0 }),
+                    "mouth_smile" => Vec2::new(dx * 0.30, (dx.abs() / 14.0).powi(2) * 4.5 - dy * 0.15),
+                    "look_x" => {
+                        let w = if vi < mesh.hull_len { 0.0 } else { (1.0 - (v.distance(center) / 17.0).powi(2)).clamp(0.0, 1.0) };
+                        Vec2::new(4.0 * w, 0.0)
+                    }
+                    _ => Vec2::new(0.0, dy * 0.25),
+                };
+                deltas.push(d);
+            }
+            mesh.blendshapes.push(crate::skeleton::BlendShape {
+                name: bs.name.clone(),
+                deltas,
+            });
+        }
+    }
+
+    // 3c. Build PathAttachments declared via `path` directive
+    for pdef in &spec.paths {
+        let bidx = skel
+            .find_bone(&pdef.bone)
+            .ok_or_else(|| format!("path '{}' unknown bone '{}'", pdef.name, pdef.bone))?;
+        skel.add_slot(SlotData::new(&pdef.name, bidx));
+        let k = pdef.knots.len();
+        let mut verts = Vec::with_capacity(k * 3);
+        let mut lengths = Vec::with_capacity(k);
+        for i in 0..k {
+            let cur = pdef.knots[i];
+            let prev = if i > 0 { pdef.knots[i - 1] } else { cur };
+            let next = if i + 1 < k { pdef.knots[i + 1] } else { cur };
+            let tan = (next - prev) * 0.2;
+            verts.push(cur - tan); // in-handle
+            verts.push(cur);       // knot
+            verts.push(cur + tan); // out-handle
+            if i + 1 < k {
+                lengths.push(cur.distance(next));
+            }
+        }
+        skel.default_skin.insert(
+            &pdef.name,
+            Attachment::Path(crate::skeleton::PathAttachment {
+                name: pdef.name.clone(),
+                closed: pdef.closed,
+                constant_speed: true,
+                vertices: verts,
+                lengths,
+            }),
+        );
+    }
+
     // 4. Build constraints
     let mut constraints = ConstraintRig::default();
     for (idx, ik) in spec.iks.iter().enumerate() {
@@ -751,6 +915,20 @@ pub fn compile_dsl(
         t.translate_mix_x = tc.translate_mix;
         t.translate_mix_y = tc.translate_mix;
         constraints.transform.push(t);
+    }
+    for (idx, pc) in spec.path_constraints.iter().enumerate() {
+        let mut b_idxs = Vec::new();
+        for bn in &pc.bones {
+            b_idxs.push(
+                skel.find_bone(bn)
+                    .ok_or_else(|| format!("path_constraint '{}' unknown bone '{}'", pc.name, bn))?,
+            );
+        }
+        let mut c = crate::constraints::PathConstraintData::new(&pc.name, b_idxs, &pc.target);
+        c.order = 90 + idx as i32;
+        c.position = pc.position;
+        c.spacing = pc.spacing;
+        constraints.path.push(c);
     }
 
     // 5. Secondary physics chains
@@ -915,5 +1093,49 @@ anim idle duration=1.0 loop=true
         assert_eq!(rig.constraints.ik.len(), 1);
         assert_eq!(rig.physics_chains.len(), 1);
         assert_eq!(atlas.regions.len(), 2);
+    }
+
+    #[test]
+    fn dsl_v2_parses_and_compiles_blendshapes_and_path_constraints() {
+        let script = r#"
+rig anime_ribbon size=128x128 fps=60
+bone root at 0,0
+bone eye_b parent=root at 0,10 len=10
+bone rib0 parent=root at 0,0 len=20
+bone rib1 parent=rib0 at 20,0 len=20
+slot eye bone=eye_b bind=eye_b skin=dqs spacing=10
+blendshape eye.blink kind=blink
+blendshape eye.look kind=look_x
+path trail bone=root pts=-30,0;0,25;30,0
+path_constraint rib_path bones=rib0,rib1 target=trail pos=0.1
+anim test duration=1.0 loop=true
+  key eye.blendshape:blink 0.0=0 0.5=1 1.0=0 curve=ease
+"#;
+        let spec = parse_dsl(script).expect("parse dsl v2");
+        assert_eq!(spec.blendshapes.len(), 2);
+        assert_eq!(spec.paths.len(), 1);
+        assert_eq!(spec.path_constraints.len(), 1);
+
+        let mut eye_img = RgbaImage::new(128, 128);
+        for y in 44..84 {
+            for x in 44..84 {
+                eye_img.set_pixel(x, y, [80, 190, 255, 255]);
+            }
+        }
+        let layers = vec![LayerImage {
+            name: "eye".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: eye_img,
+        }];
+        let (rig, _) = compile_dsl(&spec, &layers).expect("compile dsl v2");
+        assert_eq!(rig.constraints.path.len(), 1);
+        if let Some(Attachment::Mesh(m)) = rig.skeleton.default_skin.get("eye", "eye") {
+            assert_eq!(m.blendshapes.len(), 2);
+        } else {
+            panic!("missing eye mesh");
+        }
     }
 }

@@ -191,3 +191,7 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 ## v2.8.0 — Visual QA Refinement #4 (Circular Iris Gaze CDT Density & Mid-Dialogue Blink Alignment)
 - Refined `eye_left` / `eye_right` CDT mesh spacing (`9px -> 7px`) in `src/showcase/lumina.rs` for smoother circular iris & catchlight deformation under horizontal/vertical gaze sweeps.
 - Aligned `lipsync_aiueo` mid-dialogue blink peak cleanly onto `1.17s` (F08) between "U" and "E" vowels; verified via `read_file` with 100/100 eval score.
+
+## v2.9.0 — DSL v2 (`blendshape` + `path` / `path_constraint`) & Standalone PSD Unpack/Pack CLI
+- Extended `.tendo` DSL (`src/dsl.rs`) with declarative procedural `blendshape` directives (`blink`, `mouth_a`, `mouth_o`, `mouth_smile`, `look_x`) and cubic-Bézier `path` + `path_constraint` directives.
+- Added standalone pure-Rust `tendo psd-unpack` & `tendo psd-pack` CLI utilities for zero-Photoshop PSD <-> layered PNG workflows.

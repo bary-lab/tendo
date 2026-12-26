@@ -26,6 +26,8 @@ USAGE:
   tendo render-spine <skel.json> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
                      [--formats contact,wireframe,sheet,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
+  tendo psd-unpack   <in.psd> --out <dir>
+  tendo psd-pack     <png_dir> --out <out.psd>
   tendo showcase     <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
   tendo bench        [--frames 120] [--size 512]
   tendo mcp          Start Slim 5-tool JSON-RPC 2.0 MCP Server over stdio
@@ -656,6 +658,58 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_psd_unpack(args: &[String]) -> Result<(), String> {
+    let psd_path = args
+        .first()
+        .ok_or("usage: tendo psd-unpack <in.psd> --out <dir>")?;
+    let out_dir = Path::new(flag_value(args, "--out").unwrap_or("./psd_layers"));
+    let doc = tendo::psd::load_psd(psd_path)?;
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    for (i, layer) in doc.layers.iter().enumerate() {
+        let safe: String = layer
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let fname = format!("{i:02}_{safe}.png");
+        layer.image.save_png(out_dir.join(&fname))?;
+    }
+    println!(
+        "unpacked {} layers ({}x{}) -> {}",
+        doc.layers.len(),
+        doc.width,
+        doc.height,
+        out_dir.display()
+    );
+    Ok(())
+}
+
+fn run_psd_pack(args: &[String]) -> Result<(), String> {
+    let png_dir = args
+        .first()
+        .ok_or("usage: tendo psd-pack <png_dir> --out <out.psd>")?;
+    let out_psd = Path::new(flag_value(args, "--out").unwrap_or("./packed.psd"));
+    let layers = tendo::image::load_png_folder(png_dir)?;
+    if layers.is_empty() {
+        return Err(format!("no PNG files found in '{png_dir}'"));
+    }
+    let w = layers.iter().map(|l| l.image.width).max().unwrap_or(64);
+    let h = layers.iter().map(|l| l.image.height).max().unwrap_or(64);
+    let bytes = tendo::psd::encode_psd(w, h, &layers);
+    if let Some(parent) = out_psd.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir psd out: {e}"))?;
+    }
+    std::fs::write(out_psd, bytes).map_err(|e| format!("write psd: {e}"))?;
+    println!(
+        "packed {} PNG layers ({w}x{h}) -> {}",
+        layers.len(),
+        out_psd.display()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -675,6 +729,8 @@ fn main() -> ExitCode {
         "build" => run_build(&args[1..]),
         "render-spine" => run_render_spine(&args[1..]),
         "eval" => run_eval(&args[1..]),
+        "psd-unpack" => run_psd_unpack(&args[1..]),
+        "psd-pack" => run_psd_pack(&args[1..]),
         "mcp" => McpServer::new().run_stdio(),
         #[cfg(feature = "vector-synth")]
         "showcase" => run_showcase(&args[1..]),
