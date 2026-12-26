@@ -10,3 +10,8 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Configured `Cargo.toml` with single minimal pure-Rust dependency (`miniz_oxide`), `lite` / `full` feature gates, and `release` / `release-lite` (`opt-level = "z"`, `lto = "fat"`, `strip = true`, `panic = "abort"`).
 - Implemented `src/math.rs`: `Vec2`, `Affine2D` (TRS+Shear), `DualQuat2D` (planar SE(2) dual quaternion blending preserving volume under 160° bends), `Aabb`, `Color`, cubic Bézier easing solver (Newton-Raphson + bisection), and `orient2d` / `incircle` geometric predicates.
 - Tests: 4/4 passing, 0 warnings, clippy clean.
+
+## v0.2.0 — Hierarchical Skeleton, Spine 4.2 Transform Inheritance & Slots
+- Implemented `src/skeleton.rs`: `BoneData`, `BonePose`, `InheritMode` (`Normal`, `OnlyTranslation`, `NoRotationOrReflection`, `NoScale`, `NoScaleOrReflection`), `SlotData`/`SlotPose`, `BlendMode` (`Normal`, `Additive`, `Multiply`, `Screen`), `Skin`, `RegionAttachment`, `MeshAttachment` (with `SkinningMode::Lbs` / `Dqs` & `BlendShape`), `PathAttachment`, and `SkeletonData`/`SkeletonPose`.
+- Implemented bind-pose & inverse bind-pose precomputation (both `Affine2D` and `DualQuat2D`) and subtree world-transform propagation.
+- Tests: 6/6 passing, 0 warnings, clippy clean.
