@@ -39,3 +39,11 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Bowyer-Watson Delaunay triangulation + Sloan constraint edge recovery + exterior pruning + interior Delaunay legalization (`legalize_interior_edges`).
   - `MeshQuality` diagnostics verifying concave L-shape non-bridging, 0 inverted triangles, 0 missing hull edges, and min-angle > 18° on organic shapes.
 - Tests: 15/15 passing, 0 warnings, clippy clean.
+
+## v0.6.0 — Geodesic Heat-Diffusion Auto-Weights, LBS / 2D DQS Skinning & Blendshapes/FFD
+- Implemented `src/skinning.rs`:
+  - Automatic mesh-graph Dijkstra geodesic distance + Pinocchio-style discrete heat-diffusion bone weight solver (`auto_bind_weights`) with strict partition-of-unity normalization and top-K pruning.
+  - Multi-bone Linear Blend Skinning (`SkinningMode::Lbs`) and 2D Dual-Quaternion Skinning (`SkinningMode::Dqs`) verified to preserve joint volume under 145° sharp bends (preventing candy-wrapper collapse).
+  - Bind-space FFD & named `BlendShape` morph target superposition rotating cleanly with bone transforms.
+  - `smooth_mesh_weights` utility for `eval --autofix` skinning tear healing.
+- Tests: 18/18 passing, 0 warnings, clippy clean.
