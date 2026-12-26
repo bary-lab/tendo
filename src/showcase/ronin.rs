@@ -356,180 +356,244 @@ fn synthesize_ronin_layers() -> Vec<LayerImage> {
         Some(dark_ink),
     );
 
-    // 7. Head: stylized cyber-ronin head + face mask + spiky front hair + glowing cyan visor
+    // 7. Head: refined anime cyber-ronin head, angular jawline, sweeping forehead bangs & glowing visor
     let mut head_cv = VectorCanvas::new(CANVAS, CANVAS);
     // Neck stem
     head_cv.tapered_capsule(
-        w2c(0.0, 66.0),
+        w2c(0.0, 65.0),
         w2c(2.0, 82.0),
-        8.5,
-        8.0,
+        8.2,
+        7.5,
         Some(&Brush::Solid(Color::from_rgba8(224, 180, 162, 255))),
         Some(thin_ink),
     );
-    // Face silhouette
+    // Sharper anime jawline silhouette
     let face_poly = vec![
-        w2c(-20.0, 114.0),
-        w2c(20.0, 114.0),
-        w2c(24.0, 92.0),
-        w2c(16.0, 74.0),
-        w2c(4.0, 69.0),
-        w2c(-16.0, 78.0),
-        w2c(-22.0, 96.0),
+        w2c(-18.0, 114.0),
+        w2c(19.0, 114.0),
+        w2c(24.0, 93.0),
+        w2c(17.0, 74.0),
+        w2c(7.0, 67.0),
+        w2c(-14.0, 76.0),
+        w2c(-21.0, 96.0),
     ];
     head_cv.polygon(
         &face_poly,
-        6.0,
+        4.5,
         Some(&Brush::LinearGradient {
-            a: w2c(10.0, 112.0),
-            b: w2c(-14.0, 72.0),
-            c0: Color::from_rgba8(252, 220, 202, 255),
-            c1: Color::from_rgba8(224, 178, 158, 255),
+            a: w2c(12.0, 112.0),
+            b: w2c(-14.0, 70.0),
+            c0: Color::from_rgba8(255, 224, 206, 255),
+            c1: Color::from_rgba8(222, 174, 155, 255),
         }),
         Some(dark_ink),
         false,
     );
-    // Lower cyber respirator mask
+    // Sleek cyber half-mask covering mouth/chin with metallic bevel & cyan vent lines
     let mask_poly = vec![
-        w2c(-14.0, 86.0),
-        w2c(22.0, 86.0),
-        w2c(16.0, 72.0),
-        w2c(4.0, 68.0),
-        w2c(-15.0, 77.0),
+        w2c(-12.0, 84.0),
+        w2c(22.0, 85.0),
+        w2c(17.0, 73.0),
+        w2c(7.0, 67.0),
+        w2c(-14.0, 76.0),
     ];
     head_cv.polygon(
         &mask_poly,
-        3.0,
+        2.5,
         Some(&Brush::LinearGradient {
-            a: w2c(10.0, 86.0),
-            b: w2c(-10.0, 70.0),
-            c0: Color::from_rgba8(48, 56, 86, 255),
-            c1: Color::from_rgba8(20, 24, 42, 255),
+            a: w2c(12.0, 85.0),
+            b: w2c(-10.0, 68.0),
+            c0: Color::from_rgba8(54, 64, 98, 255),
+            c1: Color::from_rgba8(18, 22, 40, 255),
         }),
         Some(thin_ink),
         false,
     );
-    // Glowing cyber visor across eyes!
+    // Cyan respirator vent slits on mask
+    head_cv.tapered_capsule(
+        w2c(8.0, 78.0),
+        w2c(16.0, 77.0),
+        1.2,
+        1.1,
+        Some(&Brush::Solid(Color::from_rgba8(60, 245, 255, 220))),
+        None,
+    );
+    // Glowing cyber visor across eyes with sharp aggressive slant
     head_cv.paint_glow(
         |p| {
             let q = p - w2c(10.0, 96.0);
-            (q.x.abs() - 16.0).max(q.y.abs() - 5.0).max(0.0)
+            (q.x.abs() - 16.0).max(q.y.abs() - 4.5).max(0.0)
         },
-        Color::from_rgba8(20, 235, 255, 195),
-        12.0,
+        Color::from_rgba8(20, 235, 255, 210),
+        13.0,
     );
-    head_cv.rounded_box(
-        w2c(9.0, 96.0),
-        Vec2::new(17.5, 6.2),
-        3.2,
-        -0.06,
-        Some(&Brush::LinearGradient {
-            a: w2c(-4.0, 102.0),
-            b: w2c(24.0, 90.0),
-            c0: Color::from_rgba8(180, 255, 255, 255),
-            c1: Color::from_rgba8(0, 205, 245, 255),
-        }),
-        Some(Stroke::new(1.8, Color::from_rgba8(14, 24, 45, 255))),
-    );
-    // Bright white visor specular glint
-    head_cv.rounded_box(
-        w2c(14.0, 98.0),
-        Vec2::new(7.0, 1.8),
-        1.0,
-        -0.06,
-        Some(&Brush::Solid(Color::from_rgba8(255, 255, 255, 235))),
-        None,
-    );
-    // Crown & spiky bangs hair cap
-    let hair_cap = vec![
-        w2c(-26.0, 94.0),
-        w2c(-27.0, 114.0),
-        w2c(-14.0, 130.0),
-        w2c(8.0, 132.0),
-        w2c(26.0, 120.0),
-        w2c(30.0, 102.0),
-        w2c(18.0, 106.0),
-        w2c(6.0, 100.0),
-        w2c(-6.0, 107.0),
-        w2c(-16.0, 98.0),
+    let visor_poly = vec![
+        w2c(-8.0, 102.0),
+        w2c(25.0, 99.0),
+        w2c(26.0, 92.0),
+        w2c(6.0, 90.0),
+        w2c(-8.0, 94.0),
     ];
     head_cv.polygon(
-        &hair_cap,
-        3.5,
+        &visor_poly,
+        2.0,
         Some(&Brush::LinearGradient {
-            a: w2c(4.0, 134.0),
-            b: w2c(-20.0, 96.0),
-            c0: Color::from_rgba8(48, 56, 98, 255),
-            c1: Color::from_rgba8(18, 22, 46, 255),
+            a: w2c(-4.0, 102.0),
+            b: w2c(25.0, 90.0),
+            c0: Color::from_rgba8(210, 255, 255, 255),
+            c1: Color::from_rgba8(0, 200, 248, 255),
         }),
-        Some(dark_ink),
+        Some(Stroke::new(1.8, Color::from_rgba8(12, 20, 40, 255))),
         false,
     );
-    // Hair rim highlight
-    head_cv.ellipse_clipped(
-        w2c(4.0, 122.0),
-        16.0,
-        5.5,
-        0.1,
-        &Brush::Solid(Color::from_rgba8(110, 215, 255, 130)),
+    // Bright white visor specular streak
+    head_cv.tapered_capsule(
+        w2c(6.0, 98.0),
+        w2c(22.0, 96.5),
+        1.8,
+        1.0,
+        Some(&Brush::Solid(Color::from_rgba8(255, 255, 255, 245))),
+        None,
+    );
+    // Hair crown base
+    let hair_cap = vec![
+        w2c(-25.0, 94.0),
+        w2c(-28.0, 114.0),
+        w2c(-16.0, 132.0),
+        w2c(6.0, 135.0),
+        w2c(25.0, 124.0),
+        w2c(29.0, 106.0),
+        w2c(16.0, 108.0),
+        w2c(-10.0, 106.0),
+    ];
+    let crown_grad = Brush::LinearGradient {
+        a: w2c(4.0, 136.0),
+        b: w2c(-22.0, 94.0),
+        c0: Color::from_rgba8(54, 62, 108, 255),
+        c1: Color::from_rgba8(18, 22, 46, 255),
+    };
+    head_cv.polygon(&hair_cap, 3.0, Some(&crown_grad), Some(dark_ink), false);
+    // Razor-sharp anime bangs & windswept spikes over visor + sideburn lock!
+    let bang1 = sample_smooth_ribbon(
+        &[(w2c(12.0, 126.0), 6.5), (w2c(24.0, 112.0), 4.2), (w2c(34.0, 98.0), 1.0)],
+        6,
+    );
+    let bang2 = sample_smooth_ribbon(
+        &[(w2c(2.0, 124.0), 6.0), (w2c(10.0, 108.0), 3.8), (w2c(16.0, 93.0), 0.9)],
+        6,
+    );
+    let bang3 = sample_smooth_ribbon(
+        &[(w2c(-12.0, 116.0), 6.2), (w2c(-18.0, 96.0), 4.2), (w2c(-15.0, 74.0), 1.1)],
+        6,
+    );
+    let crest_spike = sample_smooth_ribbon(
+        &[(w2c(-10.0, 128.0), 6.0), (w2c(-24.0, 134.0), 3.6), (w2c(-38.0, 131.0), 1.0)],
+        6,
+    );
+    head_cv.tapered_ribbon(&crest_spike, Some(&crown_grad), Some(thin_ink), false, false);
+    head_cv.tapered_ribbon(&bang3, Some(&crown_grad), Some(thin_ink), false, false);
+    head_cv.tapered_ribbon(&bang1, Some(&crown_grad), Some(thin_ink), false, false);
+    head_cv.tapered_ribbon(&bang2, Some(&crown_grad), Some(thin_ink), false, false);
+    // Crisp cyan anime hair halo highlight
+    let halo = sample_smooth_ribbon(
+        &[(w2c(-12.0, 124.0), 2.2), (w2c(4.0, 126.0), 2.8), (w2c(18.0, 119.0), 1.8)],
+        6,
+    );
+    head_cv.tapered_ribbon(
+        &halo,
+        Some(&Brush::Solid(Color::from_rgba8(120, 232, 255, 165))),
+        None,
+        true,
         true,
     );
 
-    // 8. Plasma Katana (hilt at hand (36, 4), blade sweeping forward-up to (146, 86))
+    // 8. Curved Plasma Tachi Katana (hilt at hand (36, 4), graceful curved blade to (156, 94))
     let mut katana_cv = VectorCanvas::new(CANVAS, CANVAS);
-    let hilt_end = Vec2::new(14.0, -12.0);
+    let hilt_end = Vec2::new(12.0, -14.0);
     let guard = Vec2::new(40.0, 7.0);
-    let tip = Vec2::new(152.0, 90.0);
-    // Cyan plasma glow aura along cutting edge
-    katana_cv.paint_glow(
-        |p| crate::vector::sd_tapered_capsule(p, w2c(guard.x, guard.y), w2c(tip.x, tip.y), 3.0, 1.0),
-        Color::from_rgba8(30, 235, 255, 195),
-        10.0,
+    let mid = Vec2::new(98.0, 48.0);
+    let tip = Vec2::new(158.0, 98.0);
+    // Cyan plasma glow aura along curved blade
+    let blade_spine = sample_smooth_ribbon(
+        &[(w2c(guard.x, guard.y), 4.0), (w2c(mid.x, mid.y), 3.6), (w2c(tip.x, tip.y), 1.2)],
+        8,
     );
-    // Blade polygon
+    katana_cv.paint_glow(
+        |p| {
+            let mut d = f32::INFINITY;
+            for w in blade_spine.windows(2) {
+                d = d.min(crate::vector::sd_tapered_capsule(p, w[0].0, w[1].0, w[0].1, w[1].1));
+            }
+            d
+        },
+        Color::from_rgba8(30, 235, 255, 205),
+        11.0,
+    );
+    // Curved blade polygon
     let blade_poly = vec![
-        w2c(guard.x - 2.0, guard.y + 4.5),
+        w2c(guard.x - 2.0, guard.y + 4.8),
+        w2c(mid.x - 2.0, mid.y + 4.5),
         w2c(tip.x - 8.0, tip.y + 2.5),
         w2c(tip.x + 2.0, tip.y + 1.5),
-        w2c(tip.x - 4.0, tip.y - 4.5),
-        w2c(guard.x + 3.0, guard.y - 3.5),
+        w2c(tip.x - 3.0, tip.y - 4.2),
+        w2c(mid.x + 3.0, mid.y - 3.2),
+        w2c(guard.x + 3.0, guard.y - 3.4),
     ];
     katana_cv.polygon(
         &blade_poly,
-        0.8,
+        0.7,
         Some(&Brush::LinearGradient {
-            a: w2c(guard.x, guard.y + 5.0),
-            b: w2c(tip.x, tip.y - 5.0),
-            c0: Color::from_rgba8(230, 245, 255, 255),
-            c1: Color::from_rgba8(120, 150, 185, 255),
+            a: w2c(guard.x, guard.y + 6.0),
+            b: w2c(tip.x, tip.y - 6.0),
+            c0: Color::from_rgba8(238, 248, 255, 255),
+            c1: Color::from_rgba8(116, 148, 186, 255),
         }),
         Some(Stroke::new(1.5, ink())),
         false,
     );
-    // Glowing plasma cutting edge strip
-    katana_cv.tapered_capsule(
-        w2c(guard.x + 2.0, guard.y - 2.2),
-        w2c(tip.x - 1.0, tip.y - 1.5),
-        2.0,
-        1.1,
-        Some(&Brush::Solid(Color::from_rgba8(140, 255, 255, 255))),
+    // Glowing plasma cutting edge + white tip flare
+    let edge_ribbon = sample_smooth_ribbon(
+        &[
+            (w2c(guard.x + 2.0, guard.y - 2.2), 2.1),
+            (w2c(mid.x + 2.0, mid.y - 2.0), 1.9),
+            (w2c(tip.x - 1.0, tip.y - 1.2), 1.1),
+        ],
+        8,
+    );
+    katana_cv.tapered_ribbon(
+        &edge_ribbon,
+        Some(&Brush::Solid(Color::from_rgba8(155, 255, 255, 255))),
+        None,
+        false,
+        true,
+    );
+    katana_cv.circle(
+        w2c(tip.x, tip.y),
+        3.2,
+        Some(&Brush::Solid(Color::from_rgba8(255, 255, 255, 230))),
         None,
     );
-    // Hilt tsuka + gold tsuba handguard
+    // Hilt tsuka + gold tsuba handguard + pommel
     katana_cv.tapered_capsule(
         w2c(hilt_end.x, hilt_end.y),
         w2c(guard.x, guard.y),
-        4.2,
+        4.4,
+        4.8,
+        Some(&Brush::Solid(Color::from_rgba8(32, 20, 36, 255))),
+        Some(thin_ink),
+    );
+    katana_cv.circle(
+        w2c(hilt_end.x, hilt_end.y),
         4.6,
-        Some(&Brush::Solid(Color::from_rgba8(35, 22, 36, 255))),
+        Some(&Brush::Solid(Color::from_rgba8(238, 186, 68, 255))),
         Some(thin_ink),
     );
     katana_cv.rounded_box(
         w2c(guard.x, guard.y),
-        Vec2::new(3.5, 11.5),
+        Vec2::new(3.6, 12.0),
         1.5,
         -0.64,
-        Some(&Brush::Solid(Color::from_rgba8(245, 195, 72, 255))),
+        Some(&Brush::Solid(Color::from_rgba8(248, 198, 72, 255))),
         Some(thin_ink),
     );
 
@@ -854,28 +918,28 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
     arm_ik.softness = 5.0;
     constraints.ik = vec![leg_f_ik, leg_b_ik, arm_ik];
 
-    // Secondary Physics: Verlet cape + Verlet ponytail with cyber-night breeze!
+    // Secondary Physics: expressive billowing Verlet cape + wind-whipped ponytail
     let mut cape_phys = PhysicsChainData::new("cape_flow", vec![cape0, cape1, cape2, cape3]);
     cape_phys.solver = PhysicsSolver::Verlet;
-    cape_phys.inertia = 0.88;
-    cape_phys.stiffness = 10.0;
-    cape_phys.damping = 0.14;
-    cape_phys.gravity = 240.0;
-    cape_phys.wind_x = -220.0;
-    cape_phys.wind_gust = 110.0;
-    cape_phys.wind_freq = 1.4;
-    cape_phys.max_angle_deg = 52.0;
+    cape_phys.inertia = 0.90;
+    cape_phys.stiffness = 5.4;
+    cape_phys.damping = 0.13;
+    cape_phys.gravity = 210.0;
+    cape_phys.wind_x = -290.0;
+    cape_phys.wind_gust = 220.0;
+    cape_phys.wind_freq = 2.0;
+    cape_phys.max_angle_deg = 62.0;
 
     let mut hair_phys = PhysicsChainData::new("ponytail_flow", vec![hair0, hair1, hair2]);
     hair_phys.solver = PhysicsSolver::Verlet;
-    hair_phys.inertia = 0.84;
-    hair_phys.stiffness = 15.0;
-    hair_phys.damping = 0.16;
-    hair_phys.gravity = 190.0;
-    hair_phys.wind_x = -195.0;
-    hair_phys.wind_gust = 95.0;
-    hair_phys.wind_freq = 1.8;
-    hair_phys.max_angle_deg = 48.0;
+    hair_phys.inertia = 0.86;
+    hair_phys.stiffness = 9.0;
+    hair_phys.damping = 0.15;
+    hair_phys.gravity = 165.0;
+    hair_phys.wind_x = -255.0;
+    hair_phys.wind_gust = 175.0;
+    hair_phys.wind_freq = 2.3;
+    hair_phys.max_angle_deg = 56.0;
 
     let physics_chains = vec![cape_phys, hair_phys];
 
@@ -964,26 +1028,26 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
             ScalarKeyframe::new(0.8, 15.0, Curve::Linear),
         ],
     );
-    // Front foot IK cycle (forward stride -> push back -> lift & swing)
+    // Front foot IK cycle (heroic wider athletic stride)
     run.add_translate(
         foot_f_ik,
         vec![
-            Vec2Keyframe::new(0.0, 52.0, 4.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.0, 58.0, 6.0, Curve::EASE_IN_OUT),
             Vec2Keyframe::new(0.2, 6.0, 0.0, Curve::Linear),
-            Vec2Keyframe::new(0.4, -42.0, 14.0, Curve::EASE_OUT),
-            Vec2Keyframe::new(0.6, 10.0, 32.0, Curve::EASE_IN_OUT),
-            Vec2Keyframe::new(0.8, 52.0, 4.0, Curve::Linear),
+            Vec2Keyframe::new(0.4, -50.0, 18.0, Curve::EASE_OUT),
+            Vec2Keyframe::new(0.6, 12.0, 34.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.8, 58.0, 6.0, Curve::Linear),
         ],
     );
     // Back foot IK cycle (opposite phase by 0.4s)
     run.add_translate(
         foot_b_ik,
         vec![
-            Vec2Keyframe::new(0.0, -48.0, 14.0, Curve::EASE_OUT),
-            Vec2Keyframe::new(0.2, -4.0, 32.0, Curve::EASE_IN_OUT),
-            Vec2Keyframe::new(0.4, 44.0, 4.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.0, -54.0, 18.0, Curve::EASE_OUT),
+            Vec2Keyframe::new(0.2, -4.0, 34.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.4, 52.0, 6.0, Curve::EASE_IN_OUT),
             Vec2Keyframe::new(0.6, -4.0, 0.0, Curve::Linear),
-            Vec2Keyframe::new(0.8, -48.0, 14.0, Curve::Linear),
+            Vec2Keyframe::new(0.8, -54.0, 18.0, Curve::Linear),
         ],
     );
     // Trailing katana dash stance (clean elbow clearance, no crease fold)
@@ -1064,13 +1128,14 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
             Vec2Keyframe::new(0.9, -14.0, 0.0, Curve::Linear),
         ],
     );
-    // Overhead wind-up -> blazing forward cleave -> recovery!
+    // Overhead wind-up (0.22s) -> blazing forward cleave (0.42s) -> low follow-through (0.56s) -> recovery!
     slash.add_translate(
         hand_f_ik,
         vec![
             Vec2Keyframe::new(0.0, 0.0, 4.0, Curve::EASE_OUT),
-            Vec2Keyframe::new(0.25, -42.0, 62.0, Curve::EASE_IN),
-            Vec2Keyframe::new(0.45, 42.0, -28.0, Curve::SNAPPY),
+            Vec2Keyframe::new(0.22, -40.0, 62.0, Curve::EASE_IN),
+            Vec2Keyframe::new(0.36, 36.0, 22.0, Curve::SNAPPY),
+            Vec2Keyframe::new(0.48, 46.0, -28.0, Curve::EASE_OUT),
             Vec2Keyframe::new(0.68, 28.0, -14.0, Curve::EASE_IN_OUT),
             Vec2Keyframe::new(0.9, 0.0, 4.0, Curve::Linear),
         ],
@@ -1079,9 +1144,10 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
         hand_f,
         vec![
             ScalarKeyframe::new(0.0, 0.0, Curve::EASE_OUT),
-            ScalarKeyframe::new(0.25, 78.0, Curve::EASE_IN),
-            ScalarKeyframe::new(0.45, -72.0, Curve::SNAPPY),
-            ScalarKeyframe::new(0.68, -42.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(0.22, 82.0, Curve::EASE_IN),
+            ScalarKeyframe::new(0.36, 10.0, Curve::SNAPPY),
+            ScalarKeyframe::new(0.48, -74.0, Curve::EASE_OUT),
+            ScalarKeyframe::new(0.68, -40.0, Curve::EASE_IN_OUT),
             ScalarKeyframe::new(0.9, 0.0, Curve::Linear),
         ],
     );
@@ -1089,18 +1155,28 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
         arm_b_u,
         vec![
             ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
-            ScalarKeyframe::new(0.25, 30.0, Curve::EASE_IN),
-            ScalarKeyframe::new(0.45, -42.0, Curve::SNAPPY),
+            ScalarKeyframe::new(0.22, 32.0, Curve::EASE_IN),
+            ScalarKeyframe::new(0.45, -44.0, Curve::SNAPPY),
             ScalarKeyframe::new(0.9, 0.0, Curve::Linear),
         ],
     );
-    // Flash the additive plasma crescent right through the strike peak (t=0.33..0.60)
+    // Sync additive plasma crescent EXACTLY to blade cleave frames (F04 0.34s .. F06 0.56s)!
+    slash.add_rotate(
+        slash_bone,
+        vec![
+            ScalarKeyframe::new(0.0, 12.0, Curve::Linear),
+            ScalarKeyframe::new(0.34, 14.0, Curve::EASE_OUT),
+            ScalarKeyframe::new(0.56, -12.0, Curve::Linear),
+            ScalarKeyframe::new(0.9, 12.0, Curve::Linear),
+        ],
+    );
     slash.slot_color.push(SlotColorTimeline {
         slot_index: slash_slot,
         frames: vec![
             ColorKeyframe { time: 0.0, color: Color::new(1.0, 1.0, 1.0, 0.0), curve: Curve::Stepped },
-            ColorKeyframe { time: 0.30, color: Color::new(1.0, 1.0, 1.0, 0.0), curve: Curve::EASE_OUT },
-            ColorKeyframe { time: 0.42, color: Color::new(1.0, 1.0, 1.0, 0.96), curve: Curve::EASE_IN },
+            ColorKeyframe { time: 0.32, color: Color::new(1.0, 1.0, 1.0, 0.0), curve: Curve::EASE_OUT },
+            ColorKeyframe { time: 0.38, color: Color::new(1.0, 1.0, 1.0, 0.92), curve: Curve::Linear },
+            ColorKeyframe { time: 0.48, color: Color::new(1.0, 1.0, 1.0, 0.98), curve: Curve::EASE_IN },
             ColorKeyframe { time: 0.62, color: Color::new(1.0, 1.0, 1.0, 0.0), curve: Curve::Linear },
             ColorKeyframe { time: 0.9, color: Color::new(1.0, 1.0, 1.0, 0.0), curve: Curve::Linear },
         ],

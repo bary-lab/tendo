@@ -104,3 +104,11 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - 10 high-craft cel-shaded layered parts (crimson battle cape, twin-ribbon ponytail, armored legs/greaves/tabi boots, cyber-armor chest + glowing core + scarf, visor head with bloom, plasma katana, pauldrons & gauntlets, additive plasma slash arc).
   - 24-bone hierarchy, 3 two-bone Analytic IK chains (`leg_front_ik`, `leg_back_ik`, `sword_arm_ik`), 2 Verlet physics chains (`cape_flow`, `ponytail_flow`), and 3 animation clips (`idle`, `run`, `slash`) + multi-track `run_slash`.
   - Added `tendo showcase` CLI command to render Contact Sheets, CDT+Bone wireframe diagnostics, Spine 4.2 bundles, Sprite Sheets, APNG, GIF, and MP4.
+
+## v1.1.0 — Visual QA Refinement #1 (Cyber Ronin)
+- Visual `read_file` review of v1.0.0 caught 4 polish opportunities; all resolved in v1.1.0:
+  - Synchronized additive plasma slash crescent (`sword_slash`) timing & sweep angle to exact blade mid-cleave (`0.34s -> 0.48s -> 0.62s`), eliminating premature F04 arc glow.
+  - Upgraded head & hair art direction: sharp windswept anime bangs crossing the slanted cyan visor, angular jawline, respirator vents, and anime hair halo sheen.
+  - Upgraded katana to graceful curved tachi silhouette with plasma cutting edge + tip flare + gold pommel.
+  - Enhanced Verlet cape & ponytail wind gusts for livelier S-curve fabric billowing and widened `run` IK stride.
+- Verified with `RUSTFLAGS="-D warnings"` test + clippy + second `read_file` visual inspection.
