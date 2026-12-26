@@ -1,0 +1,25 @@
+# Tendo Declarative 2D Rigging & Animation DSL (~15 lines)
+rig samurai_bot size=440x440 fps=60 source=./showcase_out/cyber_ronin/cyber_ronin_layers.psd
+bone root at 0,-155
+bone hips parent=root at 0,131 len=30 rot=90
+bone chest parent=hips at 30,0 len=56
+bone head parent=chest at 58,0 len=56
+bone cape0 parent=chest at 50,14 len=46 rot=150
+bone cape1 parent=cape0 at 46,0 len=48 rot=6
+bone cape2 parent=cape1 at 48,0 len=48 rot=4
+bone arm_u parent=chest at 46,18 len=41 rot=-157
+bone arm_l parent=arm_u at 41,0 len=37 rot=52
+bone hand_ik parent=root at 34,159
+slot cape bone=cape0 bind=cape0,cape1,cape2 skin=dqs spacing=16
+slot torso bone=hips bind=hips,chest skin=dqs spacing=14
+slot head bone=head bind=head skin=dqs spacing=15
+slot arm_front bone=arm_u bind=arm_u,arm_l skin=dqs spacing=13
+ik sword_arm bones=arm_u,arm_l target=hand_ik bend=+ softness=5
+physics cape_flow bones=cape0,cape1,cape2 solver=verlet gravity=210 wind=-240 gust=140 damping=0.14
+anim idle duration=1.2 loop=true
+  key hips.translate 0.0=(0,0) 0.6=(0,-5) 1.2=(0,0) curve=ease
+  key chest.rotate 0.0=-2 0.6=3 1.2=-2 curve=ease
+  key hand_ik.translate 0.0=(0,0) 0.6=(8,10) 1.2=(0,0) curve=ease
+anim attack duration=0.8 loop=true
+  key chest.rotate 0.0=0 0.25=18 0.48=-20 0.8=0 curve=snappy
+  key hand_ik.translate 0.0=(0,0) 0.25=(-35,55) 0.48=(42,-20) 0.8=(0,0) curve=snappy
