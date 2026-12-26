@@ -112,3 +112,9 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Upgraded katana to graceful curved tachi silhouette with plasma cutting edge + tip flare + gold pommel.
   - Enhanced Verlet cape & ponytail wind gusts for livelier S-curve fabric billowing and widened `run` IK stride.
 - Verified with `RUSTFLAGS="-D warnings"` test + clippy + second `read_file` visual inspection.
+
+## v1.2.0 — Milestone 2: Original Showcase Creature #2 — Aether Leviathan
+- Added `src/showcase/leviathan.rs`:
+  - Bioluminescent pelagic-astral winged creature with 8 layered SDF textures (articulated near/far gossamer wings with iridescent veins, 4 multi-segment flexible tentacles with glowing nodes, horned leviathan mantle, and additive pulsing astral aura).
+  - 24-bone rig combining 4-bone FABRIK IK (`tentacle_fabrik`) + 3 Verlet tentacle physics chains + 2-segment articulated wing bones with phase-lagging tips.
+  - Wired into `tendo showcase leviathan`, Spine 4.2 JSON validated, and eval checked.

@@ -1,6 +1,7 @@
 //! Built-in studio-grade original 2D character & creature showcases for visual QA,
 //! benchmarks, and end-to-end demonstrations.
 
+pub mod leviathan;
 pub mod ronin;
 
 use crate::animation::RigAsset;

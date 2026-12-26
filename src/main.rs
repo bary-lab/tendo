@@ -394,6 +394,10 @@ fn run_showcase(args: &[String]) -> Result<(), String> {
         let sheet = compose_contact_sheet(&frames, 4, "CYBER_RONIN | MULTITRACK RUN+SLASH", 8.0 / 0.9);
         sheet.save_png(out_dir.join("cyber_ronin/cyber_ronin_run_slash_contact.png"))?;
     }
+    if target == "leviathan" || target == "all" {
+        let asset = tendo::showcase::leviathan::build_aether_leviathan();
+        export_one_showcase(&asset, out_dir, fps, full_media)?;
+    }
     Ok(())
 }
 
