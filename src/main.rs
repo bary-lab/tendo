@@ -12,7 +12,8 @@ use tendo::export::{
 };
 use tendo::mcp::McpServer;
 use tendo::renderer::{
-    DebugOverlayConfig, RenderConfig, compose_contact_sheet, render_sequence_parallel,
+    DebugOverlayConfig, RenderConfig, compose_contact_sheet, render_motion_blur_sequence_parallel,
+    render_sequence_parallel,
 };
 use tendo::spine_io::export_spine_bundle;
 use tendo::spine_skel::{export_spine_skel_bundle, import_spine_skel};
@@ -23,7 +24,7 @@ fn print_help() {
 
 USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-                     [--fps 60] [--ssaa 2] [--formats spine,skel,sheet,apng,gif,mp4,contact,wireframe] [--autofix]
+                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--formats spine,skel,sheet,apng,gif,mp4,contact,wireframe] [--autofix]
   tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
                      [--formats contact,wireframe,sheet,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
@@ -58,6 +59,9 @@ fn run_build(args: &[String]) -> Result<(), String> {
     let ssaa: u32 = flag_value(args, "--ssaa")
         .and_then(|s| s.parse().ok())
         .unwrap_or(2);
+    let motion_blur: usize = flag_value(args, "--motion-blur")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
     let formats = flag_value(args, "--formats").unwrap_or("spine,sheet,contact,wireframe");
     let autofix = has_flag(args, "--autofix");
 
@@ -160,15 +164,14 @@ fn run_build(args: &[String]) -> Result<(), String> {
             let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(4, 300);
             let mut st = AnimationState::default();
             st.set_track(TrackEntry::new(0, anim_idx));
-            let (poses, _) = rig.bake_sequence(&st, clip.duration, n_frames, 2, false);
-            let frames = render_sequence_parallel(
-                &rig.skeleton,
-                &poses,
+            let frames = render_motion_blur_sequence_parallel(
+                &rig,
+                &st,
                 &atlas,
+                clip.duration,
+                n_frames,
+                motion_blur,
                 &cfg,
-                Some(&rig.constraints),
-                None,
-                None,
             );
             if want("sheet") {
                 let spng = out_p.join(format!("{}_{}_spritesheet.png", rig.skeleton.name, clip.name));
@@ -540,11 +543,11 @@ fn run_showcase(args: &[String]) -> Result<(), String> {
         let st = tendo::showcase::ronin::ronin_multitrack_run_slash(&asset.rig);
         let (poses, _) = asset.rig.bake_sequence(&st, 0.9, 8, 2, false);
         let cfg = RenderConfig {
-            width: 340,
-            height: 340,
+            width: 384,
+            height: 384,
             ssaa: 2,
             camera_center: asset.default_camera_center,
-            zoom: asset.default_zoom * (340.0 / asset.rig.skeleton.width.max(1.0)),
+            zoom: asset.default_zoom * (384.0 / asset.rig.skeleton.width.max(1.0)),
             background: [0, 0, 0, 0],
             ground_shadow: asset.default_ground_shadow,
         };
@@ -559,6 +562,29 @@ fn run_showcase(args: &[String]) -> Result<(), String> {
         );
         let sheet = compose_contact_sheet(&frames, 4, "CYBER_RONIN | MULTITRACK RUN+SLASH", 8.0 / 0.9);
         sheet.save_png(out_dir.join("cyber_ronin/cyber_ronin_run_slash_contact.png"))?;
+
+        // Also export cinematic 4-subframe temporal Motion-Blur Slash contact sheet!
+        if let Some(slash_idx) = asset.rig.find_animation("slash") {
+            let mut st_mb = AnimationState::default();
+            st_mb.set_track(TrackEntry::new(0, slash_idx));
+            let dur = asset.rig.animations[slash_idx].duration;
+            let mb_frames = render_motion_blur_sequence_parallel(
+                &asset.rig,
+                &st_mb,
+                &asset.atlas,
+                dur,
+                8,
+                4,
+                &cfg,
+            );
+            let mb_sheet = compose_contact_sheet(
+                &mb_frames,
+                4,
+                "CYBER_RONIN | SLASH (4X SHUTTER MOTION BLUR)",
+                8.0 / dur,
+            );
+            mb_sheet.save_png(out_dir.join("cyber_ronin/cyber_ronin_slash_motionblur_contact.png"))?;
+        }
     }
     if target == "leviathan" || target == "all" {
         let asset = tendo::showcase::leviathan::build_aether_leviathan();

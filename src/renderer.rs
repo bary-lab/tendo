@@ -2,6 +2,7 @@
 //! supporting premultiplied alpha, SSAA supersampling, Spine 4.2 blend modes,
 //! bone/wireframe/IK/physics diagnostic overlays, and studio Contact Sheet generation.
 
+use crate::animation::{AnimationState, RigAsset};
 use crate::atlas::TextureAtlas;
 use crate::constraints::ConstraintRig;
 use crate::image::RgbaImage;
@@ -80,6 +81,81 @@ impl DebugOverlayConfig {
     }
 }
 
+// ============================================================================
+// ARM64 NEON SIMD 4-Lane Pixel Helpers (with portable scalar fallback)
+// ============================================================================
+
+#[inline(always)]
+fn bilinear_blend4(
+    p00: [f32; 4],
+    p10: [f32; 4],
+    p01: [f32; 4],
+    p11: [f32; 4],
+    w: [f32; 4],
+) -> [f32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{vfmaq_n_f32, vld1q_f32, vmulq_n_f32, vst1q_f32};
+        let mut acc = vmulq_n_f32(vld1q_f32(p00.as_ptr()), w[0]);
+        acc = vfmaq_n_f32(acc, vld1q_f32(p10.as_ptr()), w[1]);
+        acc = vfmaq_n_f32(acc, vld1q_f32(p01.as_ptr()), w[2]);
+        acc = vfmaq_n_f32(acc, vld1q_f32(p11.as_ptr()), w[3]);
+        let mut out = [0.0f32; 4];
+        vst1q_f32(out.as_mut_ptr(), acc);
+        out
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [
+            p00[0] * w[0] + p10[0] * w[1] + p01[0] * w[2] + p11[0] * w[3],
+            p00[1] * w[0] + p10[1] * w[1] + p01[1] * w[2] + p11[1] * w[3],
+            p00[2] * w[0] + p10[2] * w[1] + p01[2] * w[2] + p11[2] * w[3],
+            p00[3] * w[0] + p10[3] * w[1] + p01[3] * w[2] + p11[3] * w[3],
+        ]
+    }
+}
+
+#[inline(always)]
+fn blend_normal_simd(dst: &mut [f32; 4], src: [f32; 4]) {
+    let inv = 1.0 - src[3].clamp(0.0, 1.0);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{vfmaq_n_f32, vld1q_f32, vst1q_f32};
+        let res = vfmaq_n_f32(vld1q_f32(src.as_ptr()), vld1q_f32(dst.as_ptr()), inv);
+        vst1q_f32(dst.as_mut_ptr(), res);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dst[0] = src[0] + dst[0] * inv;
+        dst[1] = src[1] + dst[1] * inv;
+        dst[2] = src[2] + dst[2] * inv;
+        dst[3] = src[3] + dst[3] * inv;
+    }
+}
+
+#[inline(always)]
+fn avg4_simd(a: [f32; 4], b: [f32; 4], c: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{vaddq_f32, vld1q_f32, vmulq_n_f32, vst1q_f32};
+        let s0 = vaddq_f32(vld1q_f32(a.as_ptr()), vld1q_f32(b.as_ptr()));
+        let s1 = vaddq_f32(vld1q_f32(c.as_ptr()), vld1q_f32(d.as_ptr()));
+        let avg = vmulq_n_f32(vaddq_f32(s0, s1), 0.25);
+        let mut out = [0.0f32; 4];
+        vst1q_f32(out.as_mut_ptr(), avg);
+        out
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [
+            (a[0] + b[0] + c[0] + d[0]) * 0.25,
+            (a[1] + b[1] + c[1] + d[1]) * 0.25,
+            (a[2] + b[2] + c[2] + d[2]) * 0.25,
+            (a[3] + b[3] + c[3] + d[3]) * 0.25,
+        ]
+    }
+}
+
 /// Floating-point premultiplied RGBA framebuffer for artifact-free compositing.
 struct FbPremul {
     w: usize,
@@ -103,30 +179,27 @@ impl FbPremul {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn blend_pixel(&mut self, x: usize, y: usize, src: [f32; 4], mode: BlendMode) {
         if src[3] <= 1e-5 && src[0] <= 1e-5 && src[1] <= 1e-5 && src[2] <= 1e-5 {
             return;
         }
         let dst = &mut self.px[y * self.w + x];
-        let sa = src[3].clamp(0.0, 1.0);
-        let da = dst[3].clamp(0.0, 1.0);
-
         match mode {
             BlendMode::Normal => {
-                let inv = 1.0 - sa;
-                dst[0] = src[0] + dst[0] * inv;
-                dst[1] = src[1] + dst[1] * inv;
-                dst[2] = src[2] + dst[2] * inv;
-                dst[3] = sa + da * inv;
+                blend_normal_simd(dst, src);
             }
             BlendMode::Additive => {
+                let sa = src[3].clamp(0.0, 1.0);
+                let da = dst[3].clamp(0.0, 1.0);
                 dst[0] = (dst[0] + src[0]).min(1.0);
                 dst[1] = (dst[1] + src[1]).min(1.0);
                 dst[2] = (dst[2] + src[2]).min(1.0);
                 dst[3] = (da + sa * (1.0 - da)).min(1.0);
             }
             BlendMode::Multiply => {
+                let sa = src[3].clamp(0.0, 1.0);
+                let da = dst[3].clamp(0.0, 1.0);
                 let inv_sa = 1.0 - sa;
                 let inv_da = 1.0 - da;
                 dst[0] = src[0] * dst[0] + src[0] * inv_da + dst[0] * inv_sa;
@@ -135,6 +208,8 @@ impl FbPremul {
                 dst[3] = sa + da * inv_sa;
             }
             BlendMode::Screen => {
+                let sa = src[3].clamp(0.0, 1.0);
+                let da = dst[3].clamp(0.0, 1.0);
                 dst[0] = (src[0] + dst[0] - src[0] * dst[0]).clamp(0.0, 1.0);
                 dst[1] = (src[1] + dst[1] - src[1] * dst[1]).clamp(0.0, 1.0);
                 dst[2] = (src[2] + dst[2] - src[2] * dst[2]).clamp(0.0, 1.0);
@@ -148,8 +223,49 @@ impl FbPremul {
         let out_w = (self.w / ss).max(1);
         let out_h = (self.h / ss).max(1);
         let mut img = RgbaImage::new(out_w as u32, out_h as u32);
-        let inv_n = 1.0 / ((ss * ss) as f32);
 
+        if ss == 1 {
+            for (i, &[pr, pg, pb, pa]) in self.px.iter().enumerate() {
+                if pa > 1e-5 {
+                    let inv_a = 1.0 / pa;
+                    let dst = &mut img.data[i * 4..i * 4 + 4];
+                    dst[0] = ((pr * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst[1] = ((pg * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst[2] = ((pb * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst[3] = (pa.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+            return img;
+        }
+
+        if ss == 2 {
+            let stride = self.w;
+            for oy in 0..out_h {
+                let r0 = (oy * 2) * stride;
+                let r1 = r0 + stride;
+                let out_row = oy * out_w * 4;
+                for ox in 0..out_w {
+                    let sx = ox * 2;
+                    let avg = avg4_simd(
+                        self.px[r0 + sx],
+                        self.px[r0 + sx + 1],
+                        self.px[r1 + sx],
+                        self.px[r1 + sx + 1],
+                    );
+                    if avg[3] > 1e-5 {
+                        let inv_a = 1.0 / avg[3];
+                        let dst = &mut img.data[out_row + ox * 4..out_row + ox * 4 + 4];
+                        dst[0] = ((avg[0] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        dst[1] = ((avg[1] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        dst[2] = ((avg[2] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        dst[3] = (avg[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                }
+            }
+            return img;
+        }
+
+        let inv_n = 1.0 / ((ss * ss) as f32);
         for oy in 0..out_h {
             for ox in 0..out_w {
                 let mut pr = 0.0f32;
@@ -260,17 +376,13 @@ impl PremulAtlas {
 
         let row0 = (y0 as usize) * (self.w as usize);
         let row1 = (y1 as usize) * (self.w as usize);
-        let p00 = self.px[row0 + x0 as usize];
-        let p10 = self.px[row0 + x1 as usize];
-        let p01 = self.px[row1 + x0 as usize];
-        let p11 = self.px[row1 + x1 as usize];
-
-        [
-            p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
-            p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
-            p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
-            p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
-        ]
+        bilinear_blend4(
+            self.px[row0 + x0 as usize],
+            self.px[row0 + x1 as usize],
+            self.px[row1 + x0 as usize],
+            self.px[row1 + x1 as usize],
+            [w00, w10, w01, w11],
+        )
     }
 }
 
@@ -394,42 +506,87 @@ fn rasterize_triangle(
     let mut row_u = (ta.x * row_w0 + tb.x * row_w1 + tc.x * row_w2) * inv_area;
     let mut row_v = (ta.y * row_w0 + tb.y * row_w1 + tc.y * row_w2) * inv_area;
 
-    for y in min_y..=max_y {
-        let mut w0 = row_w0;
-        let mut w1 = row_w1;
-        let mut w2 = row_w2;
-        let mut u = row_u;
-        let mut v = row_v;
+    // Hoist reciprocal edge X-slopes for exact scanline span clipping (zero per-pixel edge tests!)
+    let span_f = (max_x - min_x) as f32;
+    let inv_dx0 = if dx0.abs() > 1e-7 { 1.0 / dx0 } else { 0.0 };
+    let inv_dx1 = if dx1.abs() > 1e-7 { 1.0 / dx1 } else { 0.0 };
+    let inv_dx2 = if dx2.abs() > 1e-7 { 1.0 / dx2 } else { 0.0 };
 
-        let row_off = y * fb.w;
-        for x in min_x..=max_x {
-            if w0 >= eps && w1 >= eps && w2 >= eps {
-                if let Some(mask) = stencil
-                    && mask[row_off + x] == 0
-                {
-                    w0 += dx0;
-                    w1 += dx1;
-                    w2 += dx2;
-                    u += du_dx;
-                    v += dv_dx;
-                    continue;
-                }
-                let mut tex = atlas_img.sample_bilinear(u, v);
-                if tex[3] > 1e-5 {
-                    if !is_white_tint {
-                        tex[0] *= tr;
-                        tex[1] *= tg;
-                        tex[2] *= tb_c;
-                        tex[3] *= ta_c;
+    for y in min_y..=max_y {
+        // Exact analytical X-span intersection of the 3 edge half-planes w_i(x) >= eps!
+        let mut t_lo = 0.0f32;
+        let mut t_hi = span_f;
+        let mut empty = false;
+
+        for &(w, dx, inv_dx) in &[
+            (row_w0, dx0, inv_dx0),
+            (row_w1, dx1, inv_dx1),
+            (row_w2, dx2, inv_dx2),
+        ] {
+            if dx > 1e-7 {
+                t_lo = t_lo.max((eps - w) * inv_dx);
+            } else if dx < -1e-7 {
+                t_hi = t_hi.min((eps - w) * inv_dx);
+            } else if w < eps {
+                empty = true;
+                break;
+            }
+        }
+
+        if !empty && t_lo <= t_hi {
+            let lx0 = t_lo.ceil().max(0.0) as usize;
+            let lx1 = (t_hi.floor() as isize).min(max_x as isize - min_x as isize);
+            if lx1 >= lx0 as isize {
+                let x_start = min_x + lx0;
+                let x_end = min_x + lx1 as usize;
+                let mut u = row_u + (lx0 as f32) * du_dx;
+                let mut v = row_v + (lx0 as f32) * dv_dx;
+                let row_off = y * fb.w;
+
+                if let Some(mask) = stencil {
+                    for x in x_start..=x_end {
+                        if mask[row_off + x] != 0 {
+                            let mut tex = atlas_img.sample_bilinear(u, v);
+                            if tex[3] > 1e-5 {
+                                if !is_white_tint {
+                                    tex[0] *= tr;
+                                    tex[1] *= tg;
+                                    tex[2] *= tb_c;
+                                    tex[3] *= ta_c;
+                                }
+                                fb.blend_pixel(x, y, tex, mode);
+                            }
+                        }
+                        u += du_dx;
+                        v += dv_dx;
                     }
-                    fb.blend_pixel(x, y, tex, mode);
+                } else if is_white_tint && mode == BlendMode::Normal {
+                    // Ultra-hot branchless fast path: unmasked opaque/alpha Normal sprite rendering!
+                    for x in x_start..=x_end {
+                        let tex = atlas_img.sample_bilinear(u, v);
+                        if tex[3] > 1e-5 {
+                            blend_normal_simd(&mut fb.px[row_off + x], tex);
+                        }
+                        u += du_dx;
+                        v += dv_dx;
+                    }
+                } else {
+                    for x in x_start..=x_end {
+                        let mut tex = atlas_img.sample_bilinear(u, v);
+                        if tex[3] > 1e-5 {
+                            if !is_white_tint {
+                                tex[0] *= tr;
+                                tex[1] *= tg;
+                                tex[2] *= tb_c;
+                                tex[3] *= ta_c;
+                            }
+                            fb.blend_pixel(x, y, tex, mode);
+                        }
+                        u += du_dx;
+                        v += dv_dx;
+                    }
                 }
             }
-            w0 += dx0;
-            w1 += dx1;
-            w2 += dx2;
-            u += du_dx;
-            v += dv_dx;
         }
         row_w0 += dy0;
         row_w1 += dy1;
@@ -745,6 +902,65 @@ pub fn blend_motion_blur(frames: &[RgbaImage], weights: &[f32]) -> RgbaImage {
             out.data[base + 2] = ((pb * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             out.data[base + 3] = (pa.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }
+    }
+    out
+}
+
+/// Render an animation sequence with real multi-subframe temporal shutter motion blur!
+/// Bakes `num_frames * subframes` continuous physics-coupled poses, rasterizes all subframes in
+/// parallel across CPU cores, and composites each shutter window with trailing exposure weights.
+pub fn render_motion_blur_sequence_parallel(
+    rig: &RigAsset,
+    state: &AnimationState,
+    atlas: &TextureAtlas,
+    duration: f32,
+    num_frames: usize,
+    subframes: usize,
+    cfg: &RenderConfig,
+) -> Vec<RgbaImage> {
+    let nf = num_frames.max(1);
+    let sf = subframes.clamp(1, 8);
+    if sf == 1 {
+        let (poses, _) = rig.bake_sequence(state, duration, nf, 2, false);
+        return render_sequence_parallel(
+            &rig.skeleton,
+            &poses,
+            atlas,
+            cfg,
+            Some(&rig.constraints),
+            None,
+            None,
+        );
+    }
+
+    let total = nf * sf;
+    let (all_poses, _) = rig.bake_sequence(state, duration, total, 2, false);
+    let all_frames = render_sequence_parallel(
+        &rig.skeleton,
+        &all_poses,
+        atlas,
+        cfg,
+        Some(&rig.constraints),
+        None,
+        None,
+    );
+
+    let weights: Vec<f32> = (0..sf)
+        .map(|i| {
+            let t = (i + 1) as f32 / sf as f32;
+            t * t
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(nf);
+    for fi in 0..nf {
+        let center = fi * sf;
+        let mut window: Vec<RgbaImage> = Vec::with_capacity(sf);
+        for k in (0..sf).rev() {
+            let idx = (center + total - k) % total;
+            window.push(all_frames[idx].clone());
+        }
+        out.push(blend_motion_blur(&window, &weights));
     }
     out
 }
