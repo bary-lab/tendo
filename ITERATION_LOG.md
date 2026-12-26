@@ -231,3 +231,9 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Added `#[cfg(target_arch = "aarch64")]` NEON SIMD (`vfmaq_n_f32` / `vmulq_n_f32` / `vaddq_f32`) 4-lane premultiplied bilinear filtering, branchless Normal SrcOver compositing, and dedicated `2×2` SSAA box downsample (with portable scalar fallback).
   - Real Apple M1 8-core `512×512` speedup vs `v3.0.0`: Cyber Ronin **995.7 -> 1,546.1 fps (+55%)** (2× SSAA **269.2 -> 388.9 fps**), Aether Leviathan **1,110.1 -> 1,437.6 fps (+30%)**, Lumina Portrait (1,936 tris + 2 Clipping masks!) **341.2 -> 692.6 fps (+103%, >2× faster!)** (2× SSAA **112.8 -> 162.8 fps**).
 - Added `render_motion_blur_sequence_parallel`, CLI `--motion-blur <subframes>` flag on `tendo build`, and 4× shutter motion-blur Cyber Ronin slash preview (`cyber_ronin_slash_motionblur_contact.png`).
+
+## v3.6.0 — Multi-Island Independent CDT Triangulation & Curvature-Adaptive Boundary Refinement
+- Upgraded `src/mesh_gen.rs` to extract and independently CDT-triangulate up to 12 disconnected opaque islands per layer (eliminating empty-space bridge triangles on floating particles, earrings, and halo motes!).
+- Replaced uniform boundary subdivision with `subdivide_polygon_adaptive`, refining edges near sharp corners (`> 32°`) to `0.65×` max length for silky curved silhouettes and bending joints.
+- Tuned Cyber Ronin `scarf_ribbon` spring cone (`46° -> 28°`) eliminating acute tip fold on high-speed slash cleave.
+- Verified with `cdt_multi_island_has_zero_empty_bridge_triangles` (**40/40 tests passing**, 100/100 eval across all 3 showcase rigs, 0 clippy warnings across `full` & `lite`).

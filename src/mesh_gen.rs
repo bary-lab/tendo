@@ -167,82 +167,100 @@ pub fn generate_mesh_from_image(img: &RgbaImage, cfg: &MeshGenConfig) -> Generat
         }
     }
 
-    // 2. Marching Squares contour extraction
+    // 2. Marching Squares contour extraction (preserving ALL disconnected outer islands!)
     let loops = marching_squares_contours(&mask, mw, mh);
-
-    // Choose outer contour. If there are multiple disconnected solid islands, check whether the
-    // largest loop covers >= 90% of opaque pixels; otherwise take convex hull of all loop vertices
-    // so small detached particles (e.g. hair highlights/sparks) are still rendered cleanly!
-    let mut contour = if loops.is_empty() {
+    if loops.is_empty() {
         return fallback_quad_mesh(img.width as f32, img.height as f32);
-    } else {
-        let mut best_idx = 0usize;
-        let mut best_area = 0.0f64;
-        let mut total_pos_area = 0.0f64;
-        for (i, lp) in loops.iter().enumerate() {
-            let a = polygon_signed_area(lp);
-            if a > 0.0 {
-                total_pos_area += a;
-                if a > best_area {
-                    best_area = a;
-                    best_idx = i;
-                }
+    }
+
+    // Collect positive-area outer island loops sorted largest-first, discarding tiny speckle
+    // dust (< 12 px^2) and hole contours enclosed inside a larger island.
+    let mut islands: Vec<(f64, Vec<Vec2>)> = loops
+        .into_iter()
+        .filter_map(|lp| {
+            let a = polygon_signed_area(&lp);
+            if a >= 12.0 { Some((a, lp)) } else { None }
+        })
+        .collect();
+    islands.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut outer_islands: Vec<Vec<Vec2>> = Vec::new();
+    for (_area, lp) in islands {
+        let probe = lp[0];
+        let enclosed = outer_islands
+            .iter()
+            .any(|parent| point_in_polygon(probe, parent));
+        if !enclosed {
+            outer_islands.push(lp);
+            if outer_islands.len() >= 12 {
+                break;
             }
         }
-        if best_area > 1.0 && (total_pos_area <= best_area * 1.12 || loops.len() == 1) {
-            loops[best_idx].clone()
-        } else {
-            let all_pts: Vec<Vec2> = loops.into_iter().flatten().collect();
-            convex_hull_ccw(&all_pts)
-        }
-    };
-
-    // Convert from padded mask coords back to image pixel coords and clamp to [0, w] x [0, h]
-    for p in &mut contour {
-        p.x = (p.x - pad as f32).clamp(0.0, img.width as f32);
-        p.y = (p.y - pad as f32).clamp(0.0, img.height as f32);
     }
-
-    // Ensure CCW orientation
-    if polygon_signed_area(&contour) < 0.0 {
-        contour.reverse();
-    }
-
-    // 3. Simplify with RDP, strip collinear spikes, then subdivide long edges (preserving subdivided points!)
-    let mut hull = rdp_simplify_closed(&contour, cfg.rdp_epsilon);
-    hull = clean_polygon(&hull, 0.75, true);
-    hull = subdivide_polygon(&hull, cfg.max_edge_len.max(4.0));
-    hull = clean_polygon(&hull, 0.5, false);
-
-    if hull.len() < 3 || polygon_signed_area(&hull).abs() < 4.0 {
+    if outer_islands.is_empty() {
         return fallback_quad_mesh(img.width as f32, img.height as f32);
     }
-    if polygon_signed_area(&hull) < 0.0 {
-        hull.reverse();
-    }
-    // Check for self-intersection after clamping; if any, safely use convex hull + subdivision
-    if polygon_has_self_intersection(&hull) {
-        hull = subdivide_polygon(&convex_hull_ccw(&hull), cfg.max_edge_len.max(4.0));
+
+    // 3 & 4. Triangulate EACH disconnected island independently with curvature-adaptive CDT
+    // and merge into one unified mesh — ZERO empty-space bridge triangles between islands!
+    let mut all_verts: Vec<Vec2> = Vec::new();
+    let mut all_tris: Vec<[u32; 3]> = Vec::new();
+    let mut primary_hull_len = 0usize;
+
+    for (island_idx, mut contour) in outer_islands.into_iter().enumerate() {
+        for p in &mut contour {
+            p.x = (p.x - pad as f32).clamp(0.0, img.width as f32);
+            p.y = (p.y - pad as f32).clamp(0.0, img.height as f32);
+        }
+        if polygon_signed_area(&contour) < 0.0 {
+            contour.reverse();
+        }
+        let mut hull = rdp_simplify_closed(&contour, cfg.rdp_epsilon);
+        hull = clean_polygon(&hull, 0.75, true);
+        hull = subdivide_polygon_adaptive(&hull, cfg.max_edge_len.max(4.0));
+        hull = clean_polygon(&hull, 0.5, false);
+
+        if hull.len() < 3 || polygon_signed_area(&hull).abs() < 4.0 {
+            continue;
+        }
+        if polygon_signed_area(&hull) < 0.0 {
+            hull.reverse();
+        }
+        if polygon_has_self_intersection(&hull) {
+            hull = subdivide_polygon_adaptive(&convex_hull_ccw(&hull), cfg.max_edge_len.max(4.0));
+        }
+
+        let (iverts, itris, ihull_len) = triangulate_polygon_cdt(&hull, cfg.interior_spacing);
+        if itris.is_empty() {
+            continue;
+        }
+
+        let base = all_verts.len() as u32;
+        if island_idx == 0 {
+            primary_hull_len = ihull_len;
+        }
+        all_verts.extend(iverts);
+        for [a, b, c] in itris {
+            all_tris.push([base + a, base + b, base + c]);
+        }
     }
 
-    // 4. Triangulate via CDT with hexagonal interior Steiner points
-    let (vertices, triangles, hull_len) = triangulate_polygon_cdt(&hull, cfg.interior_spacing);
-    if triangles.is_empty() {
+    if all_tris.is_empty() {
         return fallback_quad_mesh(img.width as f32, img.height as f32);
     }
 
     let inv_w = 1.0 / (img.width.max(1) as f32);
     let inv_h = 1.0 / (img.height.max(1) as f32);
-    let uvs = vertices
+    let uvs = all_verts
         .iter()
         .map(|&p| Vec2::new((p.x * inv_w).clamp(0.0, 1.0), (p.y * inv_h).clamp(0.0, 1.0)))
         .collect();
 
     GeneratedMesh {
-        vertices,
+        vertices: all_verts,
         uvs,
-        triangles,
-        hull_len,
+        triangles: all_tris,
+        hull_len: primary_hull_len,
     }
 }
 
@@ -482,16 +500,40 @@ fn clean_polygon(poly: &[Vec2], min_dist: f32, drop_collinear: bool) -> Vec<Vec2
     cleaned
 }
 
-fn subdivide_polygon(poly: &[Vec2], max_len: f32) -> Vec<Vec2> {
+/// Curvature-adaptive boundary subdivision: refines edges adjacent to sharp bends (`> 32°`)
+/// to `0.65 * max_len` for silky bending joints while keeping flat spans economical.
+fn subdivide_polygon_adaptive(poly: &[Vec2], max_len: f32) -> Vec<Vec2> {
     let n = poly.len();
+    if n < 3 {
+        return poly.to_vec();
+    }
+    // Estimate turning angle at each vertex
+    let mut turn_deg = vec![0.0f32; n];
+    for i in 0..n {
+        let prev = poly[(i + n - 1) % n];
+        let cur = poly[i];
+        let next = poly[(i + 1) % n];
+        let e0 = (cur - prev).normalized();
+        let e1 = (next - cur).normalized();
+        let dot = e0.dot(e1).clamp(-1.0, 1.0);
+        turn_deg[i] = dot.acos() * RAD_TO_DEG;
+    }
+
     let mut out = Vec::with_capacity(n * 2);
     for i in 0..n {
+        let j = (i + 1) % n;
         let a = poly[i];
-        let b = poly[(i + 1) % n];
+        let b = poly[j];
         out.push(a);
         let d = a.distance(b);
-        if d > max_len {
-            let segs = (d / max_len).ceil() as usize;
+        let sharp = turn_deg[i].max(turn_deg[j]) > 32.0;
+        let limit = if sharp {
+            (max_len * 0.65).max(3.5)
+        } else {
+            max_len
+        };
+        if d > limit {
+            let segs = (d / limit).ceil() as usize;
             for k in 1..segs {
                 out.push(a.lerp(b, k as f32 / segs as f32));
             }
@@ -1013,5 +1055,51 @@ mod tests {
         for uv in &mesh.uvs {
             assert!((0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y));
         }
+    }
+
+    #[test]
+    fn cdt_multi_island_has_zero_empty_bridge_triangles() {
+        // Two completely disconnected opaque islands separated by a 50px transparent gap!
+        let mut img = RgbaImage::new(140, 80);
+        for y in 0..80 {
+            for x in 0..140 {
+                let d1 = ((x as f32 - 30.0).powi(2) + (y as f32 - 40.0).powi(2)).sqrt();
+                let d2 = ((x as f32 - 110.0).powi(2) + (y as f32 - 40.0).powi(2)).sqrt();
+                if d1 <= 18.0 || d2 <= 18.0 {
+                    img.set_pixel(x, y, [120, 220, 255, 255]);
+                }
+            }
+        }
+        let cfg = MeshGenConfig {
+            alpha_threshold: 12,
+            dilate_px: 1,
+            rdp_epsilon: 1.4,
+            max_edge_len: 12.0,
+            interior_spacing: 12.0,
+        };
+        let mesh = generate_mesh_from_image(&img, &cfg);
+        let q = mesh.evaluate_quality();
+        assert_eq!(q.inverted_triangles, 0, "multi-island flips: {q:?}");
+        assert_eq!(q.missing_hull_edges, 0, "primary island hull missing: {q:?}");
+        assert!(q.min_angle_deg > 18.0, "sliver in multi-island mesh: {q:?}");
+
+        let covers = |pt: Vec2| -> bool {
+            mesh.triangles.iter().any(|&[i0, i1, i2]| {
+                let a = mesh.vertices[i0 as usize];
+                let b = mesh.vertices[i1 as usize];
+                let c = mesh.vertices[i2 as usize];
+                orient2d(a, b, pt) >= 0.0
+                    && orient2d(b, c, pt) >= 0.0
+                    && orient2d(c, a, pt) >= 0.0
+            })
+        };
+        // Both island centers MUST be covered
+        assert!(covers(Vec2::new(30.0, 40.0)), "left island uncovered");
+        assert!(covers(Vec2::new(110.0, 40.0)), "right island uncovered");
+        // Empty 50px transparent gap at (70, 40) MUST have ZERO bridge triangles!
+        assert!(
+            !covers(Vec2::new(70.0, 40.0)),
+            "transparent gap between disconnected islands must NOT be bridged"
+        );
     }
 }

@@ -1200,14 +1200,14 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
 
     let mut scarf_phys = PhysicsChainData::new("scarf_ribbon", vec![scarf0, scarf1, scarf2]);
     scarf_phys.solver = PhysicsSolver::Spring;
-    scarf_phys.inertia = 0.88;
-    scarf_phys.stiffness = 11.0;
-    scarf_phys.damping = 0.16;
+    scarf_phys.inertia = 0.86;
+    scarf_phys.stiffness = 16.0;
+    scarf_phys.damping = 0.21;
     scarf_phys.gravity = 95.0;
-    scarf_phys.wind_x = -310.0;
-    scarf_phys.wind_gust = 195.0;
-    scarf_phys.wind_freq = 2.6;
-    scarf_phys.max_angle_deg = 46.0;
+    scarf_phys.wind_x = -290.0;
+    scarf_phys.wind_gust = 155.0;
+    scarf_phys.wind_freq = 2.4;
+    scarf_phys.max_angle_deg = 28.0;
 
     let physics_chains = vec![cape_phys, hair_phys, scarf_phys];
 
