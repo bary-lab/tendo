@@ -11,6 +11,7 @@ pub mod export;
 pub mod image;
 pub mod json;
 pub mod math;
+pub mod mcp;
 pub mod mesh_gen;
 pub mod physics;
 pub mod psd;

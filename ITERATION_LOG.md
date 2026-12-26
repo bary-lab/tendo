@@ -93,3 +93,8 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Detects all 6 production anomalies: mesh triangle inversion/hull self-intersection, skinning tear/pinch & unnormalized weights, extreme bone hyper-stretch, loop seam jumps, atlas overlap/UV out-of-bounds, and under-damped physics instability.
   - `evaluate_and_autofix` deterministically repairs UVs, re-normalizes & Laplacian-smooths weights, upgrades LBS -> DQS on collapsing joints, clamps hyper-stretched scale keyframes, stitches loop seams, and stabilizes physics damping, then re-evaluates to verify score = 100.
 - Tests: 28/28 passing, 0 warnings, clippy clean.
+
+## v0.14.0 — Slim 5-Tool MCP Server (`tendo mcp`) & Production CLI
+- Implemented `src/mcp.rs`: JSON-RPC 2.0 stdio MCP server (supporting both newline & `Content-Length:` framing) exposing exactly 5 focused tools: `tendo_compile_dsl`, `tendo_inspect_rig`, `tendo_eval_and_fix`, `tendo_render_preview`, and `tendo_export_assets`.
+- Implemented `src/main.rs` CLI with `tendo build`, `tendo eval [--autofix] [--json]`, and `tendo mcp` subcommands.
+- Tests: 29/29 passing, 0 warnings, clippy clean.
