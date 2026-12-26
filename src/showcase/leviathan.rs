@@ -403,7 +403,7 @@ fn synthesize_leviathan_layers() -> Vec<LayerImage> {
     // 5. Near primary wing (sweeping up-left in foreground)
     let wing_front = build_wing_canvas(Vec2::new(-4.0, 22.0), -1.0, true);
 
-    // 6. Additive pulsing astral halo / bioluminescent star ring
+    // 6. Additive pulsing astral halo + drifting bioluminescent star motes
     let mut aura_cv = VectorCanvas::new(CANVAS, CANVAS);
     aura_cv.paint_sdf(
         |p| (p.distance(w2c(10.0, 18.0)) - 58.0).abs() - 2.2,
@@ -417,6 +417,26 @@ fn synthesize_leviathan_layers() -> Vec<LayerImage> {
         Color::from_rgba8(180, 90, 255, 130),
         12.0,
     );
+    // Sparkling astral energy motes around halo
+    for &(mx, my, mr) in &[
+        (-54.0, 56.0, 4.0),
+        (68.0, 48.0, 3.5),
+        (-68.0, -24.0, 3.2),
+        (58.0, -34.0, 3.8),
+        (12.0, 82.0, 3.4),
+    ] {
+        aura_cv.paint_glow(
+            |p| p.distance(w2c(mx, my)) - mr * 0.5,
+            Color::from_rgba8(120, 255, 250, 180),
+            8.0,
+        );
+        aura_cv.circle(
+            w2c(mx, my),
+            mr,
+            Some(&Brush::Solid(Color::from_rgba8(230, 255, 255, 235))),
+            None,
+        );
+    }
 
     vec![
         make_layer("aura", aura_cv),
@@ -716,11 +736,96 @@ pub fn build_aether_leviathan() -> ShowcaseAsset {
         ],
     );
 
+    // ========================================================================
+    // Animation 2: `glide_surge` (1.2s loop — sleek aerodynamic dive -> explosive lift-surge!)
+    // ========================================================================
+    let mut surge = AnimationClip::new("glide_surge", 1.2, true);
+    surge.add_translate(
+        body,
+        vec![
+            Vec2Keyframe::new(0.0, -18.0, 18.0, Curve::EASE_IN),
+            Vec2Keyframe::new(0.45, 24.0, -24.0, Curve::SNAPPY),
+            surge_v2(0.85, 8.0, 28.0),
+            Vec2Keyframe::new(1.2, -18.0, 18.0, Curve::Linear),
+        ],
+    );
+    surge.add_rotate(
+        body,
+        vec![
+            ScalarKeyframe::new(0.0, -14.0, Curve::EASE_IN),
+            ScalarKeyframe::new(0.45, 16.0, Curve::SNAPPY),
+            ScalarKeyframe::new(0.85, -8.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(1.2, -14.0, Curve::Linear),
+        ],
+    );
+    // Tuck wings sleekly on dive (0.0..0.45s), then snap wide open for lift-surge (0.45..0.90s)!
+    surge.add_rotate(
+        wing_f[0],
+        vec![
+            ScalarKeyframe::new(0.0, -32.0, Curve::EASE_IN),
+            ScalarKeyframe::new(0.42, 36.0, Curve::SNAPPY),
+            ScalarKeyframe::new(0.82, -24.0, Curve::EASE_OUT),
+            ScalarKeyframe::new(1.2, -32.0, Curve::Linear),
+        ],
+    );
+    surge.add_rotate(
+        wing_f[1],
+        vec![
+            ScalarKeyframe::new(0.0, 20.0, Curve::EASE_IN),
+            ScalarKeyframe::new(0.42, -26.0, Curve::SNAPPY),
+            ScalarKeyframe::new(0.82, 16.0, Curve::EASE_OUT),
+            ScalarKeyframe::new(1.2, 20.0, Curve::Linear),
+        ],
+    );
+    surge.add_rotate(
+        wing_b[0],
+        vec![
+            ScalarKeyframe::new(0.0, 30.0, Curve::EASE_IN),
+            ScalarKeyframe::new(0.45, -32.0, Curve::SNAPPY),
+            ScalarKeyframe::new(0.85, 22.0, Curve::EASE_OUT),
+            ScalarKeyframe::new(1.2, 30.0, Curve::Linear),
+        ],
+    );
+    surge.add_rotate(
+        wing_b[1],
+        vec![
+            ScalarKeyframe::new(0.0, -18.0, Curve::EASE_IN),
+            ScalarKeyframe::new(0.45, 24.0, Curve::SNAPPY),
+            ScalarKeyframe::new(0.85, -16.0, Curve::EASE_OUT),
+            ScalarKeyframe::new(1.2, -18.0, Curve::Linear),
+        ],
+    );
+    surge.add_translate(
+        t_fa_target,
+        vec![
+            Vec2Keyframe::new(0.0, -14.0, 26.0, Curve::EASE_IN),
+            Vec2Keyframe::new(0.45, 22.0, -18.0, Curve::SNAPPY),
+            Vec2Keyframe::new(0.85, 4.0, 12.0, Curve::EASE_OUT),
+            Vec2Keyframe::new(1.2, -14.0, 26.0, Curve::Linear),
+        ],
+    );
+    surge.add_rotate(
+        aura_bone,
+        vec![
+            ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+            ScalarKeyframe::new(0.6, 180.0, Curve::Linear),
+            ScalarKeyframe::new(1.2, 360.0, Curve::Linear),
+        ],
+    );
+    surge.slot_color.push(SlotColorTimeline {
+        slot_index: aura_slot,
+        frames: vec![
+            ColorKeyframe { time: 0.0, color: Color::new(1.0, 1.0, 1.0, 0.40), curve: Curve::EASE_IN },
+            ColorKeyframe { time: 0.50, color: Color::new(1.0, 1.0, 1.0, 1.0), curve: Curve::EASE_OUT },
+            ColorKeyframe { time: 1.2, color: Color::new(1.0, 1.0, 1.0, 0.40), curve: Curve::Linear },
+        ],
+    });
+
     let rig = RigAsset {
         skeleton: skel,
         constraints,
         physics_chains,
-        animations: vec![fly],
+        animations: vec![fly, surge],
     };
 
     ShowcaseAsset {
@@ -736,6 +841,10 @@ pub fn build_aether_leviathan() -> ShowcaseAsset {
             opacity: 0.35,
         }),
     }
+}
+
+fn surge_v2(t: f32, x: f32, y: f32) -> Vec2Keyframe {
+    Vec2Keyframe::new(t, x, y, Curve::EASE_OUT)
 }
 
 #[cfg(test)]

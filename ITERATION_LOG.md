@@ -178,3 +178,7 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Added a fluttering crimson & gold neck scarf ribbon (`scarf_tail`, 3-bone `Spring` physics chain) layered over the Verlet cape and Verlet ponytail — demonstrating simultaneous Verlet + Spring hybrid cloth/hair physics on one character.
 - Added 4th animation clip `guard_parry` (defensive high-guard parry & snappy counter-deflect) and grounded elliptical contact shadow (`GroundShadow`).
 - 27 bones, 11 CDT DQS meshes, 4 animation clips + multi-track `run_slash`, 100/100 eval score.
+
+## v2.6.0 — Aether Leviathan Studio Level-Up (`glide_surge` Dive/Lift + Rotating Astral Energy Motes)
+- Enhanced `src/showcase/leviathan.rs` with sparkling bioluminescent star motes orbiting the additive astral ring and soft floating ground shadow (`GroundShadow`).
+- Added 2nd animation clip `glide_surge` (1.2s loop: sleek aerodynamic dive -> snappy power-lift wing snap -> 360° rotating glowing rune halo) alongside `fly`, both scoring 100/100 on `eval`.
