@@ -643,26 +643,40 @@ fn synthesize_lumina_layers() -> Vec<LayerImage> {
     ]
 }
 
-/// Add Live2D-grade eye FFD BlendShapes (`blink` and `happy_squint`) directly onto an eye CDT mesh.
+/// Add Live2D-grade eye FFD BlendShapes (`blink`, `happy_squint`, `look_x`, `look_y`)
+/// directly onto an eye CDT mesh. `look_x`/`look_y` shift interior iris vertices while keeping
+/// the outer almond sclera/lash hull fixed — zero iris spillover!
 fn attach_eye_blendshapes(skel: &mut SkeletonData, slot_name: &str, eye_center: Vec2) {
     let Some(Attachment::Mesh(mesh)) = skel.default_skin.get_mut(slot_name, slot_name) else {
         return;
     };
-    let mut blink_deltas = Vec::with_capacity(mesh.vertices.len());
-    let mut happy_deltas = Vec::with_capacity(mesh.vertices.len());
+    let n = mesh.vertices.len();
+    let mut blink_deltas = Vec::with_capacity(n);
+    let mut happy_deltas = Vec::with_capacity(n);
+    let mut look_x_deltas = Vec::with_capacity(n);
+    let mut look_y_deltas = Vec::with_capacity(n);
 
     let closed_y = eye_center.y - 4.5;
-    for &v in &mesh.vertices {
+    for (vi, &v) in mesh.vertices.iter().enumerate() {
         let dx = (v.x - eye_center.x) / 24.0;
         let dy = v.y - eye_center.y;
-        // Graceful closed-eyelash gentle upward smile arch when blinking (0.12x residual thickness)
         let arch = (1.0 - dx * dx).max(0.0) * 2.2;
         let target_y = closed_y + arch + dy * 0.12;
         blink_deltas.push(Vec2::new(0.0, target_y - v.y));
 
-        // Happy squint: lift lower eyelid smoothly into joyful crescent!
         let happy_dy = if dy < 0.0 { -dy * 0.48 } else { -dy * 0.10 };
         happy_deltas.push(Vec2::new(0.0, happy_dy));
+
+        // Smooth Gaussian interior falloff for iris gaze tracking (outer hull locked = 0.0)
+        let is_hull = vi < mesh.hull_len;
+        let r = v.distance(eye_center);
+        let gaze_w = if is_hull {
+            0.0
+        } else {
+            (1.0 - (r / 17.0).powi(2)).clamp(0.0, 1.0)
+        };
+        look_x_deltas.push(Vec2::new(4.2 * gaze_w, 0.0));
+        look_y_deltas.push(Vec2::new(0.0, 2.8 * gaze_w));
     }
 
     mesh.blendshapes.push(BlendShape {
@@ -673,46 +687,70 @@ fn attach_eye_blendshapes(skel: &mut SkeletonData, slot_name: &str, eye_center: 
         name: "happy_squint".into(),
         deltas: happy_deltas,
     });
+    mesh.blendshapes.push(BlendShape {
+        name: "look_x".into(),
+        deltas: look_x_deltas,
+    });
+    mesh.blendshapes.push(BlendShape {
+        name: "look_y".into(),
+        deltas: look_y_deltas,
+    });
 }
 
-/// Add Live2D-grade mouth phoneme & smile FFD BlendShapes (`mouth_a`, `mouth_o`, `mouth_smile`).
+/// Add complete 5-vowel anime lip-sync (`mouth_a`, `mouth_i`, `mouth_u`, `mouth_e`, `mouth_o`)
+/// plus `mouth_smile` FFD BlendShapes directly onto the mouth CDT mesh.
 fn attach_mouth_blendshapes(skel: &mut SkeletonData, mouth_center: Vec2) {
     let Some(Attachment::Mesh(mesh)) = skel.default_skin.get_mut("mouth", "mouth") else {
         return;
     };
-    let mut deltas_a = Vec::with_capacity(mesh.vertices.len());
-    let mut deltas_o = Vec::with_capacity(mesh.vertices.len());
-    let mut deltas_smile = Vec::with_capacity(mesh.vertices.len());
+    let n = mesh.vertices.len();
+    let mut deltas_a = Vec::with_capacity(n);
+    let mut deltas_i = Vec::with_capacity(n);
+    let mut deltas_u = Vec::with_capacity(n);
+    let mut deltas_e = Vec::with_capacity(n);
+    let mut deltas_o = Vec::with_capacity(n);
+    let mut deltas_smile = Vec::with_capacity(n);
 
     for &v in &mesh.vertices {
         let dx = v.x - mouth_center.x;
         let dy = v.y - mouth_center.y;
 
-        // "Ah" vowel: open mouth vertically, gently widen
+        // "A" (Ah): wide vertical open
         let a_dy = if dy < 0.0 { dy * 1.15 - 3.5 } else { dy * 0.35 + 1.0 };
         deltas_a.push(Vec2::new(dx * 0.12, a_dy));
 
-        // "Oh" vowel: pucker horizontally inward, round vertically
+        // "I" (Ee): wide stretched horizontal vowel
+        deltas_i.push(Vec2::new(dx * 0.42, -dy * 0.32));
+
+        // "U" (Oo): compact pursed center vowel
+        deltas_u.push(Vec2::new(-dx * 0.48, dy * 0.15 - 0.8));
+
+        // "E" (Eh): moderately wide & half-open
+        let e_dy = if dy < 0.0 { dy * 0.65 - 1.8 } else { dy * 0.25 + 0.6 };
+        deltas_e.push(Vec2::new(dx * 0.30, e_dy));
+
+        // "O" (Oh): narrow horizontal, tall round vertical
         let o_dy = if dy < 0.0 { dy * 0.85 - 2.0 } else { dy * 0.55 + 1.2 };
         deltas_o.push(Vec2::new(-dx * 0.38, o_dy));
 
-        // Joyful smile: widen corners & curve outer corners upward!
+        // Joyful smile: wide upturned corners
         let corner_lift = (dx.abs() / 13.0).powi(2) * 5.2;
         deltas_smile.push(Vec2::new(dx * 0.32, corner_lift - dy * 0.18));
     }
 
-    mesh.blendshapes.push(BlendShape {
-        name: "mouth_a".into(),
-        deltas: deltas_a,
-    });
-    mesh.blendshapes.push(BlendShape {
-        name: "mouth_o".into(),
-        deltas: deltas_o,
-    });
-    mesh.blendshapes.push(BlendShape {
-        name: "mouth_smile".into(),
-        deltas: deltas_smile,
-    });
+    for (name, deltas) in [
+        ("mouth_a", deltas_a),
+        ("mouth_i", deltas_i),
+        ("mouth_u", deltas_u),
+        ("mouth_e", deltas_e),
+        ("mouth_o", deltas_o),
+        ("mouth_smile", deltas_smile),
+    ] {
+        mesh.blendshapes.push(BlendShape {
+            name: name.into(),
+            deltas,
+        });
+    }
 }
 
 /// Build Showcase 3: Lumina Portrait (Live2D-class anime portrait with FFD blink/lip-sync + physics hair).
@@ -950,7 +988,7 @@ pub fn build_lumina_portrait() -> ShowcaseAsset {
         );
     }
 
-    // FFD Eye Blink (peaks cleanly at t=0.45s -> F03/F04!) & Happy Squint (peaks at t=1.50s -> F09/F10!)
+    // FFD Eye Blink, Happy Squint & Live2D Iris Gaze Sweep!
     for eye in &["eye_left", "eye_right"] {
         express.add_blendshape(
             *eye,
@@ -973,6 +1011,29 @@ pub fn build_lumina_portrait() -> ShowcaseAsset {
                 ScalarKeyframe::new(1.22, 0.0, Curve::EASE_IN_OUT),
                 ScalarKeyframe::new(1.52, 0.85, Curve::EASE_IN_OUT),
                 ScalarKeyframe::new(1.86, 0.0, Curve::Linear),
+                ScalarKeyframe::new(2.0, 0.0, Curve::Linear),
+            ],
+        );
+        express.add_blendshape(
+            *eye,
+            *eye,
+            "look_x",
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.25, 0.9, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.85, -0.85, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.45, 0.35, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(2.0, 0.0, Curve::Linear),
+            ],
+        );
+        express.add_blendshape(
+            *eye,
+            *eye,
+            "look_y",
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.85, 0.65, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.50, -0.35, Curve::EASE_IN_OUT),
                 ScalarKeyframe::new(2.0, 0.0, Curve::Linear),
             ],
         );
@@ -1017,11 +1078,72 @@ pub fn build_lumina_portrait() -> ShowcaseAsset {
         ],
     );
 
+    // ========================================================================
+    // Animation 2: `lipsync_aiueo` (2.0s full 5-vowel anime dialogue cycle: A -> I -> U -> E -> O)
+    // ========================================================================
+    let mut aiueo = AnimationClip::new("lipsync_aiueo", 2.0, true);
+    aiueo.add_rotate(
+        head,
+        vec![
+            ScalarKeyframe::new(0.0, -3.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(0.65, 4.5, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(1.35, -4.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(2.0, -3.0, Curve::Linear),
+        ],
+    );
+    let vowel_peaks: [(&str, f32); 5] = [
+        ("mouth_a", 0.25),
+        ("mouth_i", 0.62),
+        ("mouth_u", 1.00),
+        ("mouth_e", 1.38),
+        ("mouth_o", 1.72),
+    ];
+    for (vname, peak) in vowel_peaks {
+        let t_start = (peak - 0.22).max(0.0);
+        let t_end = (peak + 0.22).min(2.0);
+        aiueo.add_blendshape(
+            "mouth",
+            "mouth",
+            vname,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+                ScalarKeyframe::new(t_start, 0.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(peak, 0.95, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(t_end, 0.0, Curve::Linear),
+                ScalarKeyframe::new(2.0, 0.0, Curve::Linear),
+            ],
+        );
+    }
+    for eye in &["eye_left", "eye_right"] {
+        aiueo.add_blendshape(
+            *eye,
+            *eye,
+            "look_x",
+            vec![
+                ScalarKeyframe::new(0.0, -0.7, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.0, 0.85, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(2.0, -0.7, Curve::Linear),
+            ],
+        );
+        aiueo.add_blendshape(
+            *eye,
+            *eye,
+            "blink",
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+                ScalarKeyframe::new(0.95, 0.0, Curve::EASE_IN),
+                ScalarKeyframe::new(1.08, 0.92, Curve::EASE_OUT),
+                ScalarKeyframe::new(1.22, 0.0, Curve::Linear),
+                ScalarKeyframe::new(2.0, 0.0, Curve::Linear),
+            ],
+        );
+    }
+
     let rig = RigAsset {
         skeleton: skel,
         constraints: ConstraintRig::default(),
         physics_chains,
-        animations: vec![express],
+        animations: vec![express, aiueo],
     };
 
     ShowcaseAsset {

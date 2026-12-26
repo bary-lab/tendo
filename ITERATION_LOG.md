@@ -182,3 +182,8 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 ## v2.6.0 — Aether Leviathan Studio Level-Up (`glide_surge` Dive/Lift + Rotating Astral Energy Motes)
 - Enhanced `src/showcase/leviathan.rs` with sparkling bioluminescent star motes orbiting the additive astral ring and soft floating ground shadow (`GroundShadow`).
 - Added 2nd animation clip `glide_surge` (1.2s loop: sleek aerodynamic dive -> snappy power-lift wing snap -> 360° rotating glowing rune halo) alongside `fly`, both scoring 100/100 on `eval`.
+
+## v2.7.0 — Lumina Portrait Live2D Level-Up (Interior Iris Gaze Tracking + Full 5-Vowel A/I/U/E/O Lip-Sync)
+- Upgraded `src/showcase/lumina.rs` with interior-vertex Gaussian FFD iris gaze tracking (`look_x`, `look_y`, outer eye hull pinned to prevent sclera spillover).
+- Added all 5 anime dialogue lip-sync vowel BlendShapes (`mouth_a`, `mouth_i`, `mouth_u`, `mouth_e`, `mouth_o`) + `mouth_smile`, and added dedicated `lipsync_aiueo` clip cycling cleanly through A → I → U → E → O + mid-speech blink + horizontal gaze sweep.
+- All BlendShapes bake automatically into Spine 4.2 `"deform"` timelines with 100/100 eval score.
