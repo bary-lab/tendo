@@ -24,3 +24,9 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Arc-length parameterized cubic Bézier `PathConstraintData` (`Fixed`/`Percent` position, `Length`/`Fixed`/`Percent` spacing, `Tangent`/`Chain`/`ChainScale` rotation).
   - Unified ordered `ConstraintRig::apply_all`.
 - Tests: 9/9 passing, 0 warnings, clippy clean.
+
+## v0.4.0 — Pure-Rust PNG/APNG Codec, Layered PSD Reader & MaxRects Texture Atlas
+- Implemented `src/image.rs`: `RgbaImage` with premultiplied bilinear filtering, transparent auto-trim, Porter-Duff compositing, integer SSAA box downsample, full PNG decoder/encoder (adaptive None/Sub/Up/Paeth scanline filtering), and animated APNG encoder.
+- Implemented `src/psd.rs`: lightweight Adobe PSD (`8BPS`) layered parser supporting Raw & PackBits RLE channels, layer bounds, opacity, visibility, and names, plus PSD writer for round-trip verification.
+- Implemented `src/atlas.rs`: MaxRects Best-Short-Side-Fit texture packer with edge-extruded anti-bleed padding gutters and Spine 4.2 `.atlas` text export.
+- Tests: 13/13 passing, 0 warnings, clippy clean.

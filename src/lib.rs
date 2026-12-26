@@ -2,6 +2,9 @@
 //!
 //! Pure-Rust AI-native headless 2D skeletal mesh rigging, deformation, physics & animation engine.
 
+pub mod atlas;
 pub mod constraints;
+pub mod image;
 pub mod math;
+pub mod psd;
 pub mod skeleton;
