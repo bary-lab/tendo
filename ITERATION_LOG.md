@@ -154,3 +154,8 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Multi-core 512×512 render throughput: **495–1,305 fps** (SSAA 1×) and **150–404 fps** (SSAA 2×); Pose+IK+Physics **64k–199k poses/s**.
   - Exported all production formats (`Spine 4.2`, `PSD`, `SpriteSheet`, `APNG`, `GIF`, `MP4`, `Contact Sheet`, `Wireframe`) for all 3 showcase rigs with **100/100 eval score**.
 - Published `BENCHMARK_REPORT.md`.
+
+## v2.1.0 — Bilingual Documentation, Curated Showcase Previews & Final Zero-Warning Audit
+- Published comprehensive English `README.md` and Simplified Chinese `README.zh-CN.md` with embedded curated Contact Sheet & CDT/Bone wireframe previews (`docs/previews/`).
+- Verified final release across all 34 tests (32 unit + 2 end-to-end integration), `RUSTFLAGS="-D warnings"`, `cargo clippy --all-targets -- -D warnings`, and both `release-lite` (655 KB) and `release` (720 KB) profiles.
+- Confirmed zero remote Git repositories (`git remote -v` empty), 100% local-only history across 22 tagged releases (`v0.1.0` -> `v2.1.0`).
