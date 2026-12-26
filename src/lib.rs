@@ -10,5 +10,6 @@ pub mod math;
 pub mod mesh_gen;
 pub mod physics;
 pub mod psd;
+pub mod renderer;
 pub mod skeleton;
 pub mod skinning;

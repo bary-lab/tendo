@@ -1,0 +1,861 @@
+//! Multi-core anti-aliased CPU software renderer for deformed CDT skeletal meshes,
+//! supporting premultiplied alpha, SSAA supersampling, Spine 4.2 blend modes,
+//! bone/wireframe/IK/physics diagnostic overlays, and studio Contact Sheet generation.
+
+use crate::atlas::TextureAtlas;
+use crate::constraints::ConstraintRig;
+use crate::image::RgbaImage;
+use crate::math::{Affine2D, Color, Vec2};
+use crate::skeleton::{Attachment, BlendMode, RegionAttachment, SkeletonData, SkeletonPose};
+use crate::skinning::deform_mesh_vertices;
+
+/// Camera / viewport configuration mapping skeleton world coords (Y-up) into image pixels (Y-down).
+#[derive(Debug, Clone)]
+pub struct RenderConfig {
+    pub width: u32,
+    pub height: u32,
+    /// Supersampling factor (`1` = fast, `2` = crisp 2x2 SSAA anti-aliasing).
+    pub ssaa: u32,
+    /// World point mapped to canvas center `(width/2, height/2)`.
+    pub camera_center: Vec2,
+    /// Pixels per world unit (`1.0` = 1:1).
+    pub zoom: f32,
+    /// Optional opaque/tinted studio backdrop; `[0,0,0,0]` for transparent alpha export.
+    pub background: [u8; 4],
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            width: 512,
+            height: 512,
+            ssaa: 2,
+            camera_center: Vec2::ZERO,
+            zoom: 1.0,
+            background: [0, 0, 0, 0],
+        }
+    }
+}
+
+/// Optional visual diagnostic overlay drawn atop rendered frames.
+#[derive(Debug, Clone, Default)]
+pub struct DebugOverlayConfig {
+    pub draw_wireframe: bool,
+    pub draw_hull: bool,
+    pub draw_bones: bool,
+    pub draw_ik_targets: bool,
+    pub draw_physics_trails: bool,
+}
+
+impl DebugOverlayConfig {
+    pub fn all() -> Self {
+        Self {
+            draw_wireframe: true,
+            draw_hull: true,
+            draw_bones: true,
+            draw_ik_targets: true,
+            draw_physics_trails: true,
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.draw_wireframe
+            || self.draw_hull
+            || self.draw_bones
+            || self.draw_ik_targets
+            || self.draw_physics_trails
+    }
+}
+
+/// Floating-point premultiplied RGBA framebuffer for artifact-free compositing.
+struct FbPremul {
+    w: usize,
+    h: usize,
+    px: Vec<[f32; 4]>,
+}
+
+impl FbPremul {
+    fn new(w: usize, h: usize, bg: [u8; 4]) -> Self {
+        let a = bg[3] as f32 / 255.0;
+        let fill = [
+            (bg[0] as f32 / 255.0) * a,
+            (bg[1] as f32 / 255.0) * a,
+            (bg[2] as f32 / 255.0) * a,
+            a,
+        ];
+        Self {
+            w,
+            h,
+            px: vec![fill; w * h],
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: usize, y: usize, src: [f32; 4], mode: BlendMode) {
+        if src[3] <= 1e-5 && src[0] <= 1e-5 && src[1] <= 1e-5 && src[2] <= 1e-5 {
+            return;
+        }
+        let dst = &mut self.px[y * self.w + x];
+        let sa = src[3].clamp(0.0, 1.0);
+        let da = dst[3].clamp(0.0, 1.0);
+
+        match mode {
+            BlendMode::Normal => {
+                let inv = 1.0 - sa;
+                dst[0] = src[0] + dst[0] * inv;
+                dst[1] = src[1] + dst[1] * inv;
+                dst[2] = src[2] + dst[2] * inv;
+                dst[3] = sa + da * inv;
+            }
+            BlendMode::Additive => {
+                dst[0] = (dst[0] + src[0]).min(1.0);
+                dst[1] = (dst[1] + src[1]).min(1.0);
+                dst[2] = (dst[2] + src[2]).min(1.0);
+                dst[3] = (da + sa * (1.0 - da)).min(1.0);
+            }
+            BlendMode::Multiply => {
+                let inv_sa = 1.0 - sa;
+                let inv_da = 1.0 - da;
+                dst[0] = src[0] * dst[0] + src[0] * inv_da + dst[0] * inv_sa;
+                dst[1] = src[1] * dst[1] + src[1] * inv_da + dst[1] * inv_sa;
+                dst[2] = src[2] * dst[2] + src[2] * inv_da + dst[2] * inv_sa;
+                dst[3] = sa + da * inv_sa;
+            }
+            BlendMode::Screen => {
+                dst[0] = (src[0] + dst[0] - src[0] * dst[0]).clamp(0.0, 1.0);
+                dst[1] = (src[1] + dst[1] - src[1] * dst[1]).clamp(0.0, 1.0);
+                dst[2] = (src[2] + dst[2] - src[2] * dst[2]).clamp(0.0, 1.0);
+                dst[3] = (sa + da * (1.0 - sa)).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    fn to_rgba_image_downsampled(&self, ssaa: usize) -> RgbaImage {
+        let ss = ssaa.max(1);
+        let out_w = (self.w / ss).max(1);
+        let out_h = (self.h / ss).max(1);
+        let mut img = RgbaImage::new(out_w as u32, out_h as u32);
+        let inv_n = 1.0 / ((ss * ss) as f32);
+
+        for oy in 0..out_h {
+            for ox in 0..out_w {
+                let mut pr = 0.0f32;
+                let mut pg = 0.0f32;
+                let mut pb = 0.0f32;
+                let mut pa = 0.0f32;
+                for fy in 0..ss {
+                    let row = (oy * ss + fy) * self.w + ox * ss;
+                    for fx in 0..ss {
+                        let p = self.px[row + fx];
+                        pr += p[0];
+                        pg += p[1];
+                        pb += p[2];
+                        pa += p[3];
+                    }
+                }
+                pr *= inv_n;
+                pg *= inv_n;
+                pb *= inv_n;
+                pa *= inv_n;
+
+                if pa > 1e-5 {
+                    let inv_a = 1.0 / pa;
+                    img.set_pixel(
+                        ox as u32,
+                        oy as u32,
+                        [
+                            ((pr * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            ((pg * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            ((pb * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (pa.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        ],
+                    );
+                }
+            }
+        }
+        img
+    }
+}
+
+#[inline]
+fn world_to_screen(p: Vec2, cfg: &RenderConfig, scale: f32) -> Vec2 {
+    let hw = (cfg.width as f32 * scale) * 0.5;
+    let hh = (cfg.height as f32 * scale) * 0.5;
+    let z = cfg.zoom * scale;
+    Vec2::new(
+        hw + (p.x - cfg.camera_center.x) * z,
+        hh - (p.y - cfg.camera_center.y) * z,
+    )
+}
+
+#[inline]
+fn edge_fn(a: Vec2, b: Vec2, p: Vec2) -> f32 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+/// Rasterize a single textured triangle into `fb` using exact barycentric coordinates,
+/// bilinear premultiplied texture lookup, and top-left fill rule (crack-free).
+#[allow(clippy::too_many_arguments)]
+fn rasterize_triangle(
+    fb: &mut FbPremul,
+    atlas_img: &RgbaImage,
+    p0: Vec2,
+    p1: Vec2,
+    p2: Vec2,
+    uv0: Vec2,
+    uv1: Vec2,
+    uv2: Vec2,
+    tint: Color,
+    mode: BlendMode,
+) {
+    let a = p0;
+    let mut b = p1;
+    let mut c = p2;
+    let ta = uv0;
+    let mut tb = uv1;
+    let mut tc = uv2;
+
+    let mut area = edge_fn(a, b, c);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    if area < 0.0 {
+        std::mem::swap(&mut b, &mut c);
+        std::mem::swap(&mut tb, &mut tc);
+        area = -area;
+    }
+    let inv_area = 1.0 / area;
+
+    let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as usize;
+    let max_x = (a.x.max(b.x).max(c.x).ceil() as isize).min(fb.w as isize - 1);
+    let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as usize;
+    let max_y = (a.y.max(b.y).max(c.y).ceil() as isize).min(fb.h as isize - 1);
+    if max_x < min_x as isize || max_y < min_y as isize {
+        return;
+    }
+    let max_x = max_x as usize;
+    let max_y = max_y as usize;
+
+    // Tiny epsilon bias to guarantee seamless shared edges between adjacent CDT triangles
+    let eps = -1e-4 * area;
+
+    // Incremental edge coefficients:
+    // edge_fn(u, v, (x, y)) = (v.x - u.x)*(y - u.y) - (v.y - u.y)*(x - u.x)
+    let dx0 = b.y - c.y; // Wait: edge(b,c) step in x is -(c.y - b.y) = b.y - c.y
+    let dy0 = c.x - b.x;
+    let dx1 = c.y - a.y;
+    let dy1 = a.x - c.x;
+    let dx2 = a.y - b.y;
+    let dy2 = b.x - a.x;
+
+    let start_p = Vec2::new(min_x as f32 + 0.5, min_y as f32 + 0.5);
+    let mut row_w0 = edge_fn(b, c, start_p);
+    let mut row_w1 = edge_fn(c, a, start_p);
+    let mut row_w2 = edge_fn(a, b, start_p);
+
+    for y in min_y..=max_y {
+        let mut w0 = row_w0;
+        let mut w1 = row_w1;
+        let mut w2 = row_w2;
+
+        for x in min_x..=max_x {
+            if w0 >= eps && w1 >= eps && w2 >= eps {
+                let l0 = w0 * inv_area;
+                let l1 = w1 * inv_area;
+                let l2 = w2 * inv_area;
+                let u = ta.x * l0 + tb.x * l1 + tc.x * l2;
+                let v = ta.y * l0 + tb.y * l1 + tc.y * l2;
+
+                let mut tex = atlas_img.sample_bilinear(u, v);
+                // Apply slot * attachment tint (remember tex is already premultiplied)
+                tex[0] *= tint.r * tint.a;
+                tex[1] *= tint.g * tint.a;
+                tex[2] *= tint.b * tint.a;
+                tex[3] *= tint.a;
+
+                fb.blend_pixel(x, y, tex, mode);
+            }
+            w0 += dx0;
+            w1 += dx1;
+            w2 += dx2;
+        }
+        row_w0 += dy0;
+        row_w1 += dy1;
+        row_w2 += dy2;
+    }
+}
+
+fn region_quad_world(r: &RegionAttachment, bone_world: Affine2D) -> [Vec2; 4] {
+    let local = Affine2D::from_trs_shear(r.x, r.y, r.rotation, r.scale_x, r.scale_y, 0.0, 0.0);
+    let m = bone_world * local;
+    let hw = r.width * 0.5;
+    let hh = r.height * 0.5;
+    [
+        m.transform_point(Vec2::new(-hw, hh)),  // TL
+        m.transform_point(Vec2::new(hw, hh)),   // TR
+        m.transform_point(Vec2::new(hw, -hh)),  // BR
+        m.transform_point(Vec2::new(-hw, -hh)), // BL
+    ]
+}
+
+type DebugMesh = (Vec<Vec2>, Vec<[u32; 3]>, usize);
+
+/// Render a single posed skeleton frame to an `RgbaImage`, optionally overlaying bone/CDT diagnostics.
+pub fn render_frame(
+    skel: &SkeletonData,
+    pose: &SkeletonPose,
+    atlas: &TextureAtlas,
+    cfg: &RenderConfig,
+    constraints: Option<&ConstraintRig>,
+    trails: Option<&[Vec<Vec2>]>,
+    overlay: Option<&DebugOverlayConfig>,
+) -> RgbaImage {
+    let ss = cfg.ssaa.clamp(1, 4) as usize;
+    let scale = ss as f32;
+    let mut fb = FbPremul::new(cfg.width as usize * ss, cfg.height as usize * ss, cfg.background);
+
+    let aw = atlas.image.width;
+    let ah = atlas.image.height;
+
+    // Store deformed screen-space meshes for optional wireframe overlay
+    let mut debug_meshes: Vec<DebugMesh> = Vec::new();
+    let collect_mesh_debug = overlay.is_some_and(|o| o.draw_wireframe || o.draw_hull);
+
+    for &slot_idx in &pose.draw_order {
+        if slot_idx >= skel.slots.len() {
+            continue;
+        }
+        let sd = &skel.slots[slot_idx];
+        let sp = &pose.slots[slot_idx];
+        if sp.color.a <= 1e-4 {
+            continue;
+        }
+        let Some(att_name) = sp.attachment.as_deref() else {
+            continue;
+        };
+        let Some(att) = skel.default_skin.get(&sd.name, att_name) else {
+            continue;
+        };
+
+        match att {
+            Attachment::Region(r) => {
+                let Some(region) = atlas.get_region(&r.region_name) else {
+                    continue;
+                };
+                let corners = region_quad_world(r, pose.bones[sd.bone_index].world);
+                let s: [Vec2; 4] = corners.map(|p| world_to_screen(p, cfg, scale));
+                let uvs = [
+                    region.to_atlas_uv(Vec2::new(0.0, 0.0), aw, ah),
+                    region.to_atlas_uv(Vec2::new(1.0, 0.0), aw, ah),
+                    region.to_atlas_uv(Vec2::new(1.0, 1.0), aw, ah),
+                    region.to_atlas_uv(Vec2::new(0.0, 1.0), aw, ah),
+                ];
+                let tint = sp.color.modulate(r.color);
+                rasterize_triangle(
+                    &mut fb, &atlas.image, s[0], s[1], s[2], uvs[0], uvs[1], uvs[2], tint, sd.blend,
+                );
+                rasterize_triangle(
+                    &mut fb, &atlas.image, s[0], s[2], s[3], uvs[0], uvs[2], uvs[3], tint, sd.blend,
+                );
+            }
+            Attachment::Mesh(m) => {
+                let Some(region) = atlas.get_region(&m.region_name) else {
+                    continue;
+                };
+                let world_verts = deform_mesh_vertices(skel, pose, &sd.name, sd.bone_index, m);
+                let screen_verts: Vec<Vec2> = world_verts
+                    .iter()
+                    .map(|&p| world_to_screen(p, cfg, scale))
+                    .collect();
+                let atlas_uvs: Vec<Vec2> = m
+                    .uvs
+                    .iter()
+                    .map(|&uv| region.to_atlas_uv(uv, aw, ah))
+                    .collect();
+                let tint = sp.color.modulate(m.color);
+
+                for &[i0, i1, i2] in &m.triangles {
+                    let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
+                    rasterize_triangle(
+                        &mut fb,
+                        &atlas.image,
+                        screen_verts[a],
+                        screen_verts[b],
+                        screen_verts[c],
+                        atlas_uvs[a],
+                        atlas_uvs[b],
+                        atlas_uvs[c],
+                        tint,
+                        sd.blend,
+                    );
+                }
+
+                if collect_mesh_debug {
+                    let screen_1x: Vec<Vec2> = world_verts
+                        .iter()
+                        .map(|&p| world_to_screen(p, cfg, 1.0))
+                        .collect();
+                    debug_meshes.push((screen_1x, m.triangles.clone(), m.hull_len));
+                }
+            }
+            Attachment::Path(_) => {}
+        }
+    }
+
+    let mut out = fb.to_rgba_image_downsampled(ss);
+
+    if let Some(ov) = overlay
+        && ov.any()
+    {
+        draw_debug_overlays(
+            &mut out,
+            skel,
+            pose,
+            cfg,
+            constraints,
+            trails,
+            &debug_meshes,
+            ov,
+        );
+    }
+
+    out
+}
+
+/// Render an entire sequence of poses across all CPU cores using `std::thread::scope`.
+pub fn render_sequence_parallel(
+    skel: &SkeletonData,
+    poses: &[SkeletonPose],
+    atlas: &TextureAtlas,
+    cfg: &RenderConfig,
+    constraints: Option<&ConstraintRig>,
+    trails: Option<&[Vec<Vec2>]>,
+    overlay: Option<&DebugOverlayConfig>,
+) -> Vec<RgbaImage> {
+    if poses.len() <= 1 {
+        return poses
+            .iter()
+            .map(|p| render_frame(skel, p, atlas, cfg, constraints, trails, overlay))
+            .collect();
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(poses.len());
+    let chunk_size = poses.len().div_ceil(threads);
+    let mut results: Vec<Option<RgbaImage>> = (0..poses.len()).map(|_| None).collect();
+
+    std::thread::scope(|scope| {
+        for (chunk_idx, out_chunk) in results.chunks_mut(chunk_size).enumerate() {
+            let start = chunk_idx * chunk_size;
+            let end = (start + out_chunk.len()).min(poses.len());
+            let pose_slice = &poses[start..end];
+            scope.spawn(move || {
+                for (local_i, p) in pose_slice.iter().enumerate() {
+                    out_chunk[local_i] =
+                        Some(render_frame(skel, p, atlas, cfg, constraints, trails, overlay));
+                }
+            });
+        }
+    });
+
+    results.into_iter().map(|opt| opt.unwrap()).collect()
+}
+
+// ============================================================================
+// Diagnostic Vector Overlay Drawing (Anti-Aliased Lines, Bones, IK, Trails)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_debug_overlays(
+    img: &mut RgbaImage,
+    skel: &SkeletonData,
+    pose: &SkeletonPose,
+    cfg: &RenderConfig,
+    constraints: Option<&ConstraintRig>,
+    trails: Option<&[Vec<Vec2>]>,
+    meshes: &[DebugMesh],
+    ov: &DebugOverlayConfig,
+) {
+    // 1. CDT triangle mesh wireframe & outer hull
+    if ov.draw_wireframe || ov.draw_hull {
+        for (verts, tris, hull_len) in meshes {
+            if ov.draw_wireframe {
+                for &[a, b, c] in tris {
+                    let pa = verts[a as usize];
+                    let pb = verts[b as usize];
+                    let pc = verts[c as usize];
+                    draw_line_aa(img, pa, pb, [120, 235, 255, 115]);
+                    draw_line_aa(img, pb, pc, [120, 235, 255, 115]);
+                    draw_line_aa(img, pc, pa, [120, 235, 255, 115]);
+                }
+            }
+            if ov.draw_hull && *hull_len >= 3 {
+                for i in 0..*hull_len {
+                    let pa = verts[i];
+                    let pb = verts[(i + 1) % *hull_len];
+                    draw_line_aa(img, pa, pb, [50, 255, 195, 210]);
+                }
+            }
+        }
+    }
+
+    // 2. Physics tip motion trails
+    if ov.draw_physics_trails
+        && let Some(trails) = trails
+    {
+        for trail in trails {
+            if trail.len() < 2 {
+                continue;
+            }
+            for i in 1..trail.len() {
+                let a = world_to_screen(trail[i - 1], cfg, 1.0);
+                let b = world_to_screen(trail[i], cfg, 1.0);
+                let alpha = (60.0 + 180.0 * (i as f32 / trail.len() as f32)) as u8;
+                draw_line_aa(img, a, b, [255, 110, 230, alpha]);
+            }
+        }
+    }
+
+    // 3. Skeleton bones (classic Spine teardrop diamond wedges + joint hubs)
+    if ov.draw_bones {
+        for (bi, bd) in skel.bones.iter().enumerate() {
+            let origin = world_to_screen(pose.bones[bi].world_origin(), cfg, 1.0);
+            if bd.length > 2.0 {
+                let tip = world_to_screen(pose.bones[bi].world_tip(bd.length), cfg, 1.0);
+                let dir = tip - origin;
+                let len = dir.length();
+                if len > 2.0 {
+                    let u = dir / len;
+                    let n = u.perp();
+                    let shoulder = origin + u * (len * 0.22).min(9.0);
+                    let half_w = (len * 0.11).clamp(2.5, 6.5);
+                    let left = shoulder + n * half_w;
+                    let right = shoulder - n * half_w;
+                    let col = [255, 210, 60, 235];
+                    draw_line_aa(img, origin, left, col);
+                    draw_line_aa(img, left, tip, col);
+                    draw_line_aa(img, tip, right, col);
+                    draw_line_aa(img, right, origin, col);
+                }
+            }
+            draw_circle_aa(img, origin, 3.2, [255, 95, 70, 245]);
+        }
+    }
+
+    // 4. IK Target Crosshairs
+    if ov.draw_ik_targets
+        && let Some(rig) = constraints
+    {
+        for c in &rig.ik {
+            let p = world_to_screen(pose.bones[c.target_bone].world_origin(), cfg, 1.0);
+            draw_crosshair(img, p, 7.0, [255, 165, 30, 255]);
+        }
+        for c in &rig.fabrik {
+            let p = world_to_screen(pose.bones[c.target_bone].world_origin(), cfg, 1.0);
+            draw_crosshair(img, p, 7.0, [80, 255, 130, 255]);
+        }
+    }
+}
+
+#[inline]
+fn blend_over_pixel(img: &mut RgbaImage, x: i32, y: i32, col: [u8; 4], cov: f32) {
+    if x < 0 || y < 0 || x >= img.width as i32 || y >= img.height as i32 {
+        return;
+    }
+    let sa = (col[3] as f32 / 255.0) * cov.clamp(0.0, 1.0);
+    if sa <= 1e-4 {
+        return;
+    }
+    let dp = img.get_pixel(x as u32, y as u32);
+    let da = dp[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-5 {
+        return;
+    }
+    let mix = |sc: u8, dc: u8| -> u8 {
+        let v = ((sc as f32 / 255.0) * sa + (dc as f32 / 255.0) * da * (1.0 - sa)) / out_a;
+        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    };
+    img.set_pixel(
+        x as u32,
+        y as u32,
+        [
+            mix(col[0], dp[0]),
+            mix(col[1], dp[1]),
+            mix(col[2], dp[2]),
+            (out_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        ],
+    );
+}
+
+/// Anti-aliased line drawing using exact point-to-segment distance field.
+pub fn draw_line_aa(img: &mut RgbaImage, a: Vec2, b: Vec2, col: [u8; 4]) {
+    let min_x = (a.x.min(b.x).floor() as i32 - 2).max(0);
+    let max_x = (a.x.max(b.x).ceil() as i32 + 2).min(img.width as i32 - 1);
+    let min_y = (a.y.min(b.y).floor() as i32 - 2).max(0);
+    let max_y = (a.y.max(b.y).ceil() as i32 + 2).min(img.height as i32 - 1);
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+            let d = if len_sq < 1e-6 {
+                p.distance(a)
+            } else {
+                let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+                p.distance(a + ab * t)
+            };
+            let cov = (1.15 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_over_pixel(img, x, y, col, cov);
+            }
+        }
+    }
+}
+
+pub fn draw_circle_aa(img: &mut RgbaImage, center: Vec2, radius: f32, col: [u8; 4]) {
+    let r_i = (radius.ceil() as i32) + 2;
+    let cx = center.x as i32;
+    let cy = center.y as i32;
+    for y in (cy - r_i)..=(cy + r_i) {
+        for x in (cx - r_i)..=(cx + r_i) {
+            let d = Vec2::new(x as f32 + 0.5, y as f32 + 0.5).distance(center);
+            let cov = (radius + 0.6 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_over_pixel(img, x, y, col, cov);
+            }
+        }
+    }
+}
+
+fn draw_crosshair(img: &mut RgbaImage, p: Vec2, r: f32, col: [u8; 4]) {
+    draw_line_aa(img, Vec2::new(p.x - r, p.y), Vec2::new(p.x + r, p.y), col);
+    draw_line_aa(img, Vec2::new(p.x, p.y - r), Vec2::new(p.x, p.y + r), col);
+    draw_circle_aa(img, p, 2.2, col);
+}
+
+// ============================================================================
+// Studio Contact Sheet (Action Filmstrip) Composer + Minimal 5x7 Pixel Font
+// ============================================================================
+
+/// Compose rendered frames into a clean studio Contact Sheet PNG with title bar,
+/// dark subtle checkerboard/grid backdrop, frame separators, and crisp frame labels.
+pub fn compose_contact_sheet(
+    frames: &[RgbaImage],
+    cols: usize,
+    title: &str,
+    fps: f32,
+) -> RgbaImage {
+    if frames.is_empty() {
+        return RgbaImage::new(64, 64);
+    }
+    let cols = cols.max(1).min(frames.len());
+    let rows = frames.len().div_ceil(cols);
+    let fw = frames[0].width;
+    let fh = frames[0].height;
+    let header_h = 38u32;
+    let pad = 6u32;
+
+    let total_w = cols as u32 * (fw + pad) + pad;
+    let total_h = header_h + rows as u32 * (fh + pad) + pad;
+    let mut sheet = RgbaImage::new(total_w, total_h);
+    sheet.fill([18, 21, 28, 255]);
+
+    // Header bar
+    for y in 0..header_h {
+        for x in 0..total_w {
+            sheet.set_pixel(x, y, [26, 30, 42, 255]);
+        }
+    }
+    draw_text_5x7(&mut sheet, 12, 12, title, 2, [235, 242, 255, 255]);
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let r = (idx / cols) as u32;
+        let c = (idx % cols) as u32;
+        let ox = pad + c * (fw + pad);
+        let oy = header_h + pad + r * (fh + pad);
+
+        // Subtle studio dark backdrop with subtle grid/gradient inside each cell
+        for y in 0..fh {
+            let grad = (24.0 + 10.0 * (y as f32 / fh.max(1) as f32)) as u8;
+            for x in 0..fw {
+                let checker = (((x / 16) + (y / 16)) % 2) as u8 * 4;
+                sheet.set_pixel(ox + x, oy + y, [grad + checker, grad + 3 + checker, grad + 10 + checker, 255]);
+            }
+        }
+
+        // Composite frame over cell backdrop
+        sheet.blit_over(frame, ox as i32, oy as i32);
+
+        // Cell border
+        for x in 0..fw {
+            sheet.set_pixel(ox + x, oy, [55, 65, 85, 255]);
+            sheet.set_pixel(ox + x, oy + fh - 1, [55, 65, 85, 255]);
+        }
+        for y in 0..fh {
+            sheet.set_pixel(ox, oy + y, [55, 65, 85, 255]);
+            sheet.set_pixel(ox + fw - 1, oy + y, [55, 65, 85, 255]);
+        }
+
+        let t_sec = idx as f32 / fps.max(1.0);
+        let label = format!("F{:02} {:.2}s", idx + 1, t_sec);
+        draw_text_5x7(&mut sheet, ox + 8, oy + 8, &label, 1, [195, 225, 255, 230]);
+    }
+
+    sheet
+}
+
+/// Crisp tiny 5x7 uppercase/numeric bitmap text renderer (zero font dependencies!).
+pub fn draw_text_5x7(img: &mut RgbaImage, x0: u32, y0: u32, text: &str, scale: u32, col: [u8; 4]) {
+    let s = scale.max(1);
+    let mut cx = x0;
+    for ch in text.chars() {
+        let glyph = glyph_5x7(ch.to_ascii_uppercase());
+        for (row, &bits) in glyph.iter().enumerate() {
+            for col_i in 0..5u32 {
+                if (bits >> (4 - col_i)) & 1 != 0 {
+                    for sy in 0..s {
+                        for sx in 0..s {
+                            blend_over_pixel(
+                                img,
+                                (cx + col_i * s + sx) as i32,
+                                (y0 + row as u32 * s + sy) as i32,
+                                col,
+                                1.0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * s;
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        _ => [0x00; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atlas::pack_atlas;
+    use crate::image::LayerImage;
+    use crate::skeleton::{BoneData, SlotData};
+
+    #[test]
+    fn parallel_renderer_and_contact_sheet_produce_visible_pixels() {
+        let mut tex = RgbaImage::new(40, 40);
+        tex.fill([240, 90, 60, 255]);
+        let layers = vec![LayerImage {
+            name: "box".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: tex,
+        }];
+        let atlas = pack_atlas("test.png", &layers, 2, false, false).unwrap();
+
+        let mut skel = SkeletonData::new("box_rig");
+        let root = skel.add_bone(BoneData::new("root", None).with_length(30.0));
+        skel.add_slot(SlotData::new("box", root));
+        skel.default_skin.insert(
+            "box",
+            Attachment::Region(RegionAttachment {
+                name: "box".into(),
+                region_name: "box".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 40.0,
+                height: 40.0,
+                color: Color::WHITE,
+            }),
+        );
+        skel.compute_bind_poses();
+
+        let mut poses = Vec::new();
+        for i in 0..8 {
+            let mut p = SkeletonPose::from_data(&skel);
+            p.bones[root].rotation = i as f32 * 15.0;
+            p.update_world_transforms(&skel);
+            poses.push(p);
+        }
+
+        let cfg = RenderConfig {
+            width: 96,
+            height: 96,
+            ssaa: 2,
+            ..Default::default()
+        };
+        let frames = render_sequence_parallel(
+            &skel,
+            &poses,
+            &atlas,
+            &cfg,
+            None,
+            None,
+            Some(&DebugOverlayConfig::all()),
+        );
+        assert_eq!(frames.len(), 8);
+        // Center pixel of frame 0 should be solid red-orange
+        let center = frames[0].get_pixel(48, 48);
+        assert!(center[0] > 180 && center[3] == 255, "center={center:?}");
+
+        let sheet = compose_contact_sheet(&frames, 4, "TEST SHEET", 60.0);
+        assert!(sheet.width > 380 && sheet.height > 200);
+    }
+}

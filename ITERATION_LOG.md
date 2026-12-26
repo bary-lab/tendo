@@ -61,3 +61,11 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Multi-track `AnimationState` with `MixBlend::Replace` / `Additive`, bone masks, and smooth crossfades.
   - `RigAsset::bake_sequence` running periodic physics warm-up cycles for seamless looping cloth/hair/tentacle frames.
 - Tests: 21/21 passing, 0 warnings, clippy clean.
+
+## v0.9.0 — Multi-Core Anti-Aliased CPU Renderer, Diagnostic Wireframes & Studio Contact Sheet
+- Implemented `src/renderer.rs`:
+  - Premultiplied floating-point framebuffer rasterizer with configurable 2x2 SSAA anti-aliasing, crack-free incremental barycentric edge stepping, bilinear atlas sampling, and Spine 4.2 blend modes (`Normal`, `Additive`, `Multiply`, `Screen`).
+  - Lock-free multi-core frame rendering via `std::thread::scope` across available CPU cores.
+  - Anti-aliased diagnostic overlays: CDT interior wireframes, hull contours, Spine-style teardrop bones, IK target crosshairs, and physics tip motion trails.
+  - Built-in 5×7 bitmap font & `compose_contact_sheet` for instant 8/12-frame visual QA filmstrips.
+- Tests: 22/22 passing, 0 warnings, clippy clean.
