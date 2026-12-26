@@ -106,4 +106,5 @@ pub struct ShowcaseAsset {
     pub layers: Vec<LayerImage>,
     pub default_camera_center: Vec2,
     pub default_zoom: f32,
+    pub default_ground_shadow: Option<crate::renderer::GroundShadow>,
 }

@@ -402,6 +402,7 @@ fn export_one_showcase(
         camera_center: asset.default_camera_center,
         zoom: asset.default_zoom * (340.0 / asset.rig.skeleton.width.max(1.0)),
         background: [0, 0, 0, 0],
+        ground_shadow: asset.default_ground_shadow,
     };
 
     for (ai, clip) in asset.rig.animations.iter().enumerate() {
@@ -461,6 +462,7 @@ fn export_one_showcase(
                 camera_center: asset.default_camera_center,
                 zoom: asset.default_zoom * (384.0 / asset.rig.skeleton.width.max(1.0)),
                 background: [0, 0, 0, 0],
+                ground_shadow: asset.default_ground_shadow,
             };
             let full_frames = render_sequence_parallel(
                 &asset.rig.skeleton,
@@ -520,6 +522,7 @@ fn run_showcase(args: &[String]) -> Result<(), String> {
             camera_center: asset.default_camera_center,
             zoom: asset.default_zoom * (340.0 / asset.rig.skeleton.width.max(1.0)),
             background: [0, 0, 0, 0],
+            ground_shadow: asset.default_ground_shadow,
         };
         let frames = render_sequence_parallel(
             &asset.rig.skeleton,
@@ -609,6 +612,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             camera_center: asset.default_camera_center,
             zoom: asset.default_zoom * (size as f32 / asset.rig.skeleton.width.max(1.0)),
             background: [0, 0, 0, 0],
+            ground_shadow: None,
         };
         let t_r1 = Instant::now();
         let _f1 = render_sequence_parallel(&asset.rig.skeleton, &poses, &asset.atlas, &cfg1, None, None, None);

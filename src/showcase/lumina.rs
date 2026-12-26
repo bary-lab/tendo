@@ -1030,6 +1030,7 @@ pub fn build_lumina_portrait() -> ShowcaseAsset {
         layers,
         default_camera_center: Vec2::new(0.0, 8.0),
         default_zoom: 1.05,
+        default_ground_shadow: None,
     }
 }
 

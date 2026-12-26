@@ -168,3 +168,8 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 ## v2.3.0 — Direct Spine 4.2 CLI Renderer (`tendo render-spine`) & Full Export-Reimport-Render Integration Test
 - Added `tendo render-spine <skel.json> --atlas <file.atlas> --out <dir>` CLI command enabling direct headless rendering, wireframe diagnostics, `--autofix`, and multi-format export of any Spine 4.2 JSON + `.atlas` asset.
 - Added `spine_4_2_export_reimport_and_render_roundtrip` integration test verifying exported Spine 4.2 assets re-import and render cleanly.
+
+## v2.4.0 — Renderer Quality Upgrade: Soft Grounded Contact Shadow & Temporal Motion Blur
+- Added `GroundShadow` elliptical Gaussian contact shadow compositing inside the premultiplied floating-point framebuffer (`src/renderer.rs`).
+- Added `blend_motion_blur` premultiplied temporal sub-frame shutter accumulator for silky motion trails on high-speed katana strikes & wingbeats.
+- Verified with unit tests (35/35 passing, 0 warnings).

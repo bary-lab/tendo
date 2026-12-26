@@ -729,6 +729,12 @@ pub fn build_aether_leviathan() -> ShowcaseAsset {
         layers,
         default_camera_center: Vec2::new(-18.0, -6.0),
         default_zoom: 0.92,
+        default_ground_shadow: Some(crate::renderer::GroundShadow {
+            center: Vec2::new(-16.0, -162.0),
+            radius_x: 78.0,
+            radius_y: 12.0,
+            opacity: 0.35,
+        }),
     }
 }
 

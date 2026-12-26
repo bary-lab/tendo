@@ -1195,6 +1195,12 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
         layers,
         default_camera_center: Vec2::new(8.0, -6.0),
         default_zoom: 1.02,
+        default_ground_shadow: Some(crate::renderer::GroundShadow {
+            center: Vec2::new(4.0, -158.0),
+            radius_x: 68.0,
+            radius_y: 13.0,
+            opacity: 0.55,
+        }),
     }
 }
 

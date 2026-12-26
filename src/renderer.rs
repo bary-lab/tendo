@@ -9,6 +9,16 @@ use crate::math::{Affine2D, Color, Vec2};
 use crate::skeleton::{Attachment, BlendMode, RegionAttachment, SkeletonData, SkeletonPose};
 use crate::skinning::deform_mesh_vertices;
 
+/// Soft elliptical ground contact shadow rendered beneath a standing/running character.
+#[derive(Debug, Clone, Copy)]
+pub struct GroundShadow {
+    /// Center position in skeleton world coordinates (Y-up).
+    pub center: Vec2,
+    pub radius_x: f32,
+    pub radius_y: f32,
+    pub opacity: f32,
+}
+
 /// Camera / viewport configuration mapping skeleton world coords (Y-up) into image pixels (Y-down).
 #[derive(Debug, Clone)]
 pub struct RenderConfig {
@@ -22,6 +32,8 @@ pub struct RenderConfig {
     pub zoom: f32,
     /// Optional opaque/tinted studio backdrop; `[0,0,0,0]` for transparent alpha export.
     pub background: [u8; 4],
+    /// Optional soft radial ground shadow rendered beneath the character.
+    pub ground_shadow: Option<GroundShadow>,
 }
 
 impl Default for RenderConfig {
@@ -33,6 +45,7 @@ impl Default for RenderConfig {
             camera_center: Vec2::ZERO,
             zoom: 1.0,
             background: [0, 0, 0, 0],
+            ground_shadow: None,
         }
     }
 }
@@ -411,6 +424,33 @@ fn render_frame_cached(
     let scale = ss as f32;
     let mut fb = FbPremul::new(cfg.width as usize * ss, cfg.height as usize * ss, cfg.background);
 
+    // Optional grounded contact shadow ellipse beneath character feet
+    if let Some(sh) = cfg.ground_shadow {
+        let sc = world_to_screen(sh.center, cfg, scale);
+        let rx = (sh.radius_x * cfg.zoom * scale).max(2.0);
+        let ry = (sh.radius_y * cfg.zoom * scale).max(1.0);
+        let min_x = (sc.x - rx * 1.4).floor().max(0.0) as usize;
+        let max_x = ((sc.x + rx * 1.4).ceil() as usize).min(fb.w.saturating_sub(1));
+        let min_y = (sc.y - ry * 1.4).floor().max(0.0) as usize;
+        let max_y = ((sc.y + ry * 1.4).ceil() as usize).min(fb.h.saturating_sub(1));
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5 - sc.y) / ry;
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5 - sc.x) / rx;
+                let r2 = dx * dx + dy * dy;
+                if r2 < 1.96 {
+                    let falloff = (-r2 * 2.1).exp() * sh.opacity.clamp(0.0, 1.0);
+                    fb.blend_pixel(
+                        x,
+                        y,
+                        [0.02 * falloff, 0.03 * falloff, 0.07 * falloff, falloff],
+                        BlendMode::Normal,
+                    );
+                }
+            }
+        }
+    }
+
     let aw = atlas.image.width;
     let ah = atlas.image.height;
 
@@ -569,6 +609,49 @@ pub fn render_sequence_parallel(
     });
 
     results.into_iter().map(|opt| opt.unwrap()).collect()
+}
+
+/// Premultiplied temporal motion-blur accumulator blending multiple shutter sub-frames
+/// (`frames.len() == weights.len()`) into a single crisp anti-aliased RGBA frame.
+pub fn blend_motion_blur(frames: &[RgbaImage], weights: &[f32]) -> RgbaImage {
+    if frames.is_empty() {
+        return RgbaImage::new(1, 1);
+    }
+    if frames.len() == 1 {
+        return frames[0].clone();
+    }
+    let w = frames[0].width;
+    let h = frames[0].height;
+    let count = (w as usize) * (h as usize);
+    let w_sum: f32 = weights.iter().take(frames.len()).sum::<f32>().max(1e-6);
+    let norm_w: Vec<f32> = weights.iter().take(frames.len()).map(|&x| x / w_sum).collect();
+
+    let mut out = RgbaImage::new(w, h);
+    let inv255 = 1.0 / 255.0;
+    for i in 0..count {
+        let mut pr = 0.0f32;
+        let mut pg = 0.0f32;
+        let mut pb = 0.0f32;
+        let mut pa = 0.0f32;
+        let base = i * 4;
+        for (fi, &wt) in norm_w.iter().enumerate() {
+            let d = &frames[fi].data;
+            let a = d[base + 3] as f32 * inv255;
+            let k = a * inv255 * wt;
+            pr += d[base] as f32 * k;
+            pg += d[base + 1] as f32 * k;
+            pb += d[base + 2] as f32 * k;
+            pa += a * wt;
+        }
+        if pa > 1e-5 {
+            let inv_a = 1.0 / pa;
+            out.data[base] = ((pr * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out.data[base + 1] = ((pg * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out.data[base + 2] = ((pb * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out.data[base + 3] = (pa.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -965,5 +1048,24 @@ mod tests {
 
         let sheet = compose_contact_sheet(&frames, 4, "TEST SHEET", 60.0);
         assert!(sheet.width > 380 && sheet.height > 200);
+
+        // Verify ground shadow & motion blur blending
+        let cfg_sh = RenderConfig {
+            ground_shadow: Some(GroundShadow {
+                center: Vec2::new(0.0, -30.0),
+                radius_x: 24.0,
+                radius_y: 8.0,
+                opacity: 0.55,
+            }),
+            ..cfg
+        };
+        let sh_f = render_frame(&skel, &poses[0], &atlas, &cfg_sh, None, None, None);
+        // Shadow center at world (0, -30) -> screen (48, 78) must have soft alpha > 80
+        let sh_px = sh_f.get_pixel(48, 78);
+        assert!(sh_px[3] > 80 && sh_px[3] < 200, "shadow px={sh_px:?}");
+
+        let blurred = blend_motion_blur(&frames[0..3], &[0.2, 0.3, 0.5]);
+        assert_eq!((blurred.width, blurred.height), (96, 96));
+        assert!(blurred.get_pixel(48, 48)[3] > 200);
     }
 }
