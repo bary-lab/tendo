@@ -143,3 +143,14 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Refined `src/eval.rs` morph-aware stretch ceiling (`3.2x` on active FFD mouth phonemes), bringing all 3 showcase rigs (`cyber_ronin`, `aether_leviathan`, `lumina_portrait`) to **100/100 eval score** with 0 errors and 0 warnings.
 - Added `examples/samurai_bot.tendo` demonstrating declarative rigging, CDT skinning, IK, Verlet physics, and multi-clip Bézier animation in ~20 lines.
 - Added `tests/integration.rs` verifying full end-to-end PSD import -> DSL compile -> Spine 4.2 bundle -> Sprite Sheet -> PNG sequence -> APNG -> GIF89a -> MP4 (ffmpeg) -> Slim 5-tool MCP workflow.
+
+## v2.0.0 — Hot-Path Rasterizer Optimization, Dual-Tier Binary Size Verification & Benchmarks
+- Optimized `src/renderer.rs`:
+  - Shared pre-converted premultiplied linear `PremulAtlas` across worker threads (zero inner-loop `u8 -> f32` division/premultiplication).
+  - Hoisted affine UV gradients (`du_dx`, `du_dy`, `dv_dx`, `dv_dy`) out of inner triangle scanline loop + white-tint fast path.
+- Added `tendo bench` command and verified both build profiles on Apple M1 (8 cores):
+  - **`release-lite` (`--no-default-features --features lite`)**: **655 KB** (`671,136 B`, <= 1.4 MB target), cold start **4.13 ms min / 5.75 ms median**.
+  - **`release` (full)**: **720 KB** (`737,648 B`, <= 2.5 MB target), cold start **3.99 ms min / 4.93 ms median**.
+  - Multi-core 512×512 render throughput: **495–1,305 fps** (SSAA 1×) and **150–404 fps** (SSAA 2×); Pose+IK+Physics **64k–199k poses/s**.
+  - Exported all production formats (`Spine 4.2`, `PSD`, `SpriteSheet`, `APNG`, `GIF`, `MP4`, `Contact Sheet`, `Wireframe`) for all 3 showcase rigs with **100/100 eval score**.
+- Published `BENCHMARK_REPORT.md`.

@@ -193,12 +193,80 @@ fn edge_fn(a: Vec2, b: Vec2, p: Vec2) -> f32 {
     (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
 }
 
-/// Rasterize a single textured triangle into `fb` using exact barycentric coordinates,
-/// bilinear premultiplied texture lookup, and top-left fill rule (crack-free).
+/// Pre-converted premultiplied linear-alpha atlas buffer shared read-only across render threads
+/// to eliminate per-pixel u8->f32 divisions and premultiplication in the inner triangle loop.
+struct PremulAtlas {
+    w: u32,
+    h: u32,
+    wf: f32,
+    hf: f32,
+    max_x: f32,
+    max_y: f32,
+    px: Vec<[f32; 4]>,
+}
+
+impl PremulAtlas {
+    fn from_image(img: &RgbaImage) -> Self {
+        let mut px = Vec::with_capacity((img.width as usize) * (img.height as usize));
+        let inv255 = 1.0 / 255.0;
+        for c in img.data.chunks_exact(4) {
+            let a = c[3] as f32 * inv255;
+            let k = a * inv255;
+            px.push([c[0] as f32 * k, c[1] as f32 * k, c[2] as f32 * k, a]);
+        }
+        Self {
+            w: img.width,
+            h: img.height,
+            wf: img.width as f32,
+            hf: img.height as f32,
+            max_x: img.width.saturating_sub(1) as f32,
+            max_y: img.height.saturating_sub(1) as f32,
+            px,
+        }
+    }
+
+    #[inline(always)]
+    fn sample_bilinear(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.w == 0 || self.h == 0 {
+            return [0.0; 4];
+        }
+        let fx = (u * self.wf - 0.5).clamp(0.0, self.max_x);
+        let fy = (v * self.hf - 0.5).clamp(0.0, self.max_y);
+        let x0 = fx as u32;
+        let y0 = fy as u32;
+        let x1 = (x0 + 1).min(self.w - 1);
+        let y1 = (y0 + 1).min(self.h - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let itx = 1.0 - tx;
+        let ity = 1.0 - ty;
+        let w00 = itx * ity;
+        let w10 = tx * ity;
+        let w01 = itx * ty;
+        let w11 = tx * ty;
+
+        let row0 = (y0 as usize) * (self.w as usize);
+        let row1 = (y1 as usize) * (self.w as usize);
+        let p00 = self.px[row0 + x0 as usize];
+        let p10 = self.px[row0 + x1 as usize];
+        let p01 = self.px[row1 + x0 as usize];
+        let p11 = self.px[row1 + x1 as usize];
+
+        [
+            p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+            p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+            p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+            p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+        ]
+    }
+}
+
+/// Rasterize a single textured triangle into `fb` using incremental barycentric edge stepping,
+/// incremental UV stepping, premultiplied bilinear lookup, and crack-free fill rule.
 #[allow(clippy::too_many_arguments)]
 fn rasterize_triangle(
     fb: &mut FbPremul,
-    atlas_img: &RgbaImage,
+    atlas_img: &PremulAtlas,
     p0: Vec2,
     p1: Vec2,
     p2: Vec2,
@@ -236,52 +304,66 @@ fn rasterize_triangle(
     let max_x = max_x as usize;
     let max_y = max_y as usize;
 
-    // Tiny epsilon bias to guarantee seamless shared edges between adjacent CDT triangles
     let eps = -1e-4 * area;
 
-    // Incremental edge coefficients:
-    // edge_fn(u, v, (x, y)) = (v.x - u.x)*(y - u.y) - (v.y - u.y)*(x - u.x)
-    let dx0 = b.y - c.y; // Wait: edge(b,c) step in x is -(c.y - b.y) = b.y - c.y
+    let dx0 = b.y - c.y;
     let dy0 = c.x - b.x;
     let dx1 = c.y - a.y;
     let dy1 = a.x - c.x;
     let dx2 = a.y - b.y;
     let dy2 = b.x - a.x;
 
+    // Precompute affine UV gradients across X and Y (hoisted out of inner pixel loop!)
+    let du_dx = (ta.x * dx0 + tb.x * dx1 + tc.x * dx2) * inv_area;
+    let du_dy = (ta.x * dy0 + tb.x * dy1 + tc.x * dy2) * inv_area;
+    let dv_dx = (ta.y * dx0 + tb.y * dx1 + tc.y * dx2) * inv_area;
+    let dv_dy = (ta.y * dy0 + tb.y * dy1 + tc.y * dy2) * inv_area;
+
+    let tr = tint.r * tint.a;
+    let tg = tint.g * tint.a;
+    let tb_c = tint.b * tint.a;
+    let ta_c = tint.a;
+    let is_white_tint =
+        (tr - 1.0).abs() < 1e-4 && (tg - 1.0).abs() < 1e-4 && (tb_c - 1.0).abs() < 1e-4 && (ta_c - 1.0).abs() < 1e-4;
+
     let start_p = Vec2::new(min_x as f32 + 0.5, min_y as f32 + 0.5);
     let mut row_w0 = edge_fn(b, c, start_p);
     let mut row_w1 = edge_fn(c, a, start_p);
     let mut row_w2 = edge_fn(a, b, start_p);
+    let mut row_u = (ta.x * row_w0 + tb.x * row_w1 + tc.x * row_w2) * inv_area;
+    let mut row_v = (ta.y * row_w0 + tb.y * row_w1 + tc.y * row_w2) * inv_area;
 
     for y in min_y..=max_y {
         let mut w0 = row_w0;
         let mut w1 = row_w1;
         let mut w2 = row_w2;
+        let mut u = row_u;
+        let mut v = row_v;
 
         for x in min_x..=max_x {
             if w0 >= eps && w1 >= eps && w2 >= eps {
-                let l0 = w0 * inv_area;
-                let l1 = w1 * inv_area;
-                let l2 = w2 * inv_area;
-                let u = ta.x * l0 + tb.x * l1 + tc.x * l2;
-                let v = ta.y * l0 + tb.y * l1 + tc.y * l2;
-
                 let mut tex = atlas_img.sample_bilinear(u, v);
-                // Apply slot * attachment tint (remember tex is already premultiplied)
-                tex[0] *= tint.r * tint.a;
-                tex[1] *= tint.g * tint.a;
-                tex[2] *= tint.b * tint.a;
-                tex[3] *= tint.a;
-
-                fb.blend_pixel(x, y, tex, mode);
+                if tex[3] > 1e-5 {
+                    if !is_white_tint {
+                        tex[0] *= tr;
+                        tex[1] *= tg;
+                        tex[2] *= tb_c;
+                        tex[3] *= ta_c;
+                    }
+                    fb.blend_pixel(x, y, tex, mode);
+                }
             }
             w0 += dx0;
             w1 += dx1;
             w2 += dx2;
+            u += du_dx;
+            v += dv_dx;
         }
         row_w0 += dy0;
         row_w1 += dy1;
         row_w2 += dy2;
+        row_u += du_dy;
+        row_v += dv_dy;
     }
 }
 
@@ -305,6 +387,21 @@ pub fn render_frame(
     skel: &SkeletonData,
     pose: &SkeletonPose,
     atlas: &TextureAtlas,
+    cfg: &RenderConfig,
+    constraints: Option<&ConstraintRig>,
+    trails: Option<&[Vec<Vec2>]>,
+    overlay: Option<&DebugOverlayConfig>,
+) -> RgbaImage {
+    let premul = PremulAtlas::from_image(&atlas.image);
+    render_frame_cached(skel, pose, atlas, &premul, cfg, constraints, trails, overlay)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frame_cached(
+    skel: &SkeletonData,
+    pose: &SkeletonPose,
+    atlas: &TextureAtlas,
+    premul: &PremulAtlas,
     cfg: &RenderConfig,
     constraints: Option<&ConstraintRig>,
     trails: Option<&[Vec<Vec2>]>,
@@ -352,10 +449,10 @@ pub fn render_frame(
                 ];
                 let tint = sp.color.modulate(r.color);
                 rasterize_triangle(
-                    &mut fb, &atlas.image, s[0], s[1], s[2], uvs[0], uvs[1], uvs[2], tint, sd.blend,
+                    &mut fb, premul, s[0], s[1], s[2], uvs[0], uvs[1], uvs[2], tint, sd.blend,
                 );
                 rasterize_triangle(
-                    &mut fb, &atlas.image, s[0], s[2], s[3], uvs[0], uvs[2], uvs[3], tint, sd.blend,
+                    &mut fb, premul, s[0], s[2], s[3], uvs[0], uvs[2], uvs[3], tint, sd.blend,
                 );
             }
             Attachment::Mesh(m) => {
@@ -378,7 +475,7 @@ pub fn render_frame(
                     let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
                     rasterize_triangle(
                         &mut fb,
-                        &atlas.image,
+                        premul,
                         screen_verts[a],
                         screen_verts[b],
                         screen_verts[c],
@@ -422,7 +519,8 @@ pub fn render_frame(
     out
 }
 
-/// Render an entire sequence of poses across all CPU cores using `std::thread::scope`.
+/// Render an entire sequence of poses across all CPU cores using `std::thread::scope`,
+/// sharing one pre-converted premultiplied atlas buffer across all worker threads.
 pub fn render_sequence_parallel(
     skel: &SkeletonData,
     poses: &[SkeletonPose],
@@ -432,10 +530,11 @@ pub fn render_sequence_parallel(
     trails: Option<&[Vec<Vec2>]>,
     overlay: Option<&DebugOverlayConfig>,
 ) -> Vec<RgbaImage> {
+    let premul = PremulAtlas::from_image(&atlas.image);
     if poses.len() <= 1 {
         return poses
             .iter()
-            .map(|p| render_frame(skel, p, atlas, cfg, constraints, trails, overlay))
+            .map(|p| render_frame_cached(skel, p, atlas, &premul, cfg, constraints, trails, overlay))
             .collect();
     }
 
@@ -445,6 +544,7 @@ pub fn render_sequence_parallel(
         .min(poses.len());
     let chunk_size = poses.len().div_ceil(threads);
     let mut results: Vec<Option<RgbaImage>> = (0..poses.len()).map(|_| None).collect();
+    let premul_ref = &premul;
 
     std::thread::scope(|scope| {
         for (chunk_idx, out_chunk) in results.chunks_mut(chunk_size).enumerate() {
@@ -453,8 +553,16 @@ pub fn render_sequence_parallel(
             let pose_slice = &poses[start..end];
             scope.spawn(move || {
                 for (local_i, p) in pose_slice.iter().enumerate() {
-                    out_chunk[local_i] =
-                        Some(render_frame(skel, p, atlas, cfg, constraints, trails, overlay));
+                    out_chunk[local_i] = Some(render_frame_cached(
+                        skel,
+                        p,
+                        atlas,
+                        premul_ref,
+                        cfg,
+                        constraints,
+                        trails,
+                        overlay,
+                    ));
                 }
             });
         }

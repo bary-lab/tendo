@@ -21,10 +21,12 @@ fn print_help() {
         "tendo v{} — Pure-Rust AI-Native Headless 2D Skeletal Mesh & Animation Engine
 
 USAGE:
-  tendo build <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-              [--fps 60] [--ssaa 2] [--formats spine,sheet,apng,gif,mp4,contact,wireframe] [--autofix]
-  tendo eval  <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
-  tendo mcp   Start Slim 5-tool JSON-RPC 2.0 MCP Server over stdio
+  tendo build    <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
+                 [--fps 60] [--ssaa 2] [--formats spine,sheet,apng,gif,mp4,contact,wireframe] [--autofix]
+  tendo eval     <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
+  tendo showcase <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
+  tendo bench    [--frames 120] [--size 512]
+  tendo mcp      Start Slim 5-tool JSON-RPC 2.0 MCP Server over stdio
   tendo --version | --help",
         env!("CARGO_PKG_VERSION")
     );
@@ -415,6 +417,114 @@ fn run_showcase(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "vector-synth")]
+fn run_bench(args: &[String]) -> Result<(), String> {
+    use std::time::Instant;
+    let frames_n: usize = flag_value(args, "--frames")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
+    let size: u32 = flag_value(args, "--size")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    println!(
+        "=== tendo v{} Benchmark ({} CPU cores, {}x{}, {} frames) ===",
+        env!("CARGO_PKG_VERSION"),
+        threads,
+        size,
+        size,
+        frames_n
+    );
+
+    type BenchBuilder = (&'static str, fn() -> tendo::showcase::ShowcaseAsset);
+    let builders: [BenchBuilder; 3] = [
+        ("cyber_ronin", tendo::showcase::ronin::build_cyber_ronin),
+        ("aether_leviathan", tendo::showcase::leviathan::build_aether_leviathan),
+        ("lumina_portrait", tendo::showcase::lumina::build_lumina_portrait),
+    ];
+
+    for (label, build_fn) in builders {
+        let t0 = Instant::now();
+        let asset = build_fn();
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let raw_layers_bytes: usize = asset.layers.iter().map(|l| l.image.data.len()).sum();
+        let atlas_raw_bytes = asset.atlas.image.data.len();
+        let atlas_png_bytes = asset.atlas.image.encode_png().len();
+        let mut tris = 0usize;
+        let mut verts = 0usize;
+        for att in asset.rig.skeleton.default_skin.attachments.values() {
+            if let tendo::skeleton::Attachment::Mesh(m) = att {
+                tris += m.triangles.len();
+                verts += m.vertices.len();
+            }
+        }
+
+        // Pose + IK + Physics baking throughput
+        let anim_idx = asset.rig.animations.len().saturating_sub(1);
+        let dur = asset.rig.animations[anim_idx].duration;
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, anim_idx));
+        let t_pose = Instant::now();
+        let (poses, _) = asset.rig.bake_sequence(&st, dur, frames_n, 2, false);
+        let pose_ms = t_pose.elapsed().as_secs_f64() * 1000.0;
+        let total_poses = frames_n * 3; // 2 warmup + 1 baked
+        let poses_per_sec = total_poses as f64 / (pose_ms / 1000.0);
+
+        // Multi-core SSAA=1x & SSAA=2x rendering throughput
+        let cfg1 = RenderConfig {
+            width: size,
+            height: size,
+            ssaa: 1,
+            camera_center: asset.default_camera_center,
+            zoom: asset.default_zoom * (size as f32 / asset.rig.skeleton.width.max(1.0)),
+            background: [0, 0, 0, 0],
+        };
+        let t_r1 = Instant::now();
+        let _f1 = render_sequence_parallel(&asset.rig.skeleton, &poses, &asset.atlas, &cfg1, None, None, None);
+        let r1_s = t_r1.elapsed().as_secs_f64();
+        let fps_1x = frames_n as f64 / r1_s;
+
+        let cfg2 = RenderConfig { ssaa: 2, ..cfg1 };
+        let t_r2 = Instant::now();
+        let _f2 = render_sequence_parallel(&asset.rig.skeleton, &poses, &asset.atlas, &cfg2, None, None, None);
+        let r2_s = t_r2.elapsed().as_secs_f64();
+        let fps_2x = frames_n as f64 / r2_s;
+
+        // Spine 4.2 export + schema roundtrip validation
+        let t_sp = Instant::now();
+        let sp_json = tendo::spine_io::export_spine_json_value(&asset.rig).to_json_string(false);
+        let _ = tendo::spine_io::validate_spine_json(&sp_json)?;
+        let sp_ms = t_sp.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "[{label}] bones={} meshes={} verts={} tris={} | build={:.1}ms | atlas={}x{} fill={:.1}% raw={:.1}KB->png={:.1}KB ({:.1}x vs layers) | pose+IK+phys={:.0} poses/s | render_1x={:.1} fps ({:.1}x 60fps) | render_2x_SSAA={:.1} fps ({:.1}x 60fps) | spine4.2+validate={:.2}ms (json={:.1}KB)",
+            asset.rig.skeleton.bones.len(),
+            asset.rig.skeleton.slots.len(),
+            verts,
+            tris,
+            build_ms,
+            asset.atlas.image.width,
+            asset.atlas.image.height,
+            asset.atlas.fill_ratio() * 100.0,
+            atlas_raw_bytes as f64 / 1024.0,
+            atlas_png_bytes as f64 / 1024.0,
+            raw_layers_bytes as f64 / atlas_png_bytes.max(1) as f64,
+            poses_per_sec,
+            fps_1x,
+            fps_1x / 60.0,
+            fps_2x,
+            fps_2x / 60.0,
+            sp_ms,
+            sp_json.len() as f64 / 1024.0,
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -436,6 +546,8 @@ fn main() -> ExitCode {
         "mcp" => McpServer::new().run_stdio(),
         #[cfg(feature = "vector-synth")]
         "showcase" => run_showcase(&args[1..]),
+        #[cfg(feature = "vector-synth")]
+        "bench" => run_bench(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'. Run `tendo --help`.")),
     };
 
