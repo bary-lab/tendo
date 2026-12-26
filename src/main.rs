@@ -230,6 +230,173 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "vector-synth")]
+fn export_one_showcase(
+    asset: &tendo::showcase::ShowcaseAsset,
+    out_dir: &Path,
+    fps: u16,
+    full_media: bool,
+) -> Result<(), String> {
+    let name = &asset.rig.skeleton.name;
+    let char_dir = out_dir.join(name);
+    std::fs::create_dir_all(&char_dir).map_err(|e| format!("mkdir {}: {e}", char_dir.display()))?;
+
+    // 1. Run QA eval
+    let report = evaluate_rig(&asset.rig, &asset.atlas, 16);
+    println!(
+        "[{name}] eval: score={}/100 passed={} issues={} atlas={}x{} fill={:.1}%",
+        report.score,
+        report.passed,
+        report.issues.len(),
+        asset.atlas.image.width,
+        asset.atlas.image.height,
+        asset.atlas.fill_ratio() * 100.0
+    );
+
+    // 2. Export Spine 4.2 runtime bundle (.json + .atlas + .png)
+    export_spine_bundle(&asset.rig, &asset.atlas, &char_dir, name)?;
+
+    // 3. Export source layered PSD (for verifying real PSD round-trip!)
+    let psd_bytes = tendo::psd::encode_psd(
+        asset.rig.skeleton.width as u32,
+        asset.rig.skeleton.height as u32,
+        &asset.layers,
+    );
+    std::fs::write(char_dir.join(format!("{name}_layers.psd")), psd_bytes)
+        .map_err(|e| format!("write psd: {e}"))?;
+
+    // 4. Render 8-frame Contact Sheet + CDT/Bone Wireframe Diagnostic Sheet for every animation clip
+    let preview_cfg = RenderConfig {
+        width: 340,
+        height: 340,
+        ssaa: 2,
+        camera_center: asset.default_camera_center,
+        zoom: asset.default_zoom * (340.0 / asset.rig.skeleton.width.max(1.0)),
+        background: [0, 0, 0, 0],
+    };
+
+    for (ai, clip) in asset.rig.animations.iter().enumerate() {
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, ai));
+        let (poses, trails) = asset.rig.bake_sequence(&st, clip.duration, 8, 2, true);
+        let frames = render_sequence_parallel(
+            &asset.rig.skeleton,
+            &poses,
+            &asset.atlas,
+            &preview_cfg,
+            Some(&asset.rig.constraints),
+            None,
+            None,
+        );
+        let title = format!("{} | {} (8F SSAA2X)", name.to_uppercase(), clip.name.to_uppercase());
+        let sheet = compose_contact_sheet(&frames, 4, &title, 8.0 / clip.duration);
+        sheet.save_png(char_dir.join(format!("{name}_{}_contact.png", clip.name)))?;
+
+        let ov = DebugOverlayConfig::all();
+        let wire_frames = render_sequence_parallel(
+            &asset.rig.skeleton,
+            &poses,
+            &asset.atlas,
+            &preview_cfg,
+            Some(&asset.rig.constraints),
+            Some(&trails),
+            Some(&ov),
+        );
+        let wire_sheet = compose_contact_sheet(
+            &wire_frames,
+            4,
+            &format!("{title} [CDT+BONES+IK+PHYS]"),
+            8.0 / clip.duration,
+        );
+        wire_sheet.save_png(char_dir.join(format!("{name}_{}_wireframe.png", clip.name)))?;
+
+        if full_media && ai == asset.rig.animations.len() - 1 {
+            let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(16, 90);
+            let mut st_full = AnimationState::default();
+            st_full.set_track(TrackEntry::new(0, ai));
+            let (full_poses, _) = asset.rig.bake_sequence(&st_full, clip.duration, n_frames, 2, false);
+            let full_cfg = RenderConfig {
+                width: 384,
+                height: 384,
+                ssaa: 2,
+                camera_center: asset.default_camera_center,
+                zoom: asset.default_zoom * (384.0 / asset.rig.skeleton.width.max(1.0)),
+                background: [0, 0, 0, 0],
+            };
+            let full_frames = render_sequence_parallel(
+                &asset.rig.skeleton,
+                &full_poses,
+                &asset.atlas,
+                &full_cfg,
+                Some(&asset.rig.constraints),
+                None,
+                None,
+            );
+            export_sprite_sheet(
+                &full_frames,
+                8,
+                fps as f32,
+                char_dir.join(format!("{name}_{}_spritesheet.png", clip.name)),
+                char_dir.join(format!("{name}_{}_spritesheet.json", clip.name)),
+            )?;
+            export_apng_file(
+                &full_frames,
+                fps,
+                char_dir.join(format!("{name}_{}.apng", clip.name)),
+            )?;
+            export_gif_file(
+                &full_frames,
+                fps,
+                char_dir.join(format!("{name}_{}.gif", clip.name)),
+            )?;
+            let _ = export_video_ffmpeg(
+                &full_frames,
+                fps,
+                char_dir.join(format!("{name}_{}.mp4", clip.name)),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vector-synth")]
+fn run_showcase(args: &[String]) -> Result<(), String> {
+    let target = args.first().map(String::as_str).unwrap_or("all");
+    let out_dir = Path::new(flag_value(args, "--out").unwrap_or("./showcase_out"));
+    let fps: u16 = flag_value(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let full_media = has_flag(args, "--media");
+
+    if target == "ronin" || target == "all" {
+        let asset = tendo::showcase::ronin::build_cyber_ronin();
+        export_one_showcase(&asset, out_dir, fps, full_media)?;
+        // Also export multi-track run+slash combo contact sheet!
+        let st = tendo::showcase::ronin::ronin_multitrack_run_slash(&asset.rig);
+        let (poses, _) = asset.rig.bake_sequence(&st, 0.9, 8, 2, false);
+        let cfg = RenderConfig {
+            width: 340,
+            height: 340,
+            ssaa: 2,
+            camera_center: asset.default_camera_center,
+            zoom: asset.default_zoom * (340.0 / asset.rig.skeleton.width.max(1.0)),
+            background: [0, 0, 0, 0],
+        };
+        let frames = render_sequence_parallel(
+            &asset.rig.skeleton,
+            &poses,
+            &asset.atlas,
+            &cfg,
+            Some(&asset.rig.constraints),
+            None,
+            None,
+        );
+        let sheet = compose_contact_sheet(&frames, 4, "CYBER_RONIN | MULTITRACK RUN+SLASH", 8.0 / 0.9);
+        sheet.save_png(out_dir.join("cyber_ronin/cyber_ronin_run_slash_contact.png"))?;
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -249,6 +416,8 @@ fn main() -> ExitCode {
         "build" => run_build(&args[1..]),
         "eval" => run_eval(&args[1..]),
         "mcp" => McpServer::new().run_stdio(),
+        #[cfg(feature = "vector-synth")]
+        "showcase" => run_showcase(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'. Run `tendo --help`.")),
     };
 

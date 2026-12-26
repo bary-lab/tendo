@@ -98,3 +98,9 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Implemented `src/mcp.rs`: JSON-RPC 2.0 stdio MCP server (supporting both newline & `Content-Length:` framing) exposing exactly 5 focused tools: `tendo_compile_dsl`, `tendo_inspect_rig`, `tendo_eval_and_fix`, `tendo_render_preview`, and `tendo_export_assets`.
 - Implemented `src/main.rs` CLI with `tendo build`, `tendo eval [--autofix] [--json]`, and `tendo mcp` subcommands.
 - Tests: 29/29 passing, 0 warnings, clippy clean.
+
+## v1.0.0 — Milestone 1: Original Showcase Character #1 — Cyber Ronin ("Kurogane")
+- Added `src/showcase/mod.rs` and `src/showcase/ronin.rs` (gated under `vector-synth` so `lite` builds stay ultra-compact):
+  - 10 high-craft cel-shaded layered parts (crimson battle cape, twin-ribbon ponytail, armored legs/greaves/tabi boots, cyber-armor chest + glowing core + scarf, visor head with bloom, plasma katana, pauldrons & gauntlets, additive plasma slash arc).
+  - 24-bone hierarchy, 3 two-bone Analytic IK chains (`leg_front_ik`, `leg_back_ik`, `sword_arm_ik`), 2 Verlet physics chains (`cape_flow`, `ponytail_flow`), and 3 animation clips (`idle`, `run`, `slash`) + multi-track `run_slash`.
+  - Added `tendo showcase` CLI command to render Contact Sheets, CDT+Bone wireframe diagnostics, Spine 4.2 bundles, Sprite Sheets, APNG, GIF, and MP4.

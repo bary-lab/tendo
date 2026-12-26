@@ -16,7 +16,10 @@ pub mod mesh_gen;
 pub mod physics;
 pub mod psd;
 pub mod renderer;
+#[cfg(feature = "vector-synth")]
+pub mod showcase;
 pub mod skeleton;
 pub mod skinning;
 pub mod spine_io;
+#[cfg(feature = "vector-synth")]
 pub mod vector;

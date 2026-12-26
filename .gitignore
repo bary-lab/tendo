@@ -2,3 +2,5 @@
 *.DS_Store
 /tmp
 /out_tmp
+/showcase_out
+*.psd
