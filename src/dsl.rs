@@ -956,6 +956,7 @@ pub fn compile_dsl(
             max_angle_deg: pc.max_angle_deg,
             mix: 1.0,
             mass: 1.0,
+            colliders: Vec::new(),
         });
     }
 

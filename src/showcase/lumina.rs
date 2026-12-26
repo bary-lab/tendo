@@ -15,7 +15,7 @@ use crate::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe, Vec2Keyfr
 use crate::constraints::ConstraintRig;
 use crate::image::LayerImage;
 use crate::math::{Color, Vec2};
-use crate::physics::{PhysicsChainData, PhysicsSolver};
+use crate::physics::{CollisionCapsule, PhysicsChainData, PhysicsSolver};
 use crate::showcase::{ShowcaseAsset, attach_cdt_layer, pack_showcase_atlas};
 use crate::skeleton::{
     Attachment, BlendMode, BlendShape, BoneData, ClippingAttachment, SkeletonData, SkinningMode,
@@ -1660,9 +1660,16 @@ pub fn build_lumina_portrait() -> ShowcaseAsset {
     ahoge_phys.wind_freq = 1.2;
     ahoge_phys.max_angle_deg = 30.0;
 
+    // Soft cheek/jaw collision capsule keeps flowing side hair draping naturally outside face!
+    let mut side_l = make_hair_chain("side_hair_l_flow", vec![sh_l0, sh_l1, sh_l2], 16.0, 50.0);
+    let mut side_r = make_hair_chain("side_hair_r_flow", vec![sh_r0, sh_r1, sh_r2], 16.0, 50.0);
+    let face_capsule = CollisionCapsule::new(head, Vec2::new(30.0, 0.0), Vec2::new(115.0, 0.0), 68.0);
+    side_l.colliders.push(face_capsule);
+    side_r.colliders.push(face_capsule);
+
     let physics_chains = vec![
-        make_hair_chain("side_hair_l_flow", vec![sh_l0, sh_l1, sh_l2], 16.0, 50.0),
-        make_hair_chain("side_hair_r_flow", vec![sh_r0, sh_r1, sh_r2], 16.0, 50.0),
+        side_l,
+        side_r,
         make_hair_chain("back_hair_l_flow", vec![bh_l0, bh_l1], 24.0, 32.0),
         make_hair_chain("back_hair_r_flow", vec![bh_r0, bh_r1], 24.0, 32.0),
         ahoge_phys,

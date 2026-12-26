@@ -13,7 +13,7 @@ use crate::animation::{
 use crate::constraints::{ConstraintRig, IkConstraintData};
 use crate::image::LayerImage;
 use crate::math::{Color, Vec2};
-use crate::physics::{PhysicsChainData, PhysicsSolver};
+use crate::physics::{CollisionCapsule, PhysicsChainData, PhysicsSolver};
 use crate::showcase::{ShowcaseAsset, attach_cdt_layer, pack_showcase_atlas};
 use crate::skeleton::{BlendMode, BoneData, SkeletonData, SkinningMode};
 use crate::vector::{BezierPath, Brush, PaintBlend, Stroke, VectorCanvas, sample_smooth_ribbon};
@@ -1186,6 +1186,13 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
     cape_phys.wind_gust = 220.0;
     cape_phys.wind_freq = 2.0;
     cape_phys.max_angle_deg = 62.0;
+    // Torso body-capsule collider keeps cape smoothly draped outside chest & hips!
+    cape_phys.colliders.push(CollisionCapsule::new(
+        hips,
+        Vec2::new(6.0, -8.0),
+        Vec2::new(72.0, -8.0),
+        20.0,
+    ));
 
     let mut hair_phys = PhysicsChainData::new("ponytail_flow", vec![hair0, hair1, hair2]);
     hair_phys.solver = PhysicsSolver::Verlet;

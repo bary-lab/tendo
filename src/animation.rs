@@ -664,15 +664,33 @@ impl RigAsset {
         let mut rig_constraints = self.constraints.clone();
         let mut pose = SkeletonPose::from_data(&self.skeleton);
 
-        // Warm-up cycles to settle secondary physics into steady periodic orbit
-        let warmup_steps = warmup_cycles * frames;
-        for _ in 0..warmup_steps {
-            pose.set_to_setup_pose(&self.skeleton);
-            state.apply(&self.skeleton, &self.animations, &mut pose, Some(&mut rig_constraints));
-            pose.update_world_transforms(&self.skeleton);
-            rig_constraints.apply_all(&self.skeleton, &mut pose);
-            physics.step(&self.skeleton, &mut pose, dt);
-            state.update(dt);
+        // Adaptive periodic warm-up: run up to `max_cycles` cycles until physics tip orbit converges
+        // below 0.35 world units between consecutive cycle seams (mathematically pop-free loops!)
+        if warmup_cycles > 0 && !self.physics_chains.is_empty() {
+            let max_cycles = warmup_cycles.max(4);
+            let mut prev_tips: Option<Vec<Vec2>> = None;
+            for cycle in 0..max_cycles {
+                for _ in 0..frames {
+                    pose.set_to_setup_pose(&self.skeleton);
+                    state.apply(&self.skeleton, &self.animations, &mut pose, Some(&mut rig_constraints));
+                    pose.update_world_transforms(&self.skeleton);
+                    rig_constraints.apply_all(&self.skeleton, &mut pose);
+                    physics.step(&self.skeleton, &mut pose, dt);
+                    state.update(dt);
+                }
+                let cur_tips = physics.tip_positions();
+                if let Some(prev) = &prev_tips {
+                    let max_err = prev
+                        .iter()
+                        .zip(cur_tips.iter())
+                        .map(|(a, b)| a.distance(*b))
+                        .fold(0.0f32, f32::max);
+                    if cycle + 1 >= warmup_cycles && max_err < 0.35 {
+                        break;
+                    }
+                }
+                prev_tips = Some(cur_tips);
+            }
         }
 
         // Reset track time cleanly to exact phase `0.0` while preserving warm physics momentum

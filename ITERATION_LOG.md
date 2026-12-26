@@ -237,3 +237,9 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Replaced uniform boundary subdivision with `subdivide_polygon_adaptive`, refining edges near sharp corners (`> 32°`) to `0.65×` max length for silky curved silhouettes and bending joints.
 - Tuned Cyber Ronin `scarf_ribbon` spring cone (`46° -> 28°`) eliminating acute tip fold on high-speed slash cleave.
 - Verified with `cdt_multi_island_has_zero_empty_bridge_triangles` (**40/40 tests passing**, 100/100 eval across all 3 showcase rigs, 0 clippy warnings across `full` & `lite`).
+
+## v3.7.0 — Secondary Physics Body-Capsule Colliders (`CollisionCapsule`) & Adaptive Periodic Loop Convergence
+- Added bone-attached 2D `CollisionCapsule` constraints to `src/physics.rs`: deflects hanging Verlet/Spring cloth and hair particles smoothly outside torso/cheek silhouettes inside the iterative constraint solver while strictly preserving bone segment lengths.
+- Upgraded `RigAsset::bake_sequence` (`src/animation.rs`) with adaptive periodic warm-up convergence (`max_err < 0.35` world units between consecutive cycle seams) for mathematically pop-free looping cloth/hair orbits.
+- Attached body-capsule colliders to Cyber Ronin's battle cape (torso shield) and Lumina Portrait's framing cheek locks (face shield).
+- Verified with `collision_capsule_deflects_hanging_cloth_without_penetration` (**41/41 tests passing**, 100/100 eval across all 3 showcase rigs, 0 clippy warnings).

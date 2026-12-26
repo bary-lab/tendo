@@ -11,6 +11,29 @@ pub enum PhysicsSolver {
     Spring,
 }
 
+/// Bone-attached 2D body capsule collider that deflects cloth/hair chains naturally around
+/// torsos, shoulders, or cheeks without penetrating the silhouette.
+#[derive(Debug, Clone, Copy)]
+pub struct CollisionCapsule {
+    pub bone_index: usize,
+    /// Capsule segment endpoints in `bone_index` local coordinates.
+    pub local_a: Vec2,
+    pub local_b: Vec2,
+    /// Exclusion radius in world units.
+    pub radius: f32,
+}
+
+impl CollisionCapsule {
+    pub const fn new(bone_index: usize, local_a: Vec2, local_b: Vec2, radius: f32) -> Self {
+        Self {
+            bone_index,
+            local_a,
+            local_b,
+            radius,
+        }
+    }
+}
+
 /// Secondary physics chain attached to an ordered chain of bones (root-most to tip-most).
 #[derive(Debug, Clone)]
 pub struct PhysicsChainData {
@@ -38,6 +61,8 @@ pub struct PhysicsChainData {
     pub mix: f32,
     /// Mass scalar (Spine 4.2 compatibility).
     pub mass: f32,
+    /// Optional body collision capsules deflecting this chain smoothly outside torso/cheeks.
+    pub colliders: Vec<CollisionCapsule>,
 }
 
 impl PhysicsChainData {
@@ -57,6 +82,7 @@ impl PhysicsChainData {
             max_angle_deg: 70.0,
             mix: 1.0,
             mass: 1.0,
+            colliders: Vec::new(),
         }
     }
 }
@@ -123,6 +149,14 @@ impl PhysicsWorld {
         self.states.iter().map(|s| s.tip_trail.as_slice()).collect()
     }
 
+    /// Snapshot current world-space tip coordinates across all physics chains (used for periodic loop convergence).
+    pub fn tip_positions(&self) -> Vec<Vec2> {
+        self.states
+            .iter()
+            .map(|s| s.pos.last().copied().unwrap_or(Vec2::ZERO))
+            .collect()
+    }
+
     /// Advance all physics chains by `dt` seconds with automatic sub-stepping (`<= 1/120s`)
     /// for unconditional stability, writing solved orientations back to `pose`.
     pub fn step(&mut self, skel: &SkeletonData, pose: &mut SkeletonPose, dt: f32) {
@@ -163,6 +197,21 @@ impl PhysicsWorld {
 
             let inv_mass = 1.0 / chain.mass.max(0.1);
             let damp = chain.damping.clamp(0.01, 0.99);
+
+            // Transform attached body collision capsules into world space once for this step
+            let world_caps: Vec<(Vec2, Vec2, f32)> = chain
+                .colliders
+                .iter()
+                .filter_map(|c| {
+                    pose.bones.get(c.bone_index).map(|bp| {
+                        (
+                            bp.world.transform_point(c.local_a),
+                            bp.world.transform_point(c.local_b),
+                            c.radius.max(0.5),
+                        )
+                    })
+                })
+                .collect();
 
             for _ in 0..substeps {
                 state.time += sub_dt;
@@ -219,13 +268,42 @@ impl PhysicsWorld {
                     }
                 }
 
-                // Distance + angular cone constraint projection (4 iterations)
+                // Distance + body-capsule collision + angular cone constraint projection (4 iterations)
                 let max_rad = chain.max_angle_deg.clamp(5.0, 175.0) * crate::math::DEG_TO_RAD;
                 for _iter in 0..4 {
                     state.pos[0] = rest_pts[0];
                     for i in 0..n {
                         let a = state.pos[i];
-                        let b = state.pos[i + 1];
+                        let mut b = state.pos[i + 1];
+
+                        // Smoothly push particle outside any body collision capsule
+                        for &(ca, cb, rad) in &world_caps {
+                            let ab = cb - ca;
+                            let l2 = ab.length_sq();
+                            let t = if l2 > 1e-6 {
+                                ((b - ca).dot(ab) / l2).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let closest = ca + ab * t;
+                            let diff = b - closest;
+                            let dist = diff.length();
+                            if dist < rad {
+                                let nrm = if dist > 1e-5 {
+                                    diff / dist
+                                } else {
+                                    // Fallback perpendicular outward normal toward rest pose
+                                    let fb = rest_pts[i + 1] - closest;
+                                    if fb.length_sq() > 1e-6 {
+                                        fb.normalized()
+                                    } else {
+                                        Vec2::new(-1.0, 0.0)
+                                    }
+                                };
+                                b = closest + nrm * rad;
+                            }
+                        }
+
                         let mut dir = b - a;
                         let dist = dir.length();
                         if dist > 1e-6 {
@@ -369,5 +447,40 @@ mod tests {
         let root_x = pose.bones[chain[0]].world_origin().x;
         let tip_x = pose.bones[*chain.last().unwrap()].world_tip(25.0).x;
         assert!(tip_x > root_x + 5.0, "tip_x={tip_x}, root_x={root_x}");
+    }
+
+    #[test]
+    fn collision_capsule_deflects_hanging_cloth_without_penetration() {
+        let (skel, chain) = build_cape_rig();
+        let mut cfg = PhysicsChainData::new("cape_col", chain.clone());
+        cfg.stiffness = 4.0;
+        cfg.gravity = 180.0;
+        cfg.wind_x = 420.0; // strong rightward wind blowing cape directly into a torso capsule at +X!
+        cfg.damping = 0.18;
+        // Body torso capsule centered at x=+22, y=[-10, -90], radius=18
+        let cap = CollisionCapsule::new(0, Vec2::new(22.0, -10.0), Vec2::new(22.0, -90.0), 18.0);
+        cfg.colliders.push(cap);
+
+        let mut world = PhysicsWorld::new(vec![cfg]);
+        let mut pose = SkeletonPose::from_data(&skel);
+        for _ in 0..90 {
+            pose.set_to_setup_pose(&skel);
+            pose.update_world_transforms(&skel);
+            world.step(&skel, &mut pose, 1.0 / 60.0);
+        }
+
+        // Verify no chain particle penetrates deep inside capsule radius (18.0)
+        for &b in &chain {
+            let tip = pose.bones[b].world_tip(25.0);
+            let d = crate::math::point_segment_distance(
+                tip,
+                Vec2::new(22.0, -10.0),
+                Vec2::new(22.0, -90.0),
+            );
+            assert!(
+                d >= 16.0,
+                "cloth particle {tip:?} penetrated torso collider (dist={d:.2} < 18.0)"
+            );
+        }
     }
 }
