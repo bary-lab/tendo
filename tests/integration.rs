@@ -197,3 +197,50 @@ anim idle duration=0.4 loop=true
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn spine_4_2_export_reimport_and_render_roundtrip() {
+    let dir = temp_test_dir("spine_rt");
+    let ronin = build_cyber_ronin();
+    let json_str = export_spine_bundle(&ronin.rig, &ronin.atlas, &dir, "cyber_ronin")
+        .expect("export spine bundle");
+
+    let imported_rig = tendo::spine_io::import_spine_json(&json_str, "cyber_ronin_rt")
+        .expect("import spine 4.2 json");
+    let imported_atlas =
+        tendo::atlas::TextureAtlas::load_spine_atlas(dir.join("cyber_ronin.atlas"))
+            .expect("load spine .atlas");
+
+    assert_eq!(imported_rig.skeleton.bones.len(), ronin.rig.skeleton.bones.len());
+    assert_eq!(imported_rig.skeleton.slots.len(), ronin.rig.skeleton.slots.len());
+    assert_eq!(imported_atlas.regions.len(), ronin.atlas.regions.len());
+
+    let mut st = AnimationState::default();
+    st.set_track(TrackEntry::new(0, 2)); // slash
+    let (poses, _) = imported_rig.bake_sequence(&st, 0.9, 4, 1, false);
+    let cfg = RenderConfig {
+        width: 128,
+        height: 128,
+        ssaa: 1,
+        zoom: 128.0 / 440.0,
+        ..Default::default()
+    };
+    let frames = render_sequence_parallel(
+        &imported_rig.skeleton,
+        &poses,
+        &imported_atlas,
+        &cfg,
+        Some(&imported_rig.constraints),
+        None,
+        None,
+    );
+    assert_eq!(frames.len(), 4);
+    let opaque_px = frames[0]
+        .data
+        .chunks_exact(4)
+        .filter(|p| p[3] > 200)
+        .count();
+    assert!(opaque_px > 500, "re-imported Spine rig rendered empty frame: {opaque_px}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

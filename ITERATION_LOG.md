@@ -164,3 +164,7 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Added `TextureAtlas::parse_spine_atlas` & `TextureAtlas::load_spine_atlas` in `src/atlas.rs` to parse standard libGDX / Spine 4.2 `.atlas` files and load companion texture pages.
 - Added `import_spine_json` in `src/spine_io.rs` reconstructing complete `RigAsset`s from Spine 4.2 JSON (bones, inherit modes, slots, weighted/unweighted CDT meshes, regions, paths, IK/FABRIK/Transform/Path/Physics constraints, and Bézier/stepped/deform animation timelines).
 - Verified exact bidirectional round-trip accuracy (`bind_world` & mesh vertices `< 1e-2` error).
+
+## v2.3.0 — Direct Spine 4.2 CLI Renderer (`tendo render-spine`) & Full Export-Reimport-Render Integration Test
+- Added `tendo render-spine <skel.json> --atlas <file.atlas> --out <dir>` CLI command enabling direct headless rendering, wireframe diagnostics, `--autofix`, and multi-format export of any Spine 4.2 JSON + `.atlas` asset.
+- Added `spine_4_2_export_reimport_and_render_roundtrip` integration test verifying exported Spine 4.2 assets re-import and render cleanly.

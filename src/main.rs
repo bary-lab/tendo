@@ -21,12 +21,14 @@ fn print_help() {
         "tendo v{} — Pure-Rust AI-Native Headless 2D Skeletal Mesh & Animation Engine
 
 USAGE:
-  tendo build    <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-                 [--fps 60] [--ssaa 2] [--formats spine,sheet,apng,gif,mp4,contact,wireframe] [--autofix]
-  tendo eval     <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
-  tendo showcase <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
-  tendo bench    [--frames 120] [--size 512]
-  tendo mcp      Start Slim 5-tool JSON-RPC 2.0 MCP Server over stdio
+  tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
+                     [--fps 60] [--ssaa 2] [--formats spine,sheet,apng,gif,mp4,contact,wireframe] [--autofix]
+  tendo render-spine <skel.json> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
+                     [--formats contact,wireframe,sheet,apng,gif,mp4] [--autofix]
+  tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
+  tendo showcase     <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
+  tendo bench        [--frames 120] [--size 512]
+  tendo mcp          Start Slim 5-tool JSON-RPC 2.0 MCP Server over stdio
   tendo --version | --help",
         env!("CARGO_PKG_VERSION")
     );
@@ -182,6 +184,131 @@ fn run_build(args: &[String]) -> Result<(), String> {
                 export_video_ffmpeg(&frames, fps, &p)?;
                 println!("  exported MP4 -> {}", p.display());
             }
+        }
+    }
+    Ok(())
+}
+
+fn run_render_spine(args: &[String]) -> Result<(), String> {
+    let json_path = args
+        .first()
+        .ok_or("usage: tendo render-spine <skel.json> --atlas <file.atlas> --out <dir>")?;
+    let atlas_path = flag_value(args, "--atlas")
+        .ok_or("missing --atlas <file.atlas> argument")?;
+    let out_dir = flag_value(args, "--out").unwrap_or("./spine_render_out");
+    let fps: u16 = flag_value(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let ssaa: u32 = flag_value(args, "--ssaa")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let formats = flag_value(args, "--formats").unwrap_or("contact,wireframe");
+    let autofix = has_flag(args, "--autofix");
+
+    let json_text = std::fs::read_to_string(json_path)
+        .map_err(|e| format!("read {json_path}: {e}"))?;
+    let stem = Path::new(json_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("spine_rig");
+    let mut rig = tendo::spine_io::import_spine_json(&json_text, stem)?;
+    let atlas = tendo::atlas::TextureAtlas::load_spine_atlas(atlas_path)?;
+
+    if autofix {
+        let rep = evaluate_and_autofix(&mut rig, &atlas, 16);
+        println!(
+            "[render-spine eval --autofix] score={}/100 passed={} fixes={}",
+            rep.score,
+            rep.passed,
+            rep.fixes_applied.len()
+        );
+    }
+
+    let out_p = Path::new(out_dir);
+    std::fs::create_dir_all(out_p).map_err(|e| format!("mkdir {out_dir}: {e}"))?;
+    let want = |k: &str| formats.split(',').any(|f| f.trim().eq_ignore_ascii_case(k));
+
+    let anim_idx = flag_value(args, "--anim")
+        .and_then(|n| rig.find_animation(n))
+        .unwrap_or(0);
+    let clip = rig
+        .animations
+        .get(anim_idx)
+        .ok_or("imported Spine JSON contains no animations")?;
+
+    let side = rig.skeleton.width.max(rig.skeleton.height).clamp(256.0, 512.0) as u32;
+    let cfg = RenderConfig {
+        width: side,
+        height: side,
+        ssaa,
+        ..Default::default()
+    };
+
+    if want("contact") || want("wireframe") {
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, anim_idx));
+        let (poses, trails) = rig.bake_sequence(&st, clip.duration, 8, 2, true);
+        let title = format!("SPINE | {} :: {}", stem.to_uppercase(), clip.name.to_uppercase());
+        if want("contact") {
+            let frames = render_sequence_parallel(
+                &rig.skeleton,
+                &poses,
+                &atlas,
+                &cfg,
+                Some(&rig.constraints),
+                None,
+                None,
+            );
+            let sheet = compose_contact_sheet(&frames, 4, &title, 8.0 / clip.duration);
+            sheet.save_png(out_p.join(format!("{stem}_{}_contact.png", clip.name)))?;
+        }
+        if want("wireframe") {
+            let ov = DebugOverlayConfig::all();
+            let frames = render_sequence_parallel(
+                &rig.skeleton,
+                &poses,
+                &atlas,
+                &cfg,
+                Some(&rig.constraints),
+                Some(&trails),
+                Some(&ov),
+            );
+            let sheet = compose_contact_sheet(&frames, 4, &format!("{title} [CDT+BONES]"), 8.0 / clip.duration);
+            sheet.save_png(out_p.join(format!("{stem}_{}_wireframe.png", clip.name)))?;
+        }
+    }
+
+    if want("sheet") || want("apng") || want("gif") || want("mp4") {
+        let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(8, 240);
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, anim_idx));
+        let (poses, _) = rig.bake_sequence(&st, clip.duration, n_frames, 2, false);
+        let frames = render_sequence_parallel(
+            &rig.skeleton,
+            &poses,
+            &atlas,
+            &cfg,
+            Some(&rig.constraints),
+            None,
+            None,
+        );
+        if want("sheet") {
+            export_sprite_sheet(
+                &frames,
+                8,
+                fps as f32,
+                out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
+                out_p.join(format!("{stem}_{}_spritesheet.json", clip.name)),
+            )?;
+        }
+        if want("apng") {
+            export_apng_file(&frames, fps, out_p.join(format!("{stem}_{}.apng", clip.name)))?;
+        }
+        if want("gif") {
+            export_gif_file(&frames, fps, out_p.join(format!("{stem}_{}.gif", clip.name)))?;
+        }
+        if want("mp4") {
+            export_video_ffmpeg(&frames, fps, out_p.join(format!("{stem}_{}.mp4", clip.name)))?;
         }
     }
     Ok(())
@@ -542,6 +669,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         "build" => run_build(&args[1..]),
+        "render-spine" => run_render_spine(&args[1..]),
         "eval" => run_eval(&args[1..]),
         "mcp" => McpServer::new().run_stdio(),
         #[cfg(feature = "vector-synth")]
