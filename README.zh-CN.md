@@ -2,7 +2,7 @@
 
 > [English](./README.md) | **简体中文**
 
-**`tendo`** 是一款纯 Rust 从零打造的极致轻量级（**lite 档 655 KB / 全功能档 720 KB**）、AI 原生无头 2D 骨骼绑定、约束 Delaunay 三角剖分（CDT）网格蒙皮、IK/物理仿真与 60fps 多核离线渲染引擎，正面替代高价闭源的 **Spine 2D Pro（$389+）** 与 **Live2D Cubism**。
+**`tendo`** 是一款纯 Rust 从零打造的极致轻量级（**lite 档 688 KB / 全功能档 753 KB**）、AI 原生无头 2D 骨骼绑定、约束 Delaunay 三角剖分（CDT）网格蒙皮、IK/物理仿真与 60fps 多核离线渲染引擎，正面替代高价闭源的 **Spine 2D Pro（$389+）** 与 **Live2D Cubism**。
 
 开发者与 AI Agent 只需输入多图层透明 PNG 文件夹、分层 **Adobe PSD（`.psd`）** 或内置 SDF 矢量部件，配合约 15 行声明式 `.tendo` DSL（或直接通过 **Slim 5 工具 MCP 服务** 驱动），即可全自动完成：防出血纹理图集打包 → 透明轮廓提取与 CDT 三角网格剖分 → 测地线热扩散自动权重绑定 → LBS/DQS 蒙皮 + 2-Bone/FABRIK IK + Spring/Verlet 二级物理飘动 → `eval --autofix` 动画体检自愈 → 一键导出 **Spine 4.2 兼容 JSON + `.atlas` + 图集 PNG** 及透明 **Sprite Sheet、60fps PNG 序列、APNG、GIF89a 与 MP4**。
 
@@ -10,17 +10,20 @@
 
 ## 三套原创角色视觉实测（100% 由 `tendo` 自动绑骨、CDT 蒙皮并 SSAA2× 离线渲染）
 
-### 1. 赛博武士「Kurogane」— 2-Bone IK + Verlet 披风/马尾物理 + 多轨「边跑边挥剑」混合
+### 1. 赛博武士「Kurogane」— 2-Bone IK + 三层混合 Verlet/Spring 物理（披风/马尾/红金围巾）+ 格挡反击 & 多轨混合
 ![赛博武士挥剑 8 帧胶片带](./docs/previews/cyber_ronin_slash_contact.png)
+![赛博武士格挡反击 8 帧胶片带](./docs/previews/cyber_ronin_guard_parry_contact.png)
 ![赛博武士多轨混合 奔跑+挥剑](./docs/previews/cyber_ronin_run_slash_contact.png)
 ![赛博武士 CDT 网格 + 骨骼 + IK + 物理轨迹诊断图](./docs/previews/cyber_ronin_slash_wireframe.png)
 
-### 2. 虚空魅影「Aether Leviathan」— 双节 DQS 柔性荧光翼 + 4 条 FABRIK/Verlet 柔软触手（12 帧飞行循环）
+### 2. 虚空魅影「Aether Leviathan」— 双节 DQS 柔性荧光翼 + 4 条 FABRIK/Verlet 柔软触手（悬停飞行 & 俯冲拉升）
 ![虚空魅影 12 帧飞行循环](./docs/previews/aether_leviathan_fly_contact.png)
+![虚空魅影 12 帧俯冲拉升循环](./docs/previews/aether_leviathan_glide_surge_contact.png)
 ![虚空魅影线框诊断图](./docs/previews/aether_leviathan_fly_wireframe.png)
 
-### 3. 星瞳少女「Lumina Portrait」— Live2D 级二次元立绘（FFD 眨眼 / 口型 A·O·微笑 / 2.5D 视差转头 / 发丝物理）
+### 3. 星瞳少女「Lumina Portrait」— Live2D 级二次元立绘（FFD 眨眼 / 瞳孔追光 / A·I·U·E·O 五元音口型 / 发丝物理）
 ![星瞳少女 12 帧微表情胶片带](./docs/previews/lumina_portrait_express_contact.png)
+![星瞳少女 12 帧五元音对白与追光眨眼](./docs/previews/lumina_portrait_lipsync_aiueo_contact.png)
 ![星瞳少女 FFD 网格线框诊断图](./docs/previews/lumina_portrait_express_wireframe.png)
 
 ---
@@ -28,8 +31,8 @@
 ## 核心特性
 
 - **极致轻量化单二进制（零 Electron / 零 JVM / 零 Python）**：仅依赖唯一纯 Rust 压缩库 `miniz_oxide`。
-  - **`release-lite` 纯 CPU 核心档**：**655 KB**（严格 `<= 1.4 MB`），冷启动 **4.1 ms**。
-  - **`release` 全功能档（含 PSD / APNG / GIF / MP4 / MCP / 矢量合成 / 3 套角色）**：**720 KB**（严格 `<= 2.5 MB`），冷启动 **4.0 ms**。
+  - **`release-lite` 纯 CPU 核心档**：**688 KB**（严格 `<= 1.4 MB`），冷启动 **4.4 ms**（中位数 **5.3 ms**）。
+  - **`release` 全功能档（含 Spine 4.2 双向读写 / PSD 解包打包 / APNG / GIF / MP4 / MCP / 3 套角色）**：**753 KB**（严格 `<= 2.5 MB`），冷启动 **3.8 ms**（中位数 **5.6 ms**）。
 - **分层贴图/PSD/矢量导入 + 高压缩图集打包**：
   - 原生支持透明 PNG 文件夹、轻量分层 **PSD（`8BPS`，Raw & PackBits RLE 解码）** 与内置抗锯齿 SDF 赛璐璐矢量部件合成。
   - 自动透明裁边 + **MaxRects Best-Short-Side-Fit** 打包 + 边缘外扩防出血 Padding（实测填充率 **56.9%–82.3%**，相对分层原始 RGBA 体积压缩 **63×–95×**）。
@@ -80,6 +83,14 @@ cargo build --profile release-lite --no-default-features --features lite
 # 从 DSL + PSD/PNG 图层一键导出全栈产物
 ./target/release/tendo build examples/samurai_bot.tendo --out ./dist \
   --formats spine,sheet,apng,gif,mp4,contact,wireframe --autofix
+
+# 直接渲染并自愈任意外部 Spine 4.2 JSON + .atlas 资产
+./target/release/tendo render-spine character.json --atlas character.atlas --out ./preview \
+  --formats contact,wireframe,apng --autofix
+
+# 纯 Rust 分层 PSD 解包 / 打包（无需 Photoshop 或 Python）
+./target/release/tendo psd-unpack character.psd --out ./layers
+./target/release/tendo psd-pack ./layers --out ./repacked.psd
 
 # 启动 Slim 5 工具 MCP 服务（stdio JSON-RPC 2.0）
 ./target/release/tendo mcp

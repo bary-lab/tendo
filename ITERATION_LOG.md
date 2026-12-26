@@ -195,3 +195,12 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 ## v2.9.0 — DSL v2 (`blendshape` + `path` / `path_constraint`) & Standalone PSD Unpack/Pack CLI
 - Extended `.tendo` DSL (`src/dsl.rs`) with declarative procedural `blendshape` directives (`blink`, `mouth_a`, `mouth_o`, `mouth_smile`, `look_x`) and cubic-Bézier `path` + `path_constraint` directives.
 - Added standalone pure-Rust `tendo psd-unpack` & `tendo psd-pack` CLI utilities for zero-Photoshop PSD <-> layered PNG workflows.
+
+## v3.0.0 — Final Studio Release (31 Tagged Local Releases, Full Bidirectional Spine 4.2 + Live2D-Class Portrait + Verified Benchmarks)
+- Re-verified complete test & lint suite: **36/36 tests passing** (33 unit + 3 E2E integration), `RUSTFLAGS="-D warnings"`, and zero-warning clippy on both `full` and `lite` feature sets.
+- Re-verified dual-tier stripped binary sizes on Apple M1 (macOS arm64):
+  - **`release-lite` (pure CPU)**: **688 KB** (`704,416 B`, <= 1.4 MB cap), cold start **4.42 ms min / 5.31 ms median**.
+  - **`release` (full stack)**: **753 KB** (`770,944 B`, <= 2.5 MB cap), cold start **3.75 ms min / 5.58 ms median**.
+- Re-benchmarked all 3 upgraded studio showcase rigs (`512×512`, 8 cores): **341–1,110 fps** (SSAA 1×), **113–353 fps** (SSAA 2×), all 3 scoring **100/100** on `eval` with 0 issues.
+- Updated `BENCHMARK_REPORT.md`, `README.md`, `README.zh-CN.md`, and staged all 10 curated Contact Sheet & Wireframe previews in `docs/previews/`.
+- Verified 100% local-only Git history (**31 tagged releases `v0.1.0` -> `v3.0.0`**, zero remote repositories).

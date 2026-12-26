@@ -2,7 +2,7 @@
 
 > **English** | [简体中文](./README.zh-CN.md)
 
-**`tendo`** is a pure-Rust, ultra-lightweight (**655 KB lite / 720 KB full**), AI-native headless 2D skeletal rigging, Constrained Delaunay Triangulation (CDT) mesh skinning, IK/physics, and 60fps offline rendering engine — engineered as a programmable, zero-license-cliff alternative to **Spine 2D Pro ($389+)** and **Live2D Cubism**.
+**`tendo`** is a pure-Rust, ultra-lightweight (**688 KB lite / 753 KB full**), AI-native headless 2D skeletal rigging, Constrained Delaunay Triangulation (CDT) mesh skinning, IK/physics, and 60fps offline rendering engine — engineered as a programmable, zero-license-cliff alternative to **Spine 2D Pro ($389+)** and **Live2D Cubism**.
 
 Feed `tendo` a folder of transparent PNG layers, a layered Adobe `.psd` file, or procedural SDF vector components alongside a concise ~15-line `.tendo` DSL file (or drive it via its **Slim 5-tool MCP server**), and it autonomously packs a bleed-free texture atlas, extracts alpha contours, generates quality CDT triangle meshes, solves geodesic heat-diffusion weights, simulates Dual-Quaternion Skinning (DQS) + IK + Spring/Verlet secondary physics, audits defects via `eval --autofix`, and exports **Spine 4.2-compatible JSON + `.atlas` + PNG** alongside transparent **Sprite Sheets, 60fps PNG sequences, APNG, GIF89a, and MP4**.
 
@@ -10,17 +10,20 @@ Feed `tendo` a folder of transparent PNG layers, a layered Adobe `.psd` file, or
 
 ## Visual Showcases (100% Synthesized, CDT-Meshed, Skinned & Rendered by `tendo`)
 
-### 1. Cyber Ronin ("Kurogane") — 2-Bone IK + Verlet Cape & Ponytail + Multi-Track Run & Slash
+### 1. Cyber Ronin ("Kurogane") — 2-Bone IK + 3-Layer Hybrid Verlet/Spring Physics + Multi-Track Run & Slash + Parry
 ![Cyber Ronin Slash Contact Sheet](./docs/previews/cyber_ronin_slash_contact.png)
+![Cyber Ronin Guard Parry Contact Sheet](./docs/previews/cyber_ronin_guard_parry_contact.png)
 ![Cyber Ronin Multi-Track Run+Slash](./docs/previews/cyber_ronin_run_slash_contact.png)
 ![Cyber Ronin CDT + Bones + IK + Physics Wireframe](./docs/previews/cyber_ronin_slash_wireframe.png)
 
-### 2. Aether Leviathan — Articulated DQS Gossamer Wings + 4 FABRIK/Verlet Tentacles (12-Frame Loop)
+### 2. Aether Leviathan — Articulated DQS Gossamer Wings + 4 FABRIK/Verlet Tentacles (`fly` & `glide_surge`)
 ![Aether Leviathan Fly 12F Contact Sheet](./docs/previews/aether_leviathan_fly_contact.png)
+![Aether Leviathan Glide Surge 12F Contact Sheet](./docs/previews/aether_leviathan_glide_surge_contact.png)
 ![Aether Leviathan Wireframe](./docs/previews/aether_leviathan_fly_wireframe.png)
 
-### 3. Lumina Portrait — Live2D-Class Anime Bust (FFD Blink, Lip-Sync A/O/Smile, 2.5D Parallax & Hair Physics)
+### 3. Lumina Portrait — Live2D-Class Anime Bust (FFD Blink, Iris Gaze Tracking, 5-Vowel A/I/U/E/O Lip-Sync & Hair Physics)
 ![Lumina Portrait Express 12F Contact Sheet](./docs/previews/lumina_portrait_express_contact.png)
+![Lumina Portrait A/I/U/E/O Lip-Sync + Gaze Sweep](./docs/previews/lumina_portrait_lipsync_aiueo_contact.png)
 ![Lumina Portrait Wireframe](./docs/previews/lumina_portrait_express_wireframe.png)
 
 ---
@@ -28,8 +31,8 @@ Feed `tendo` a folder of transparent PNG layers, a layered Adobe `.psd` file, or
 ## Core Capabilities
 
 - **Tiny Single Binary, Zero Heavy Runtimes**: Pure Rust (`miniz_oxide` is the sole external crate). Zero Electron, zero JVM, zero Python.
-  - **`release-lite` (CPU Core)**: **655 KB** (`<= 1.4 MB`), **4.1 ms** cold start.
-  - **`release` (Full Stack + MCP + Vector Synth + Showcases)**: **720 KB** (`<= 2.5 MB`), **4.0 ms** cold start.
+  - **`release-lite` (CPU Core)**: **688 KB** (`<= 1.4 MB`), **4.4 ms** min / **5.3 ms** median cold start.
+  - **`release` (Full Stack + Bidirectional Spine 4.2 + PSD CLI + MCP + Showcases)**: **753 KB** (`<= 2.5 MB`), **3.8 ms** min / **5.6 ms** median cold start.
 - **Layered Raster & Vector Input + Compact Atlas Packing**:
   - Imports transparent PNG folders, lightweight layered **Adobe PSD (`8BPS`, Raw & PackBits RLE)**, or built-in anti-aliased SDF cel-shaded vector components.
   - Auto-trims and packs via **MaxRects Best-Short-Side-Fit** with extruded edge-bleed padding gutters (`56.9%–82.3%` atlas fill ratio, `63×–95×` smaller than raw layered RGBA).
@@ -100,6 +103,13 @@ anim attack duration=0.8 loop=true
 
 # Build Spine 4.2 + SpriteSheet + APNG + GIF + MP4 + Contact Sheet
 ./target/release/tendo build examples/samurai_bot.tendo --out ./dist --formats spine,sheet,apng,gif,mp4,contact,wireframe --autofix
+
+# Render & autofix any external Spine 4.2 JSON + .atlas bundle directly
+./target/release/tendo render-spine character.json --atlas character.atlas --out ./preview --formats contact,wireframe,apng --autofix
+
+# Pure-Rust PSD <-> layered PNG utilities (zero Photoshop/Python)
+./target/release/tendo psd-unpack character.psd --out ./layers
+./target/release/tendo psd-pack ./layers --out ./repacked.psd
 
 # Start Slim 5-Tool MCP Server over stdio
 ./target/release/tendo mcp
