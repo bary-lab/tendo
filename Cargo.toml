@@ -1,0 +1,36 @@
+[package]
+name = "tendo"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust AI-native headless 2D skeletal mesh deformation, rigging & animation engine (Spine 4.2 compatible)"
+license = "MIT"
+
+[features]
+default = ["full"]
+lite = []
+full = ["psd", "gif", "apng", "mp4", "mcp", "vector-synth", "debug-overlay"]
+psd = []
+gif = []
+apng = []
+mp4 = []
+mcp = []
+vector-synth = []
+debug-overlay = []
+
+[dependencies]
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
