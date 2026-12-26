@@ -567,39 +567,39 @@ pub fn build_aether_leviathan() -> ShowcaseAsset {
     let layer_by = |n: &str| layers.iter().find(|l| l.name == n).unwrap();
 
     attach_cdt_layer(&mut skel, &atlas, layer_by("aura"), cw, ch, "aura", aura_bone, &[aura_bone], SkinningMode::Dqs, BlendMode::Additive, 18.0);
-    attach_cdt_layer(&mut skel, &atlas, layer_by("wing_back"), cw, ch, "wing_back", wing_b[0], &wing_b, SkinningMode::Dqs, BlendMode::Normal, 16.0);
-    attach_cdt_layer(&mut skel, &atlas, layer_by("tent_back_a"), cw, ch, "tent_back_a", t_ba[0], &t_ba, SkinningMode::Dqs, BlendMode::Normal, 13.0);
-    attach_cdt_layer(&mut skel, &atlas, layer_by("tent_back_b"), cw, ch, "tent_back_b", t_bb[0], &t_bb, SkinningMode::Dqs, BlendMode::Normal, 13.0);
-    attach_cdt_layer(&mut skel, &atlas, layer_by("body"), cw, ch, "body", body, &[body], SkinningMode::Dqs, BlendMode::Normal, 15.0);
-    attach_cdt_layer(&mut skel, &atlas, layer_by("tent_front_a"), cw, ch, "tent_front_a", t_fa[0], &t_fa, SkinningMode::Dqs, BlendMode::Normal, 13.0);
-    attach_cdt_layer(&mut skel, &atlas, layer_by("tent_front_b"), cw, ch, "tent_front_b", t_fb[0], &t_fb, SkinningMode::Dqs, BlendMode::Normal, 13.0);
-    attach_cdt_layer(&mut skel, &atlas, layer_by("wing_front"), cw, ch, "wing_front", wing_f[0], &wing_f, SkinningMode::Dqs, BlendMode::Normal, 16.0);
+    attach_cdt_layer(&mut skel, &atlas, layer_by("wing_back"), cw, ch, "wing_back", wing_b[0], &wing_b, SkinningMode::Dqs, BlendMode::Normal, 14.0);
+    attach_cdt_layer(&mut skel, &atlas, layer_by("tent_back_a"), cw, ch, "tent_back_a", t_ba[0], &t_ba, SkinningMode::Dqs, BlendMode::Normal, 10.0);
+    attach_cdt_layer(&mut skel, &atlas, layer_by("tent_back_b"), cw, ch, "tent_back_b", t_bb[0], &t_bb, SkinningMode::Dqs, BlendMode::Normal, 10.0);
+    attach_cdt_layer(&mut skel, &atlas, layer_by("body"), cw, ch, "body", body, &[body], SkinningMode::Dqs, BlendMode::Normal, 14.0);
+    attach_cdt_layer(&mut skel, &atlas, layer_by("tent_front_a"), cw, ch, "tent_front_a", t_fa[0], &t_fa, SkinningMode::Dqs, BlendMode::Normal, 10.0);
+    attach_cdt_layer(&mut skel, &atlas, layer_by("tent_front_b"), cw, ch, "tent_front_b", t_fb[0], &t_fb, SkinningMode::Dqs, BlendMode::Normal, 10.0);
+    attach_cdt_layer(&mut skel, &atlas, layer_by("wing_front"), cw, ch, "wing_front", wing_f[0], &wing_f, SkinningMode::Dqs, BlendMode::Normal, 14.0);
 
-    // Constraints: FABRIK 4-bone chain on primary tentacle (blended at 0.55 so Verlet physics rides smoothly atop!)
+    // Constraints: smooth FABRIK 4-bone chain on primary tentacle (tight per-joint curvature limit for silky curve!)
     let mut constraints = ConstraintRig::default();
     let mut fk = FabrikConstraintData::new("tentacle_fabrik", t_fa.clone(), t_fa_target);
-    fk.mix = 0.65;
-    fk.max_joint_angle_deg = Some(38.0);
+    fk.mix = 0.72;
+    fk.max_joint_angle_deg = Some(22.0);
     constraints.fabrik.push(fk);
 
-    // Verlet physics chains on all 3 trailing tentacles with staggered aquatic/aether wave frequencies!
+    // Verlet physics chains: strictly streamwise aerial flow (no gust reversal or vertical snap!)
     let make_tent_phys = |name: &str, bones: Vec<usize>, freq: f32, gust: f32| -> PhysicsChainData {
         let mut p = PhysicsChainData::new(name, bones);
         p.solver = PhysicsSolver::Verlet;
-        p.inertia = 0.88;
-        p.stiffness = 10.5;
-        p.damping = 0.14;
-        p.gravity = 70.0;
-        p.wind_x = -190.0;
+        p.inertia = 0.78;
+        p.stiffness = 16.0;
+        p.damping = 0.22;
+        p.gravity = 28.0;
+        p.wind_x = -245.0;
         p.wind_gust = gust;
         p.wind_freq = freq;
-        p.max_angle_deg = 42.0;
+        p.max_angle_deg = 24.0;
         p
     };
     let physics_chains = vec![
-        make_tent_phys("tent_ba_flow", t_ba.clone(), 1.5, 160.0),
-        make_tent_phys("tent_bb_flow", t_bb.clone(), 1.8, 185.0),
-        make_tent_phys("tent_fb_flow", t_fb.clone(), 1.3, 175.0),
+        make_tent_phys("tent_ba_flow", t_ba.clone(), 1.0, 85.0),
+        make_tent_phys("tent_bb_flow", t_bb.clone(), 1.0, 95.0),
+        make_tent_phys("tent_fb_flow", t_fb.clone(), 1.0, 90.0),
     ];
 
     // ========================================================================
@@ -658,21 +658,21 @@ pub fn build_aether_leviathan() -> ShowcaseAsset {
             ScalarKeyframe::new(1.0, -16.0, Curve::Linear),
         ],
     );
-    // FABRIK target traces a smooth graceful figure-8 ribbon wave
+    // FABRIK target traces a velvety smooth S-ribbon wave within comfortable reach (no elbow kink!)
     fly.add_translate(
         t_fa_target,
         vec![
-            Vec2Keyframe::new(0.0, 8.0, 26.0, Curve::EASE_IN_OUT),
-            Vec2Keyframe::new(0.25, 18.0, -8.0, Curve::EASE_IN_OUT),
-            Vec2Keyframe::new(0.50, 4.0, -34.0, Curve::EASE_IN_OUT),
-            Vec2Keyframe::new(0.75, 18.0, 0.0, Curve::EASE_IN_OUT),
-            Vec2Keyframe::new(1.0, 8.0, 26.0, Curve::Linear),
+            Vec2Keyframe::new(0.0, 2.0, 24.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.25, 10.0, 0.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.50, 0.0, -24.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.75, 10.0, 2.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(1.0, 2.0, 24.0, Curve::Linear),
         ],
     );
-    // Base ripple wave on secondary tentacles to harmonize with Verlet physics
-    for &(b0, b1, amp) in &[(t_ba[0], t_ba[1], 16.0), (t_bb[0], t_bb[1], -18.0), (t_fb[0], t_fb[1], 20.0)] {
+    // Harmonized traveling wave propagating smoothly across all 4 segments of each secondary tentacle!
+    for &(chain, amp) in &[(&t_ba, 12.0f32), (&t_bb, -13.0f32), (&t_fb, 14.0f32)] {
         fly.add_rotate(
-            b0,
+            chain[0],
             vec![
                 ScalarKeyframe::new(0.0, amp, Curve::EASE_IN_OUT),
                 ScalarKeyframe::new(0.5, -amp, Curve::EASE_IN_OUT),
@@ -680,12 +680,20 @@ pub fn build_aether_leviathan() -> ShowcaseAsset {
             ],
         );
         fly.add_rotate(
-            b1,
+            chain[1],
             vec![
-                ScalarKeyframe::new(0.0, -amp * 0.6, Curve::EASE_IN_OUT),
-                ScalarKeyframe::new(0.35, amp * 0.9, Curve::EASE_IN_OUT),
-                ScalarKeyframe::new(0.75, -amp * 0.9, Curve::EASE_IN_OUT),
-                ScalarKeyframe::new(1.0, -amp * 0.6, Curve::Linear),
+                ScalarKeyframe::new(0.0, -amp * 0.4, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.25, amp * 0.85, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.75, -amp * 0.85, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.0, -amp * 0.4, Curve::Linear),
+            ],
+        );
+        fly.add_rotate(
+            chain[2],
+            vec![
+                ScalarKeyframe::new(0.0, -amp * 0.7, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.5, amp * 0.7, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.0, -amp * 0.7, Curve::Linear),
             ],
         );
     }

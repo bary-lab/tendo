@@ -276,9 +276,10 @@ fn export_one_showcase(
     };
 
     for (ai, clip) in asset.rig.animations.iter().enumerate() {
+        let sheet_frames = if name == "aether_leviathan" { 12 } else { 8 };
         let mut st = AnimationState::default();
         st.set_track(TrackEntry::new(0, ai));
-        let (poses, trails) = asset.rig.bake_sequence(&st, clip.duration, 8, 2, true);
+        let (poses, trails) = asset.rig.bake_sequence(&st, clip.duration, sheet_frames, 2, true);
         let frames = render_sequence_parallel(
             &asset.rig.skeleton,
             &poses,
@@ -288,8 +289,13 @@ fn export_one_showcase(
             None,
             None,
         );
-        let title = format!("{} | {} (8F SSAA2X)", name.to_uppercase(), clip.name.to_uppercase());
-        let sheet = compose_contact_sheet(&frames, 4, &title, 8.0 / clip.duration);
+        let title = format!(
+            "{} | {} ({}F SSAA2X)",
+            name.to_uppercase(),
+            clip.name.to_uppercase(),
+            sheet_frames
+        );
+        let sheet = compose_contact_sheet(&frames, 4, &title, sheet_frames as f32 / clip.duration);
         sheet.save_png(char_dir.join(format!("{name}_{}_contact.png", clip.name)))?;
 
         let ov = DebugOverlayConfig::all();
@@ -306,7 +312,7 @@ fn export_one_showcase(
             &wire_frames,
             4,
             &format!("{title} [CDT+BONES+IK+PHYS]"),
-            8.0 / clip.duration,
+            sheet_frames as f32 / clip.duration,
         );
         wire_sheet.save_png(char_dir.join(format!("{name}_{}_wireframe.png", clip.name)))?;
 

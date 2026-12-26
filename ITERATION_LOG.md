@@ -118,3 +118,9 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Bioluminescent pelagic-astral winged creature with 8 layered SDF textures (articulated near/far gossamer wings with iridescent veins, 4 multi-segment flexible tentacles with glowing nodes, horned leviathan mantle, and additive pulsing astral aura).
   - 24-bone rig combining 4-bone FABRIK IK (`tentacle_fabrik`) + 3 Verlet tentacle physics chains + 2-segment articulated wing bones with phase-lagging tips.
   - Wired into `tendo showcase leviathan`, Spine 4.2 JSON validated, and eval checked.
+
+## v1.3.0 — Visual QA Refinement #2 (Aether Leviathan)
+- Visual `read_file` review of v1.2.0 spotted a vertical wind-gust snap on `tent_front_b` at F04–F06 and a mild FABRIK crease on `tent_front_a`; resolved in v1.3.0:
+  - Tuned Verlet tentacle physics to strictly streamwise flow (`wind_x=-245`, `gust=85–95`, `stiffness=16`, `damping=0.22`, `max_angle=24°`) synchronized with loop frequency (`1.0 Hz`).
+  - Tightened FABRIK per-joint bend limit to `22°` and refined tentacle CDT mesh density (`10px`) + 3-segment propagating sinusoidal wave for velvety unbroken organic ribbons.
+  - Upgraded Aether Leviathan contact sheet & wireframe diagnostic output to **12 frames (4×3)** for smooth frame-by-frame flight inspection.
