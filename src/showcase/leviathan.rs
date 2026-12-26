@@ -16,7 +16,7 @@ use crate::math::{Color, Vec2};
 use crate::physics::{PhysicsChainData, PhysicsSolver};
 use crate::showcase::{ShowcaseAsset, attach_cdt_layer, pack_showcase_atlas};
 use crate::skeleton::{BlendMode, BoneData, SkeletonData, SkinningMode};
-use crate::vector::{Brush, Stroke, VectorCanvas, sample_smooth_ribbon};
+use crate::vector::{BezierPath, Brush, PaintBlend, Stroke, VectorCanvas, sample_smooth_ribbon};
 
 const CANVAS: u32 = 440;
 const HALF: f32 = 220.0;
@@ -24,10 +24,6 @@ const HALF: f32 = 220.0;
 #[inline]
 fn w2c(wx: f32, wy: f32) -> Vec2 {
     Vec2::new(HALF + wx, HALF - wy)
-}
-
-fn deep_ink() -> Color {
-    Color::from_rgba8(14, 10, 34, 255)
 }
 
 fn make_layer(name: &str, cv: VectorCanvas) -> LayerImage {
@@ -41,401 +37,404 @@ fn make_layer(name: &str, cv: VectorCanvas) -> LayerImage {
     }
 }
 
-/// Synthesize a flowing bioluminescent tapered tentacle along `pts` with glowing suction nodes.
+/// Synthesize a flowing celestial-silk aurora tail/tentacle ribbon with golden spine & star nodes.
 fn build_tentacle_canvas(pts: &[(Vec2, f32)], front: bool) -> VectorCanvas {
     let mut cv = VectorCanvas::new(CANVAS, CANVAS);
-    let shade = if front { 1.0 } else { 0.72 };
+    let sh = if front { 1.0f32 } else { 0.72f32 };
+    let col = |r: u8, g: u8, b: u8, a: u8| {
+        Color::from_rgba8((r as f32 * sh) as u8, (g as f32 * sh) as u8, (b as f32 * sh) as u8, a)
+    };
     let ribbon: Vec<(Vec2, f32)> = sample_smooth_ribbon(
         &pts.iter()
             .map(|&(p, r)| (w2c(p.x, p.y), r))
             .collect::<Vec<_>>(),
         7,
     );
-    let grad = Brush::LinearGradient {
+    let grad = Brush::MultiLinear {
         a: w2c(pts[0].0.x, pts[0].0.y),
         b: w2c(pts.last().unwrap().0.x, pts.last().unwrap().0.y),
-        c0: Color::from_rgba8(
-            (62.0 * shade) as u8,
-            (40.0 * shade) as u8,
-            (132.0 * shade) as u8,
-            255,
-        ),
-        c1: Color::from_rgba8(
-            (195.0 * shade) as u8,
-            (68.0 * shade) as u8,
-            (235.0 * shade) as u8,
-            245,
-        ),
+        stops: vec![
+            (0.0, col(62, 54, 152, 255)),
+            (0.45, col(88, 122, 224, 248)),
+            (0.80, col(122, 226, 252, 238)),
+            (1.0, col(224, 252, 255, 220)),
+        ],
     };
     cv.tapered_ribbon(
         &ribbon,
         Some(&grad),
-        Some(Stroke::new(2.0, deep_ink())),
+        Some(Stroke::new(1.5, col(24, 20, 62, 235))),
         false,
         false,
     );
 
-    // Bioluminescent aqua ridge line running along tentacle spine
+    // Delicate golden star-thread filament along ribbon spine
     let glow_spine: Vec<(Vec2, f32)> = ribbon
         .iter()
-        .map(|&(p, r)| (p + Vec2::new(0.0, -r * 0.25), (r * 0.28).max(0.8)))
+        .map(|&(p, r)| (p + Vec2::new(0.0, -r * 0.18), (r * 0.22).max(0.7)))
         .collect();
-    cv.tapered_ribbon(
+    cv.tapered_ribbon_ex(
         &glow_spine,
-        Some(&Brush::Solid(Color::from_rgba8(
-            (70.0 * shade) as u8,
-            (245.0 * shade) as u8,
-            (235.0 * shade) as u8,
-            210,
-        ))),
+        1.2,
+        Some(&Brush::Solid(col(255, 232, 148, 220))),
         None,
         true,
-        true,
+        PaintBlend::Screen,
     );
 
-    // Glowing node beads along lower edge
+    // Bioluminescent pearl star-beads along lower edge + sparkling tip star
     for &(p, r) in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
         cv.circle(
-            w2c(p.x, p.y - r * 0.45),
-            (r * 0.34).max(1.8),
-            Some(&Brush::Solid(Color::from_rgba8(
-                (140.0 * shade) as u8,
-                (255.0 * shade) as u8,
-                (245.0 * shade) as u8,
-                235,
-            ))),
+            w2c(p.x, p.y - r * 0.42),
+            (r * 0.30).max(1.5),
+            Some(&Brush::Solid(col(175, 255, 252, 235))),
             None,
         );
+    }
+    if let Some(&(tip, _)) = pts.last() {
+        cv.star4(w2c(tip.x, tip.y), 5.0 * sh, 5.0 * sh, 0.24, col(220, 255, 255, 240), 3.0);
     }
     cv
 }
 
-/// Synthesize a layered gossamer dragon-manta wing extending from shoulder `(sx, sy)` outward.
+/// Synthesize an iridescent celestial stained-glass butterfly-dragon wing with golden veins & aurora glow!
 fn build_wing_canvas(shoulder: Vec2, dir_x: f32, is_front: bool) -> VectorCanvas {
     let mut cv = VectorCanvas::new(CANVAS, CANVAS);
-    let shade = if is_front { 1.0 } else { 0.74 };
+    let sh = if is_front { 1.0f32 } else { 0.72f32 };
+    let col = |r: u8, g: u8, b: u8, a: u8| {
+        Color::from_rgba8((r as f32 * sh) as u8, (g as f32 * sh) as u8, (b as f32 * sh) as u8, a)
+    };
     let sx = shoulder.x;
     let sy = shoulder.y;
-    let d = dir_x; // -1 for left-sweeping wing, +1 for right-sweeping wing
+    let d = dir_x;
 
     let p_root = Vec2::new(sx, sy);
-    let p_mid = Vec2::new(sx + d * 68.0, sy + 56.0);
-    let p_tip = Vec2::new(sx + d * 144.0, sy + 88.0);
-    let p_sc1 = Vec2::new(sx + d * 116.0, sy + 24.0);
-    let p_sc2 = Vec2::new(sx + d * 78.0, sy - 6.0);
-    let p_sc3 = Vec2::new(sx + d * 32.0, sy - 24.0);
+    let p_mid = Vec2::new(sx + d * 70.0, sy + 58.0);
+    let p_tip = Vec2::new(sx + d * 150.0, sy + 92.0);
+    let p_sc1 = Vec2::new(sx + d * 124.0, sy + 24.0);
+    let p_sc2 = Vec2::new(sx + d * 82.0, sy - 8.0);
+    let p_sc3 = Vec2::new(sx + d * 34.0, sy - 26.0);
 
-    // Soft bioluminescent wing-tip glow
-    cv.paint_glow(
+    // Dreamy outer aurora bloom along graceful wing tip
+    cv.paint_glow_bounded(
         |p| crate::vector::sd_tapered_capsule(p, w2c(p_mid.x, p_mid.y), w2c(p_tip.x, p_tip.y), 10.0, 4.0),
-        Color::from_rgba8((180.0 * shade) as u8, (90.0 * shade) as u8, (255.0 * shade) as u8, 120),
-        14.0,
+        Some((w2c(sx.min(p_tip.x) - 24.0, p_tip.y + 24.0), w2c(sx.max(p_tip.x) + 24.0, p_sc3.y - 24.0))),
+        col(116, 224, 255, 130),
+        16.0,
     );
 
-    // Translucent iridescent wing membrane
-    let membrane = vec![
-        w2c(p_root.x, p_root.y + 8.0),
-        w2c(p_mid.x, p_mid.y + 8.0),
-        w2c(p_tip.x, p_tip.y),
-        w2c(p_sc1.x, p_sc1.y),
-        w2c(p_sc2.x + d * 10.0, p_sc2.y + 8.0),
-        w2c(p_sc2.x, p_sc2.y),
-        w2c(p_sc3.x + d * 10.0, p_sc3.y + 10.0),
-        w2c(p_sc3.x, p_sc3.y),
-        w2c(p_root.x, p_root.y - 12.0),
-    ];
-    let mem_grad = Brush::LinearGradient {
-        a: w2c(p_root.x, p_root.y),
+    // Graceful curved scalloped stained-glass seraph-dragon wing membrane (Cubic Bézier!)
+    let membrane = BezierPath::new()
+        .move_to(w2c(p_root.x, p_root.y + 8.0))
+        .cubic_to(w2c(sx + d * 32.0, sy + 44.0), w2c(p_mid.x - d * 10.0, p_mid.y + 12.0), w2c(p_mid.x, p_mid.y + 8.0), 12)
+        .cubic_to(w2c(sx + d * 108.0, sy + 82.0), w2c(sx + d * 136.0, sy + 96.0), w2c(p_tip.x, p_tip.y), 14)
+        // Graceful curved petal scallops along trailing wing edge
+        .cubic_to(w2c(sx + d * 144.0, sy + 54.0), w2c(sx + d * 136.0, sy + 36.0), w2c(p_sc1.x, p_sc1.y), 12)
+        .cubic_to(w2c(sx + d * 106.0, sy + 22.0), w2c(sx + d * 94.0, sy + 8.0), w2c(p_sc2.x, p_sc2.y), 10)
+        .cubic_to(w2c(sx + d * 64.0, sy + 0.0), w2c(sx + d * 48.0, sy - 14.0), w2c(p_sc3.x, p_sc3.y), 10)
+        .cubic_to(w2c(sx + d * 18.0, sy - 20.0), w2c(sx + d * 8.0, sy - 16.0), w2c(p_root.x, p_root.y - 12.0), 10)
+        .close();
+    let mem_grad = Brush::MultiLinear {
+        a: w2c(p_root.x, p_root.y - 10.0),
         b: w2c(p_tip.x, p_tip.y),
-        c0: Color::from_rgba8(
-            (58.0 * shade) as u8,
-            (46.0 * shade) as u8,
-            (158.0 * shade) as u8,
-            230,
-        ),
-        c1: Color::from_rgba8(
-            (62.0 * shade) as u8,
-            (238.0 * shade) as u8,
-            (232.0 * shade) as u8,
-            215,
-        ),
+        stops: vec![
+            (0.0, col(54, 46, 152, 238)),
+            (0.38, col(96, 78, 206, 228)),
+            (0.72, col(68, 206, 246, 218)),
+            (1.0, col(196, 250, 255, 215)),
+        ],
     };
-    cv.polygon(
-        &membrane,
-        3.5,
-        Some(&mem_grad),
-        Some(Stroke::new(2.0, deep_ink())),
-        false,
-    );
+    cv.polygon(&membrane, 0.0, Some(&mem_grad), Some(Stroke::new(1.5, col(28, 24, 72, 235))), false);
 
-    // Iridescent magenta inner glow patch clipped to wing membrane
-    cv.ellipse_clipped(
-        w2c(sx + d * 78.0, sy + 32.0),
-        52.0,
+    // Opalescent sakura-violet refraction patch clipped inside wing membrane
+    cv.ellipse_clipped_ex(
+        w2c(sx + d * 82.0, sy + 34.0),
+        58.0,
         24.0,
         d * -0.45,
+        10.0,
         &Brush::RadialGradient {
-            center: w2c(sx + d * 88.0, sy + 38.0),
-            radius: 56.0,
-            inner: Color::from_rgba8(
-                (235.0 * shade) as u8,
-                (75.0 * shade) as u8,
-                (255.0 * shade) as u8,
-                160,
-            ),
-            outer: Color::from_rgba8(80, 40, 180, 0),
+            center: w2c(sx + d * 92.0, sy + 42.0),
+            radius: 62.0,
+            inner: col(238, 128, 255, 165),
+            outer: col(80, 48, 190, 0),
         },
-        true,
+        PaintBlend::Screen,
     );
 
-    // Leading-edge wing spar bone (armored violet ridge)
+    // Ornate gilded leading-edge wing spar bone
     let spar = sample_smooth_ribbon(
         &[
-            (w2c(p_root.x, p_root.y + 5.0), 7.5),
-            (w2c(p_mid.x, p_mid.y + 5.0), 5.5),
-            (w2c(p_tip.x, p_tip.y), 2.0),
+            (w2c(p_root.x, p_root.y + 5.0), 6.2),
+            (w2c(p_mid.x, p_mid.y + 5.0), 4.6),
+            (w2c(p_tip.x, p_tip.y), 1.6),
         ],
         8,
     );
     cv.tapered_ribbon(
         &spar,
-        Some(&Brush::LinearGradient {
+        Some(&Brush::MultiLinear {
             a: w2c(p_root.x, p_root.y),
             b: w2c(p_tip.x, p_tip.y),
-            c0: Color::from_rgba8(
-                (44.0 * shade) as u8,
-                (34.0 * shade) as u8,
-                (106.0 * shade) as u8,
-                255,
-            ),
-            c1: Color::from_rgba8(
-                (120.0 * shade) as u8,
-                (240.0 * shade) as u8,
-                (255.0 * shade) as u8,
-                255,
-            ),
+            stops: vec![
+                (0.0, col(242, 206, 118, 255)),
+                (0.45, col(255, 242, 186, 255)),
+                (1.0, col(162, 248, 255, 255)),
+            ],
         }),
-        Some(Stroke::new(1.8, deep_ink())),
+        Some(Stroke::new(1.3, col(42, 32, 82, 235))),
         false,
         false,
     );
 
-    // Glowing aqua wing membrane veins branching from the mid-joint
+    // Delicate luminous golden-aqua celestial veins & stardust specks inside wing!
     for &end_p in &[p_sc1, p_sc2, p_sc3] {
-        cv.tapered_capsule(
-            w2c(p_mid.x, p_mid.y),
-            w2c(end_p.x, end_p.y),
-            2.4,
-            0.9,
-            Some(&Brush::Solid(Color::from_rgba8(
-                (150.0 * shade) as u8,
-                (255.0 * shade) as u8,
-                (248.0 * shade) as u8,
-                220,
-            ))),
-            None,
-        );
+        let vein = BezierPath::new()
+            .move_to(w2c(p_mid.x, p_mid.y + 2.0))
+            .quad_to(w2c((p_mid.x + end_p.x) * 0.5 + d * 6.0, (p_mid.y + end_p.y) * 0.5 + 8.0), w2c(end_p.x, end_p.y), 10)
+            .open();
+        cv.stroke_tapered(&vein, 1.9, 1.3, 0.45, &Brush::Solid(col(255, 238, 164, 225)), true, PaintBlend::Screen);
     }
+    // Starlight crest jewel at wing elbow + shimmering stardust on tip
+    cv.star4(w2c(p_mid.x, p_mid.y + 4.0), 7.0 * sh, 7.0 * sh, 0.25, col(255, 248, 208, 245), 3.0);
+    cv.star4(w2c(p_tip.x - d * 18.0, p_tip.y - 16.0), 5.5 * sh, 5.5 * sh, 0.25, col(215, 255, 255, 240), 2.5);
     cv
 }
 
 fn synthesize_leviathan_layers() -> Vec<LayerImage> {
-    let ink = Stroke::new(2.3, deep_ink());
-    let thin = Stroke::new(1.5, deep_ink());
+    let ink = Stroke::new(1.75, Color::from_rgba8(26, 22, 66, 240));
+    let thin = Stroke::new(1.2, Color::from_rgba8(32, 26, 76, 235));
 
-    // 1. Far wing (sweeping up-right behind torso)
+    // 1. Far iridescent wing
     let wing_back = build_wing_canvas(Vec2::new(12.0, 26.0), 1.0, false);
 
-    // 2. Back tentacles (2 tentacles sweeping down-left from rear mantle)
+    // 2. Back aurora tail ribbons
     let tent_back_a = build_tentacle_canvas(
         &[
-            (Vec2::new(-18.0, -8.0), 9.5),
-            (Vec2::new(-58.0, -28.0), 7.5),
-            (Vec2::new(-98.0, -44.0), 5.5),
-            (Vec2::new(-136.0, -56.0), 3.4),
-            (Vec2::new(-168.0, -64.0), 1.2),
+            (Vec2::new(-18.0, -8.0), 9.0),
+            (Vec2::new(-58.0, -28.0), 7.2),
+            (Vec2::new(-98.0, -44.0), 5.2),
+            (Vec2::new(-136.0, -56.0), 3.2),
+            (Vec2::new(-168.0, -64.0), 1.1),
         ],
         false,
     );
     let tent_back_b = build_tentacle_canvas(
         &[
-            (Vec2::new(-10.0, -24.0), 9.0),
-            (Vec2::new(-44.0, -54.0), 7.0),
-            (Vec2::new(-80.0, -82.0), 5.0),
-            (Vec2::new(-116.0, -104.0), 3.2),
-            (Vec2::new(-146.0, -120.0), 1.1),
+            (Vec2::new(-10.0, -24.0), 8.5),
+            (Vec2::new(-44.0, -54.0), 6.8),
+            (Vec2::new(-80.0, -82.0), 4.8),
+            (Vec2::new(-116.0, -104.0), 3.0),
+            (Vec2::new(-146.0, -120.0), 1.0),
         ],
         false,
     );
 
-    // 3. Astral glowing mantle & pelagic dragon head-body (facing right-upward)
+    // ========================================================================
+    // 3. Sleek Pearl-Sapphire Celestial Dragon-Spirit Body + Golden Crown Horns!
+    // ========================================================================
     let mut body_cv = VectorCanvas::new(CANVAS, CANVAS);
-    // Soft aqua outer bioluminescence
-    body_cv.paint_glow(
+    body_cv.paint_glow_bounded(
         |p| p.distance(w2c(16.0, 14.0)) - 22.0,
-        Color::from_rgba8(40, 240, 235, 130),
-        18.0,
+        Some((w2c(-56.0, 86.0), w2c(98.0, -54.0))),
+        Color::from_rgba8(95, 242, 255, 130),
+        20.0,
     );
-    // Sculpted streamlined leviathan mantle + horned crest
-    let body_poly = vec![
-        w2c(-38.0, 6.0),
-        w2c(-24.0, 38.0),
-        w2c(6.0, 56.0),
-        w2c(40.0, 54.0),
-        w2c(66.0, 32.0),
-        w2c(74.0, 14.0),
-        w2c(52.0, -6.0),
-        w2c(20.0, -24.0),
-        w2c(-18.0, -30.0),
-        w2c(-42.0, -16.0),
-    ];
+    // Streamlined noble celestial dragon-spirit silhouette (graceful snout, arched neck, sleek mantle!)
+    let body_sil = BezierPath::new()
+        .move_to(w2c(-44.0, -12.0))
+        .cubic_to(w2c(-38.0, 24.0), w2c(-12.0, 52.0), w2c(22.0, 56.0), 14)
+        // Noble dragon brow & sleek tapered snout
+        .cubic_to(w2c(46.0, 56.0), w2c(68.0, 42.0), w2c(82.0, 22.0), 12)
+        .cubic_to(w2c(74.0, 8.0), w2c(58.0, -2.0), w2c(42.0, -10.0), 10)
+        // Graceful S-curve pearl underbelly
+        .cubic_to(w2c(16.0, -28.0), w2c(-18.0, -34.0), w2c(-44.0, -12.0), 14)
+        .close();
     body_cv.polygon(
-        &body_poly,
-        8.0,
-        Some(&Brush::LinearGradient {
-            a: w2c(46.0, 56.0),
-            b: w2c(-30.0, -28.0),
-            c0: Color::from_rgba8(72, 54, 168, 255),
-            c1: Color::from_rgba8(24, 18, 66, 255),
+        &body_sil,
+        0.0,
+        Some(&Brush::MultiLinear {
+            a: w2c(52.0, 56.0),
+            b: w2c(-32.0, -28.0),
+            stops: vec![
+                (0.0, Color::from_rgba8(226, 236, 255, 255)),
+                (0.32, Color::from_rgba8(116, 146, 236, 255)),
+                (0.70, Color::from_rgba8(62, 62, 168, 255)),
+                (1.0, Color::from_rgba8(32, 26, 92, 255)),
+            ],
         }),
         Some(ink),
         false,
     );
-    // Clipped underbelly bioluminescent teal glow
-    body_cv.ellipse_clipped(
-        w2c(12.0, -12.0),
-        42.0,
+    // Pearl-aqua luminous underbelly & golden chest crest plate
+    body_cv.ellipse_clipped_ex(
+        w2c(16.0, -12.0),
+        46.0,
         18.0,
         -0.25,
+        8.0,
         &Brush::RadialGradient {
-            center: w2c(16.0, -8.0),
-            radius: 44.0,
-            inner: Color::from_rgba8(68, 248, 235, 200),
-            outer: Color::from_rgba8(35, 110, 190, 0),
+            center: w2c(20.0, -6.0),
+            radius: 48.0,
+            inner: Color::from_rgba8(178, 255, 252, 215),
+            outer: Color::from_rgba8(72, 156, 235, 0),
+        },
+        PaintBlend::Screen,
+    );
+    // Delicate golden celestial collar filigree hugging dragon chest
+    let crest_arc = BezierPath::new()
+        .move_to(w2c(-6.0, 34.0))
+        .cubic_to(w2c(10.0, 16.0), w2c(22.0, -4.0), w2c(30.0, -18.0), 12)
+        .open();
+    body_cv.stroke_tapered(
+        &crest_arc,
+        1.2,
+        2.8,
+        1.0,
+        &Brush::LinearGradient {
+            a: w2c(-6.0, 34.0),
+            b: w2c(30.0, -18.0),
+            c0: Color::from_rgba8(255, 238, 164, 245),
+            c1: Color::from_rgba8(212, 162, 62, 245),
         },
         true,
+        PaintBlend::Normal,
     );
-    // Curved royal astral crown horns
-    let horn_upper = sample_smooth_ribbon(
-        &[
-            (w2c(18.0, 48.0), 7.0),
-            (w2c(-4.0, 66.0), 5.0),
-            (w2c(-32.0, 74.0), 1.4),
+    // Sweeping royal crescent golden-aurora dragon crown horns!
+    let horn_grad = Brush::MultiLinear {
+        a: w2c(26.0, 50.0),
+        b: w2c(-46.0, 82.0),
+        stops: vec![
+            (0.0, Color::from_rgba8(255, 234, 152, 255)),
+            (0.55, Color::from_rgba8(232, 178, 78, 255)),
+            (1.0, Color::from_rgba8(168, 252, 255, 255)),
         ],
-        6,
-    );
-    let horn_lower = sample_smooth_ribbon(
-        &[
-            (w2c(8.0, 42.0), 5.5),
-            (w2c(-18.0, 52.0), 3.6),
-            (w2c(-46.0, 54.0), 1.2),
-        ],
-        6,
-    );
-    let horn_grad = Brush::LinearGradient {
-        a: w2c(20.0, 48.0),
-        b: w2c(-44.0, 72.0),
-        c0: Color::from_rgba8(245, 210, 120, 255),
-        c1: Color::from_rgba8(110, 250, 245, 255),
     };
-    body_cv.tapered_ribbon(&horn_lower, Some(&horn_grad), Some(thin), false, false);
-    body_cv.tapered_ribbon(&horn_upper, Some(&horn_grad), Some(thin), false, false);
-    // Glowing golden-cyan astral eye + crystalline forehead jewel
-    body_cv.paint_glow(
-        |p| p.distance(w2c(46.0, 24.0)) - 4.0,
-        Color::from_rgba8(255, 225, 95, 210),
-        9.0,
-    );
-    body_cv.ellipse(
-        w2c(46.0, 24.0),
-        7.5,
-        4.6,
-        -0.25,
-        Some(&Brush::Solid(Color::from_rgba8(255, 242, 160, 255))),
-        Some(thin),
-    );
-    body_cv.ellipse(
-        w2c(47.0, 24.0),
-        2.0,
-        3.8,
-        -0.1,
-        Some(&Brush::Solid(Color::from_rgba8(32, 18, 65, 255))),
-        None,
-    );
-    body_cv.circle(
-        w2c(49.0, 26.0),
+    let horn_up = BezierPath::new()
+        .move_to(w2c(26.0, 50.0))
+        .cubic_to(w2c(4.0, 74.0), w2c(-24.0, 86.0), w2c(-44.0, 82.0), 14)
+        .cubic_to(w2c(-20.0, 74.0), w2c(2.0, 62.0), w2c(14.0, 44.0), 12)
+        .close();
+    let horn_lo = BezierPath::new()
+        .move_to(w2c(14.0, 44.0))
+        .cubic_to(w2c(-12.0, 58.0), w2c(-34.0, 62.0), w2c(-52.0, 56.0), 12)
+        .cubic_to(w2c(-30.0, 52.0), w2c(-10.0, 46.0), w2c(6.0, 36.0), 12)
+        .close();
+    body_cv.polygon(&horn_lo, 0.0, Some(&horn_grad), Some(thin), false);
+    body_cv.polygon(&horn_up, 0.0, Some(&horn_grad), Some(thin), false);
+    // Flowing golden celestial whisker streaming beneath snout!
+    let whisker = BezierPath::new()
+        .move_to(w2c(66.0, 14.0))
+        .cubic_to(w2c(52.0, -4.0), w2c(34.0, -18.0), w2c(16.0, -16.0), 12)
+        .open();
+    body_cv.stroke_tapered(
+        &whisker,
         1.6,
-        Some(&Brush::Solid(Color::WHITE)),
-        None,
+        1.1,
+        0.3,
+        &Brush::Solid(Color::from_rgba8(255, 232, 144, 235)),
+        false,
+        PaintBlend::Normal,
     );
-    // Glowing rib spots along side of mantle
-    for &(rx, ry, rr) in &[(18.0, 14.0, 4.2), (2.0, 8.0, 3.6), (-14.0, 2.0, 3.0)] {
-        body_cv.circle(
-            w2c(rx, ry),
-            rr,
-            Some(&Brush::Solid(Color::from_rgba8(135, 255, 248, 235))),
-            None,
-        );
-    }
+    // Regal glowing golden slit dragon eye + forehead star sapphire gem!
+    body_cv.paint_glow_bounded(
+        |p| p.distance(w2c(50.0, 27.0)) - 4.0,
+        Some((w2c(30.0, 47.0), w2c(70.0, 7.0))),
+        Color::from_rgba8(255, 224, 102, 220),
+        10.0,
+    );
+    let eye_sil = BezierPath::new()
+        .move_to(w2c(40.0, 29.0))
+        .quad_to(w2c(51.0, 34.0), w2c(61.0, 24.5), 10)
+        .quad_to(w2c(50.0, 21.0), w2c(40.0, 29.0), 10)
+        .close();
+    body_cv.polygon(
+        &eye_sil,
+        0.0,
+        Some(&Brush::RadialGradient {
+            center: w2c(51.0, 27.0),
+            radius: 10.0,
+            inner: Color::from_rgba8(255, 252, 198, 255),
+            outer: Color::from_rgba8(245, 168, 42, 255),
+        }),
+        Some(thin),
+        false,
+    );
+    body_cv.ellipse(w2c(51.5, 27.2), 1.6, 4.0, -0.15, Some(&Brush::Solid(Color::from_rgba8(28, 16, 62, 255))), None);
+    body_cv.circle(w2c(53.2, 29.2), 1.5, Some(&Brush::Solid(Color::WHITE)), None);
+    // Forehead luminous star crystal
+    body_cv.star4(w2c(44.0, 42.0), 6.0, 6.0, 0.25, Color::from_rgba8(178, 252, 255, 255), 3.0);
 
-    // 4. Front tentacles (2 foreground tentacles — primary & lower ribbon)
+    // 4. Front aurora tail ribbons
     let tent_front_a = build_tentacle_canvas(
         &[
-            (Vec2::new(-22.0, -14.0), 11.5),
-            (Vec2::new(-64.0, -34.0), 9.0),
-            (Vec2::new(-106.0, -48.0), 6.5),
-            (Vec2::new(-146.0, -56.0), 3.8),
-            (Vec2::new(-180.0, -60.0), 1.3),
+            (Vec2::new(-22.0, -14.0), 10.5),
+            (Vec2::new(-64.0, -34.0), 8.2),
+            (Vec2::new(-106.0, -48.0), 6.0),
+            (Vec2::new(-146.0, -56.0), 3.5),
+            (Vec2::new(-180.0, -60.0), 1.2),
         ],
         true,
     );
     let tent_front_b = build_tentacle_canvas(
         &[
-            (Vec2::new(-6.0, -26.0), 10.0),
-            (Vec2::new(-38.0, -60.0), 7.8),
-            (Vec2::new(-72.0, -90.0), 5.5),
-            (Vec2::new(-108.0, -114.0), 3.4),
-            (Vec2::new(-138.0, -132.0), 1.2),
+            (Vec2::new(-6.0, -26.0), 9.4),
+            (Vec2::new(-38.0, -60.0), 7.2),
+            (Vec2::new(-72.0, -90.0), 5.2),
+            (Vec2::new(-108.0, -114.0), 3.2),
+            (Vec2::new(-138.0, -132.0), 1.1),
         ],
         true,
     );
 
-    // 5. Near primary wing (sweeping up-left in foreground)
+    // 5. Near primary wing
     let wing_front = build_wing_canvas(Vec2::new(-4.0, 22.0), -1.0, true);
 
-    // 6. Additive pulsing astral halo + drifting bioluminescent star motes
+    // ========================================================================
+    // 6. Dual-Ring Celestial Astrolabe Halo + Sparkling 4-Point Star Motes!
+    // ========================================================================
     let mut aura_cv = VectorCanvas::new(CANVAS, CANVAS);
-    aura_cv.paint_sdf(
-        |p| (p.distance(w2c(10.0, 18.0)) - 58.0).abs() - 2.2,
-        Some(&Brush::Solid(Color::from_rgba8(105, 252, 248, 170))),
+    let ac = w2c(10.0, 18.0);
+    // Outer luminous aqua astrolabe ring
+    aura_cv.paint_sdf_ex(
+        |p| (p.distance(ac) - 62.0).abs() - 1.4,
+        Some((ac - Vec2::new(74.0, 74.0), ac + Vec2::new(74.0, 74.0))),
+        0.9,
+        Some(&Brush::Solid(Color::from_rgba8(135, 250, 255, 195))),
         None,
         false,
-        true,
+        PaintBlend::Additive,
     );
-    aura_cv.paint_glow(
-        |p| (p.distance(w2c(10.0, 18.0)) - 58.0).abs() - 2.0,
-        Color::from_rgba8(180, 90, 255, 130),
+    // Inner delicate golden rune halo
+    aura_cv.paint_sdf_ex(
+        |p| (p.distance(ac) - 52.0).abs() - 1.0,
+        Some((ac - Vec2::new(64.0, 64.0), ac + Vec2::new(64.0, 64.0))),
+        0.9,
+        Some(&Brush::Solid(Color::from_rgba8(255, 228, 138, 165))),
+        None,
+        false,
+        PaintBlend::Additive,
+    );
+    aura_cv.paint_glow_bounded(
+        |p| (p.distance(ac) - 58.0).abs() - 2.0,
+        Some((ac - Vec2::new(80.0, 80.0), ac + Vec2::new(80.0, 80.0))),
+        Color::from_rgba8(146, 118, 255, 120),
         12.0,
     );
-    // Sparkling astral energy motes around halo
-    for &(mx, my, mr) in &[
-        (-54.0, 56.0, 4.0),
-        (68.0, 48.0, 3.5),
-        (-68.0, -24.0, 3.2),
-        (58.0, -34.0, 3.8),
-        (12.0, 82.0, 3.4),
+    // Sparkling 4-point celestial stars orbiting halo
+    for &(mx, my, mr, is_gold) in &[
+        (-54.0f32, 58.0f32, 9.0f32, false),
+        (72.0, 48.0, 8.0, true),
+        (-68.0, -24.0, 7.5, true),
+        (60.0, -36.0, 8.5, false),
+        (12.0, 84.0, 7.5, false),
     ] {
-        aura_cv.paint_glow(
-            |p| p.distance(w2c(mx, my)) - mr * 0.5,
-            Color::from_rgba8(120, 255, 250, 180),
-            8.0,
-        );
-        aura_cv.circle(
-            w2c(mx, my),
-            mr,
-            Some(&Brush::Solid(Color::from_rgba8(230, 255, 255, 235))),
-            None,
-        );
+        let sc = if is_gold {
+            Color::from_rgba8(255, 240, 172, 245)
+        } else {
+            Color::from_rgba8(206, 255, 255, 245)
+        };
+        aura_cv.star4(w2c(mx, my), mr, mr, 0.24, sc, 4.5);
     }
 
     vec![

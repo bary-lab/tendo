@@ -16,7 +16,7 @@ use crate::math::{Color, Vec2};
 use crate::physics::{PhysicsChainData, PhysicsSolver};
 use crate::showcase::{ShowcaseAsset, attach_cdt_layer, pack_showcase_atlas};
 use crate::skeleton::{BlendMode, BoneData, SkeletonData, SkinningMode};
-use crate::vector::{Brush, Stroke, VectorCanvas, sample_smooth_ribbon};
+use crate::vector::{BezierPath, Brush, PaintBlend, Stroke, VectorCanvas, sample_smooth_ribbon};
 
 const CANVAS: u32 = 440;
 const HALF: f32 = 220.0;
@@ -24,10 +24,6 @@ const HALF: f32 = 220.0;
 #[inline]
 fn w2c(wx: f32, wy: f32) -> Vec2 {
     Vec2::new(HALF + wx, HALF - wy)
-}
-
-fn ink() -> Color {
-    Color::from_rgba8(14, 16, 28, 255)
 }
 
 fn make_layer(name: &str, cv: VectorCanvas) -> LayerImage {
@@ -41,484 +37,658 @@ fn make_layer(name: &str, cv: VectorCanvas) -> LayerImage {
     }
 }
 
-/// Build the 10-layer cel-shaded artwork for Cyber Ronin in bind pose.
+/// Build the 11-layer high-craft Bézier cyberpunk samurai artwork for Cyber Ronin in bind pose.
 fn synthesize_ronin_layers() -> Vec<LayerImage> {
-    let dark_ink = Stroke::new(2.4, ink());
-    let thin_ink = Stroke::new(1.8, ink());
+    let dark_ink = Stroke::new(1.85, Color::from_rgba8(18, 20, 38, 245));
+    let thin_ink = Stroke::new(1.3, Color::from_rgba8(22, 24, 46, 235));
+    let crimson_ink = Stroke::new(1.5, Color::from_rgba8(54, 14, 28, 240));
+    let hair_ink = Stroke::new(1.5, Color::from_rgba8(20, 24, 52, 240));
 
-    // 1. Flowing crimson battle cape (sweeping down-left from shoulders (-12, 58) down to (-96, -125))
+    // ========================================================================
+    // 1. Flowing Crimson & Gold Haori Battle Cape (Sculpted Bézier Cloth Folds!)
+    // ========================================================================
     let mut cape_cv = VectorCanvas::new(CANVAS, CANVAS);
-    let cape_poly = vec![
-        w2c(-6.0, 62.0),
-        w2c(-28.0, 56.0),
-        w2c(-56.0, 18.0),
-        w2c(-82.0, -42.0),
-        w2c(-102.0, -118.0),
-        w2c(-68.0, -108.0),
-        w2c(-50.0, -132.0),
-        w2c(-18.0, -112.0),
-        w2c(-10.0, -56.0),
-        w2c(8.0, 12.0),
-        w2c(10.0, 56.0),
-    ];
-    let cape_grad = Brush::LinearGradient {
-        a: w2c(-12.0, 60.0),
-        b: w2c(-88.0, -125.0),
-        c0: Color::from_rgba8(225, 36, 68, 255),
-        c1: Color::from_rgba8(118, 12, 36, 255),
-    };
-    cape_cv.polygon(&cape_poly, 4.0, Some(&cape_grad), Some(dark_ink), false);
-    // Clipped cel-shading fold shadows & neon trim along cape hem
-    cape_cv.polygon(
-        &[w2c(-18.0, 48.0), w2c(-54.0, -28.0), w2c(-64.0, -115.0), w2c(-38.0, -118.0), w2c(-12.0, -24.0)],
-        2.0,
-        Some(&Brush::Solid(Color::from_rgba8(82, 8, 26, 140))),
-        None,
-        true,
-    );
-    let hem_trim = sample_smooth_ribbon(
-        &[
-            (w2c(-98.0, -114.0), 3.0),
-            (w2c(-68.0, -104.0), 3.0),
-            (w2c(-50.0, -126.0), 3.0),
-            (w2c(-20.0, -108.0), 2.8),
+    let cape_sil = BezierPath::new()
+        .move_to(w2c(-4.0, 63.0))
+        .cubic_to(w2c(-28.0, 58.0), w2c(-56.0, 24.0), w2c(-76.0, -34.0), 14)
+        .cubic_to(w2c(-92.0, -76.0), w2c(-102.0, -106.0), w2c(-108.0, -124.0), 12)
+        // Dramatic windswept tattered samurai cape hem
+        .cubic_to(w2c(-86.0, -112.0), w2c(-72.0, -106.0), w2c(-64.0, -112.0), 8)
+        .cubic_to(w2c(-58.0, -126.0), w2c(-52.0, -134.0), w2c(-46.0, -136.0), 8)
+        .cubic_to(w2c(-32.0, -122.0), w2c(-22.0, -112.0), w2c(-14.0, -114.0), 8)
+        .cubic_to(w2c(-8.0, -72.0), w2c(4.0, -14.0), w2c(12.0, 56.0), 14)
+        .close();
+    let cape_grad = Brush::MultiLinear {
+        a: w2c(-10.0, 64.0),
+        b: w2c(-98.0, -132.0),
+        stops: vec![
+            (0.0, Color::from_rgba8(236, 46, 78, 255)),
+            (0.45, Color::from_rgba8(184, 24, 56, 255)),
+            (0.85, Color::from_rgba8(116, 14, 38, 255)),
+            (1.0, Color::from_rgba8(78, 10, 30, 255)),
         ],
-        6,
-    );
-    cape_cv.tapered_ribbon(
-        &hem_trim,
-        Some(&Brush::Solid(Color::from_rgba8(255, 195, 75, 220))),
+    };
+    cape_cv.polygon(&cape_sil, 0.0, Some(&cape_grad), Some(crimson_ink), false);
+
+    // Sculpted deep velvet cloth fold shadows (Multiply)
+    let fold1 = BezierPath::new()
+        .move_to(w2c(-16.0, 50.0))
+        .cubic_to(w2c(-44.0, -8.0), w2c(-64.0, -68.0), w2c(-70.0, -116.0), 14)
+        .line_to(w2c(-42.0, -132.0))
+        .cubic_to(w2c(-34.0, -74.0), w2c(-18.0, -16.0), w2c(-2.0, 44.0), 14)
+        .close();
+    cape_cv.polygon_ex(
+        &fold1,
+        0.0,
+        5.0,
+        Some(&Brush::Solid(Color::from_rgba8(98, 18, 44, 155))),
         None,
         true,
-        false,
+        PaintBlend::Multiply,
     );
-    // Specular rim along top shoulder edge of cape
-    cape_cv.ellipse_clipped(
-        w2c(-22.0, 42.0),
-        24.0,
-        10.0,
-        0.5,
-        &Brush::Solid(Color::from_rgba8(255, 125, 145, 110)),
-        false,
+    // Double gilded cyber-samurai trim along hem
+    for &dy in &[0.0f32, 7.0f32] {
+        let trim = BezierPath::new()
+            .move_to(w2c(-102.0, -118.0 + dy))
+            .cubic_to(w2c(-78.0, -106.0 + dy), w2c(-64.0, -108.0 + dy), w2c(-48.0, -128.0 + dy), 14)
+            .cubic_to(w2c(-34.0, -114.0 + dy), w2c(-24.0, -108.0 + dy), w2c(-14.0, -110.0 + dy), 10)
+            .open();
+        let gold = Brush::LinearGradient {
+            a: w2c(-102.0, -118.0),
+            b: w2c(-14.0, -110.0),
+            c0: Color::from_rgba8(255, 224, 128, 240),
+            c1: Color::from_rgba8(216, 158, 54, 240),
+        };
+        cape_cv.stroke_tapered(
+            &trim,
+            if dy < 1.0 { 2.4 } else { 1.1 },
+            if dy < 1.0 { 2.6 } else { 1.2 },
+            if dy < 1.0 { 2.0 } else { 0.9 },
+            &gold,
+            true,
+            PaintBlend::Normal,
+        );
+    }
+    // Cool cyan rim light catching top windswept edge of cape
+    let rim = BezierPath::new()
+        .move_to(w2c(-12.0, 60.0))
+        .cubic_to(w2c(-36.0, 48.0), w2c(-62.0, 14.0), w2c(-82.0, -48.0), 14)
+        .open();
+    cape_cv.stroke_tapered(
+        &rim,
+        1.0,
+        3.2,
+        0.6,
+        &Brush::Solid(Color::from_rgba8(135, 228, 255, 130)),
+        true,
+        PaintBlend::Screen,
     );
 
-    // 2. Flowing midnight-indigo samurai ponytail (hanging from back of head (-18, 108) to (-106, 24))
+    // ========================================================================
+    // 2. Razor-Sharp Silver-Indigo -> Ice-Cyan Layered Samurai Ponytail
+    // ========================================================================
     let mut hair_cv = VectorCanvas::new(CANVAS, CANVAS);
-    let hair_main = sample_smooth_ribbon(
-        &[
-            (w2c(-16.0, 106.0), 11.5),
-            (w2c(-46.0, 96.0), 14.5),
-            (w2c(-76.0, 72.0), 11.5),
-            (w2c(-102.0, 38.0), 5.0),
-            (w2c(-114.0, 16.0), 1.4),
+    let hair_grad = Brush::MultiLinear {
+        a: w2c(-16.0, 112.0),
+        b: w2c(-116.0, 14.0),
+        stops: vec![
+            (0.0, Color::from_rgba8(54, 66, 118, 255)),
+            (0.50, Color::from_rgba8(28, 34, 72, 255)),
+            (0.84, Color::from_rgba8(44, 118, 178, 255)),
+            (1.0, Color::from_rgba8(116, 232, 255, 255)),
         ],
-        8,
-    );
-    let hair_grad = Brush::LinearGradient {
-        a: w2c(-18.0, 112.0),
-        b: w2c(-108.0, 20.0),
-        c0: Color::from_rgba8(42, 48, 86, 255),
-        c1: Color::from_rgba8(18, 20, 44, 255),
     };
-    hair_cv.tapered_ribbon(&hair_main, Some(&hair_grad), Some(dark_ink), false, false);
-    // Secondary fluttering strand
-    let hair_sub = sample_smooth_ribbon(
-        &[
-            (w2c(-22.0, 102.0), 6.5),
-            (w2c(-56.0, 104.0), 7.0),
-            (w2c(-90.0, 88.0), 4.2),
-            (w2c(-112.0, 68.0), 1.2),
-        ],
-        6,
-    );
-    hair_cv.tapered_ribbon(&hair_sub, Some(&hair_grad), Some(thin_ink), false, false);
-    // Cyan cyber rim sheen on hair
-    let hair_shine = sample_smooth_ribbon(
-        &[
-            (w2c(-28.0, 106.0), 3.0),
-            (w2c(-55.0, 95.0), 3.4),
-            (w2c(-78.0, 76.0), 2.0),
-        ],
-        6,
-    );
-    hair_cv.tapered_ribbon(
-        &hair_shine,
-        Some(&Brush::Solid(Color::from_rgba8(90, 225, 255, 130))),
-        None,
+    let tail_main = BezierPath::new()
+        .move_to(w2c(-14.0, 108.0))
+        .cubic_to(w2c(-46.0, 112.0), w2c(-86.0, 88.0), w2c(-116.0, 22.0), 16)
+        .cubic_to(w2c(-94.0, 42.0), w2c(-76.0, 56.0), w2c(-62.0, 62.0), 10)
+        .cubic_to(w2c(-74.0, 50.0), w2c(-86.0, 34.0), w2c(-98.0, 16.0), 10)
+        .cubic_to(w2c(-72.0, 42.0), w2c(-44.0, 74.0), w2c(-18.0, 96.0), 14)
+        .close();
+    hair_cv.polygon(&tail_main, 0.0, Some(&hair_grad), Some(hair_ink), false);
+
+    let tail_upper = BezierPath::new()
+        .move_to(w2c(-20.0, 107.0))
+        .cubic_to(w2c(-56.0, 118.0), w2c(-92.0, 106.0), w2c(-118.0, 74.0), 14)
+        .cubic_to(w2c(-88.0, 92.0), w2c(-56.0, 96.0), w2c(-22.0, 98.0), 14)
+        .close();
+    hair_cv.polygon(&tail_upper, 0.0, Some(&hair_grad), Some(thin_ink), false);
+
+    // Crisp cyan specular strand highlight
+    let h_shine = BezierPath::new()
+        .move_to(w2c(-24.0, 108.0))
+        .cubic_to(w2c(-52.0, 104.0), w2c(-74.0, 88.0), w2c(-92.0, 62.0), 12)
+        .open();
+    hair_cv.stroke_tapered(
+        &h_shine,
+        0.6,
+        2.6,
+        0.4,
+        &Brush::Solid(Color::from_rgba8(135, 242, 255, 185)),
         true,
-        true,
+        PaintBlend::Screen,
     );
-    // Red hair tie band
+    // Crimson & gold samurai hair clasp
     hair_cv.rounded_box(
-        w2c(-18.0, 106.0),
-        Vec2::new(6.0, 10.0),
-        3.0,
-        0.3,
-        Some(&Brush::Solid(Color::from_rgba8(230, 45, 75, 255))),
+        w2c(-17.0, 106.0),
+        Vec2::new(5.5, 9.5),
+        2.5,
+        0.28,
+        Some(&Brush::LinearGradient {
+            a: w2c(-22.0, 114.0),
+            b: w2c(-12.0, 98.0),
+            c0: Color::from_rgba8(245, 58, 92, 255),
+            c1: Color::from_rgba8(146, 20, 46, 255),
+        }),
         Some(thin_ink),
     );
+    hair_cv.tapered_capsule(
+        w2c(-19.0, 113.0),
+        w2c(-15.0, 99.0),
+        1.2,
+        1.2,
+        Some(&Brush::Solid(Color::from_rgba8(255, 214, 102, 245))),
+        None,
+    );
 
-    // Helper to synthesize an armored samurai leg (hip -> knee -> ankle + boot)
+    // ========================================================================
+    // 3 & 6. Sleek Armored Samurai Legs (Pleated Hakama Thigh + Faceted Cyber Greave!)
+    // ========================================================================
     let build_leg = |hip: Vec2, knee: Vec2, ankle: Vec2, is_front: bool| -> VectorCanvas {
         let mut cv = VectorCanvas::new(CANVAS, CANVAS);
-        let shade = if is_front { 1.0 } else { 0.78 };
-        let pants_top = Color::from_rgba8((42.0 * shade) as u8, (48.0 * shade) as u8, (74.0 * shade) as u8, 255);
-        let pants_bot = Color::from_rgba8((24.0 * shade) as u8, (28.0 * shade) as u8, (46.0 * shade) as u8, 255);
-        let armor_hi = Color::from_rgba8((78.0 * shade) as u8, (92.0 * shade) as u8, (130.0 * shade) as u8, 255);
-        let armor_lo = Color::from_rgba8((30.0 * shade) as u8, (36.0 * shade) as u8, (58.0 * shade) as u8, 255);
+        let sh = if is_front { 1.0f32 } else { 0.76f32 };
+        let col = |r: u8, g: u8, b: u8, a: u8| {
+            Color::from_rgba8((r as f32 * sh) as u8, (g as f32 * sh) as u8, (b as f32 * sh) as u8, a)
+        };
 
-        // Thigh hakama trousers
-        cv.tapered_capsule(
-            w2c(hip.x, hip.y),
-            w2c(knee.x, knee.y),
-            16.5,
-            13.5,
-            Some(&Brush::LinearGradient {
-                a: w2c(hip.x - 10.0, hip.y),
-                b: w2c(knee.x + 10.0, knee.y),
-                c0: pants_top,
-                c1: pants_bot,
-            }),
-            Some(dark_ink),
-        );
-        // Shin armored greave
-        cv.tapered_capsule(
-            w2c(knee.x, knee.y),
-            w2c(ankle.x, ankle.y),
-            12.5,
-            9.5,
-            Some(&Brush::LinearGradient {
-                a: w2c(knee.x + 8.0, knee.y),
-                b: w2c(ankle.x - 8.0, ankle.y),
-                c0: armor_hi,
-                c1: armor_lo,
-            }),
-            Some(dark_ink),
-        );
-        // Cyber knee pad
-        cv.rounded_box(
-            w2c(knee.x + 3.0, knee.y),
-            Vec2::new(11.0, 9.0),
-            4.5,
-            -0.1,
-            Some(&Brush::Solid(armor_hi)),
-            Some(thin_ink),
-        );
-        // Cyber-tabi boot
-        let boot_poly = vec![
-            w2c(ankle.x - 10.0, ankle.y + 6.0),
-            w2c(ankle.x + 10.0, ankle.y + 4.0),
-            w2c(ankle.x + 25.0, ankle.y - 10.0),
-            w2c(ankle.x + 22.0, ankle.y - 16.0),
-            w2c(ankle.x - 11.0, ankle.y - 16.0),
-        ];
+        // Pleated wide samurai hakama thigh silhouette (flared upper, crisp taper to knee!)
+        let thigh_dir = (knee - hip).normalized();
+        let thigh_n = Vec2::new(-thigh_dir.y, thigh_dir.x);
+        let hakama = BezierPath::new()
+            .move_to(w2c(hip.x + thigh_n.x * 18.0, hip.y + thigh_n.y * 18.0))
+            .cubic_to(
+                w2c(hip.x * 0.55 + knee.x * 0.45 + thigh_n.x * 22.0, hip.y * 0.55 + knee.y * 0.45 + thigh_n.y * 22.0),
+                w2c(knee.x + thigh_n.x * 16.0, knee.y + thigh_n.y * 16.0),
+                w2c(knee.x + thigh_n.x * 11.0, knee.y + thigh_n.y * 11.0),
+                12,
+            )
+            .line_to(w2c(knee.x - thigh_n.x * 11.0, knee.y - thigh_n.y * 11.0))
+            .cubic_to(
+                w2c(knee.x - thigh_n.x * 17.0, knee.y - thigh_n.y * 17.0),
+                w2c(hip.x * 0.55 + knee.x * 0.45 - thigh_n.x * 20.0, hip.y * 0.55 + knee.y * 0.45 - thigh_n.y * 20.0),
+                w2c(hip.x - thigh_n.x * 16.0, hip.y - thigh_n.y * 16.0),
+                12,
+            )
+            .close();
         cv.polygon(
-            &boot_poly,
-            2.5,
-            Some(&Brush::Solid(Color::from_rgba8(
-                (28.0 * shade) as u8,
-                (32.0 * shade) as u8,
-                (50.0 * shade) as u8,
-                255,
-            ))),
+            &hakama,
+            0.0,
+            Some(&Brush::MultiLinear {
+                a: w2c(hip.x + 14.0, hip.y),
+                b: w2c(knee.x - 14.0, knee.y),
+                stops: vec![
+                    (0.0, col(58, 66, 102, 255)),
+                    (0.5, col(34, 40, 68, 255)),
+                    (1.0, col(20, 24, 44, 255)),
+                ],
+            }),
             Some(dark_ink),
             false,
         );
-        // Glowing cyan shin strip
-        cv.tapered_capsule(
-            w2c(knee.x + 4.0, knee.y - 12.0),
-            w2c(ankle.x + 4.0, ankle.y + 8.0),
-            2.0,
-            1.8,
-            Some(&Brush::Solid(Color::from_rgba8(
-                (40.0 * shade) as u8,
-                (235.0 * shade) as u8,
-                (255.0 * shade) as u8,
-                235,
-            ))),
-            None,
+        // Hakama vertical crease shadow
+        let pleat = BezierPath::new()
+            .move_to(w2c(hip.x + 2.0, hip.y - 4.0))
+            .quad_to(w2c((hip.x + knee.x) * 0.5 + 3.0, (hip.y + knee.y) * 0.5), w2c(knee.x + 1.0, knee.y + 8.0), 10)
+            .open();
+        cv.stroke_tapered(&pleat, 0.7, 2.0, 0.5, &Brush::Solid(col(18, 22, 42, 175)), true, PaintBlend::Multiply);
+
+        // Faceted metallic cyber shin greave
+        let shin_sil = BezierPath::new()
+            .move_to(w2c(knee.x - 11.0, knee.y + 4.0))
+            .line_to(w2c(knee.x + 12.0, knee.y + 6.0))
+            .cubic_to(w2c(knee.x + 14.0, (knee.y + ankle.y) * 0.5), w2c(ankle.x + 11.0, ankle.y + 12.0), w2c(ankle.x + 8.5, ankle.y - 2.0), 12)
+            .line_to(w2c(ankle.x - 9.5, ankle.y - 2.0))
+            .cubic_to(w2c(ankle.x - 12.0, (knee.y + ankle.y) * 0.5), w2c(knee.x - 13.0, knee.y - 8.0), w2c(knee.x - 11.0, knee.y + 4.0), 12)
+            .close();
+        cv.polygon(
+            &shin_sil,
+            0.0,
+            Some(&Brush::MultiLinear {
+                a: w2c(knee.x + 12.0, knee.y),
+                b: w2c(ankle.x - 12.0, ankle.y),
+                stops: vec![
+                    (0.0, col(128, 146, 192, 255)),
+                    (0.35, col(74, 88, 130, 255)),
+                    (1.0, col(28, 34, 58, 255)),
+                ],
+            }),
+            Some(dark_ink),
+            false,
         );
+        // Sharp angular hexagonal knee armor plate with gold rivet
+        let kpad = [
+            w2c(knee.x - 5.0, knee.y + 10.0),
+            w2c(knee.x + 11.0, knee.y + 11.0),
+            w2c(knee.x + 16.0, knee.y + 1.0),
+            w2c(knee.x + 10.0, knee.y - 10.0),
+            w2c(knee.x - 5.0, knee.y - 8.0),
+        ];
+        cv.polygon(
+            &kpad,
+            1.2,
+            Some(&Brush::LinearGradient {
+                a: w2c(knee.x + 12.0, knee.y + 10.0),
+                b: w2c(knee.x - 6.0, knee.y - 10.0),
+                c0: col(152, 172, 218, 255),
+                c1: col(48, 58, 94, 255),
+            }),
+            Some(thin_ink),
+            false,
+        );
+        // Sleek split-toe cyber tabi combat boot
+        let boot = BezierPath::new()
+            .move_to(w2c(ankle.x - 10.0, ankle.y + 5.0))
+            .line_to(w2c(ankle.x + 9.0, ankle.y + 4.0))
+            .cubic_to(w2c(ankle.x + 20.0, ankle.y - 2.0), w2c(ankle.x + 28.0, ankle.y - 8.0), w2c(ankle.x + 27.0, ankle.y - 14.0), 10)
+            .line_to(w2c(ankle.x + 18.0, ankle.y - 16.5))
+            .line_to(w2c(ankle.x - 11.0, ankle.y - 16.0))
+            .close();
+        cv.polygon(
+            &boot,
+            0.0,
+            Some(&Brush::LinearGradient {
+                a: w2c(ankle.x + 10.0, ankle.y + 4.0),
+                b: w2c(ankle.x, ankle.y - 16.0),
+                c0: col(58, 68, 102, 255),
+                c1: col(20, 24, 42, 255),
+            }),
+            Some(dark_ink),
+            false,
+        );
+        // Glowing neon cyan energy rail down shin + ankle highlight
+        let rail = BezierPath::new()
+            .move_to(w2c(knee.x + 7.0, knee.y - 12.0))
+            .quad_to(w2c((knee.x + ankle.x) * 0.5 + 7.0, (knee.y + ankle.y) * 0.5), w2c(ankle.x + 6.0, ankle.y + 6.0), 8)
+            .open();
+        cv.stroke_tapered(&rail, 1.8, 2.0, 1.2, &Brush::Solid(col(80, 246, 255, 245)), false, PaintBlend::Normal);
         cv
     };
 
-    // 3. Back leg: hip (12, -24) -> knee (16, -84) -> ankle (12, -142)
     let leg_back_cv = build_leg(Vec2::new(12.0, -24.0), Vec2::new(16.0, -84.0), Vec2::new(12.0, -142.0), false);
-    // 6. Front leg: hip (-12, -24) -> knee (-10, -84) -> ankle (-16, -142)
     let leg_front_cv = build_leg(Vec2::new(-12.0, -24.0), Vec2::new(-10.0, -84.0), Vec2::new(-16.0, -142.0), true);
 
-    // 4. Back arm: shoulder (18, 52) -> elbow (32, 16) -> wrist (46, -16)
+    // ========================================================================
+    // 4. Back Arm (Shaded Metallic Gauntlet)
+    // ========================================================================
     let mut arm_back_cv = VectorCanvas::new(CANVAS, CANVAS);
     arm_back_cv.tapered_capsule(
         w2c(18.0, 52.0),
         w2c(32.0, 16.0),
-        11.0,
-        9.0,
-        Some(&Brush::Solid(Color::from_rgba8(32, 38, 60, 255))),
+        10.5,
+        8.5,
+        Some(&Brush::LinearGradient {
+            a: w2c(26.0, 52.0),
+            b: w2c(22.0, 16.0),
+            c0: Color::from_rgba8(54, 64, 98, 255),
+            c1: Color::from_rgba8(24, 28, 48, 255),
+        }),
         Some(dark_ink),
     );
     arm_back_cv.tapered_capsule(
         w2c(32.0, 16.0),
         w2c(46.0, -16.0),
-        9.5,
-        7.5,
-        Some(&Brush::Solid(Color::from_rgba8(48, 56, 86, 255))),
-        Some(dark_ink),
-    );
-    arm_back_cv.circle(
-        w2c(48.0, -20.0),
-        7.5,
-        Some(&Brush::Solid(Color::from_rgba8(36, 40, 58, 255))),
-        Some(thin_ink),
-    );
-
-    // 5. Torso armor + crimson waist obi + glowing cyan tech core + scarf collar
-    let mut torso_cv = VectorCanvas::new(CANVAS, CANVAS);
-    let chest_poly = vec![
-        w2c(-24.0, 62.0),
-        w2c(24.0, 62.0),
-        w2c(26.0, 14.0),
-        w2c(20.0, -28.0),
-        w2c(-22.0, -28.0),
-        w2c(-26.0, 14.0),
-    ];
-    let armor_grad = Brush::LinearGradient {
-        a: w2c(18.0, 62.0),
-        b: w2c(-20.0, -24.0),
-        c0: Color::from_rgba8(68, 82, 122, 255),
-        c1: Color::from_rgba8(22, 26, 44, 255),
-    };
-    torso_cv.polygon(&chest_poly, 6.0, Some(&armor_grad), Some(dark_ink), false);
-    // Clipped chest shadow on left
-    torso_cv.ellipse_clipped(
-        w2c(-18.0, 18.0),
-        18.0,
-        46.0,
-        0.05,
-        &Brush::Solid(Color::from_rgba8(12, 15, 28, 130)),
-        false,
-    );
-    // Armored pectoral plates
-    torso_cv.rounded_box(
-        w2c(6.0, 38.0),
-        Vec2::new(15.0, 12.0),
-        4.0,
-        0.08,
-        Some(&Brush::Solid(Color::from_rgba8(82, 98, 142, 255))),
-        Some(thin_ink),
-    );
-    // Crimson waist obi sash
-    torso_cv.rounded_box(
-        w2c(0.0, -10.0),
-        Vec2::new(24.0, 11.0),
-        4.0,
-        0.0,
-        Some(&Brush::LinearGradient {
-            a: w2c(-20.0, -6.0),
-            b: w2c(20.0, -18.0),
-            c0: Color::from_rgba8(220, 38, 68, 255),
-            c1: Color::from_rgba8(130, 16, 40, 255),
-        }),
-        Some(thin_ink),
-    );
-    // Gold obi buckle
-    torso_cv.rounded_box(
-        w2c(6.0, -10.0),
-        Vec2::new(7.0, 6.0),
-        2.0,
-        0.0,
-        Some(&Brush::Solid(Color::from_rgba8(248, 198, 78, 255))),
-        Some(thin_ink),
-    );
-    // Glowing cyan cyber chest core
-    torso_cv.paint_glow(
-        |p| p.distance(w2c(8.0, 36.0)) - 4.0,
-        Color::from_rgba8(40, 240, 255, 190),
-        10.0,
-    );
-    torso_cv.circle(
-        w2c(8.0, 36.0),
-        4.2,
-        Some(&Brush::Solid(Color::from_rgba8(190, 252, 255, 255))),
-        Some(Stroke::new(1.2, Color::from_rgba8(0, 185, 225, 255))),
-    );
-    // Crimson neck scarf wrap
-    torso_cv.rounded_box(
-        w2c(-2.0, 64.0),
-        Vec2::new(24.0, 10.0),
+        9.0,
         7.0,
-        -0.06,
         Some(&Brush::LinearGradient {
-            a: w2c(-16.0, 72.0),
-            b: w2c(16.0, 56.0),
-            c0: Color::from_rgba8(232, 42, 74, 255),
-            c1: Color::from_rgba8(140, 16, 42, 255),
+            a: w2c(42.0, 16.0),
+            b: w2c(38.0, -16.0),
+            c0: Color::from_rgba8(72, 84, 124, 255),
+            c1: Color::from_rgba8(30, 36, 58, 255),
         }),
         Some(dark_ink),
     );
+    arm_back_cv.circle(w2c(48.0, -20.0), 7.2, Some(&Brush::Solid(Color::from_rgba8(36, 42, 64, 255))), Some(thin_ink));
 
-    // 7. Head: refined anime cyber-ronin head, angular jawline, sweeping forehead bangs & glowing visor
-    let mut head_cv = VectorCanvas::new(CANVAS, CANVAS);
-    // Neck stem
-    head_cv.tapered_capsule(
-        w2c(0.0, 65.0),
-        w2c(2.0, 82.0),
-        8.2,
-        7.5,
-        Some(&Brush::Solid(Color::from_rgba8(224, 180, 162, 255))),
-        Some(thin_ink),
-    );
-    // Sharper anime jawline silhouette
-    let face_poly = vec![
-        w2c(-18.0, 114.0),
-        w2c(19.0, 114.0),
-        w2c(24.0, 93.0),
-        w2c(17.0, 74.0),
-        w2c(7.0, 67.0),
-        w2c(-14.0, 76.0),
-        w2c(-21.0, 96.0),
-    ];
-    head_cv.polygon(
-        &face_poly,
-        4.5,
-        Some(&Brush::LinearGradient {
-            a: w2c(12.0, 112.0),
-            b: w2c(-14.0, 70.0),
-            c0: Color::from_rgba8(255, 224, 206, 255),
-            c1: Color::from_rgba8(222, 174, 155, 255),
+    // ========================================================================
+    // 5. Tapered V-Shape Cyber-Samurai Cuirass + Kusazuri Waist Tassets + Core!
+    // ========================================================================
+    let mut torso_cv = VectorCanvas::new(CANVAS, CANVAS);
+    // Athletic V-taper armored torso silhouette
+    let chest_sil = BezierPath::new()
+        .move_to(w2c(-28.0, 62.0))
+        .line_to(w2c(27.0, 62.0))
+        .cubic_to(w2c(30.0, 34.0), w2c(26.0, 6.0), w2c(19.0, -16.0), 12)
+        .line_to(w2c(24.0, -34.0))
+        .line_to(w2c(-26.0, -34.0))
+        .line_to(w2c(-21.0, -16.0))
+        .cubic_to(w2c(-27.0, 6.0), w2c(-31.0, 34.0), w2c(-28.0, 62.0), 12)
+        .close();
+    torso_cv.polygon(
+        &chest_sil,
+        0.0,
+        Some(&Brush::MultiLinear {
+            a: w2c(24.0, 62.0),
+            b: w2c(-26.0, -26.0),
+            stops: vec![
+                (0.0, Color::from_rgba8(108, 126, 174, 255)),
+                (0.45, Color::from_rgba8(52, 62, 98, 255)),
+                (1.0, Color::from_rgba8(20, 24, 44, 255)),
+            ],
         }),
         Some(dark_ink),
         false,
     );
-    // Sleek cyber half-mask covering mouth/chin with metallic bevel & cyan vent lines
-    let mask_poly = vec![
-        w2c(-12.0, 84.0),
-        w2c(22.0, 85.0),
-        w2c(17.0, 73.0),
-        w2c(7.0, 67.0),
+    // Sculpted layered titanium chest plates with razor metallic specular edge!
+    let pec_plate = [
+        w2c(-16.0, 56.0),
+        w2c(24.0, 56.0),
+        w2c(26.0, 26.0),
+        w2c(10.0, 18.0),
+        w2c(-18.0, 28.0),
+    ];
+    torso_cv.polygon(
+        &pec_plate,
+        1.8,
+        Some(&Brush::MultiLinear {
+            a: w2c(18.0, 56.0),
+            b: w2c(-14.0, 20.0),
+            stops: vec![
+                (0.0, Color::from_rgba8(146, 168, 218, 255)),
+                (0.45, Color::from_rgba8(78, 94, 140, 255)),
+                (1.0, Color::from_rgba8(34, 42, 72, 255)),
+            ],
+        }),
+        Some(thin_ink),
+        false,
+    );
+    // Metallic rim highlight along chest bevel
+    let chest_rim = BezierPath::new()
+        .move_to(w2c(-14.0, 53.0))
+        .line_to(w2c(22.0, 53.0))
+        .line_to(w2c(24.0, 28.0))
+        .open();
+    torso_cv.stroke_tapered(
+        &chest_rim,
+        0.6,
+        1.6,
+        0.5,
+        &Brush::Solid(Color::from_rgba8(206, 232, 255, 165)),
+        true,
+        PaintBlend::Screen,
+    );
+    // Glowing diamond arc reactor core + star sparkle
+    torso_cv.paint_glow_bounded(
+        |p| p.distance(w2c(9.0, 38.0)) - 4.5,
+        Some((w2c(-12.0, 58.0), w2c(30.0, 18.0))),
+        Color::from_rgba8(40, 240, 255, 200),
+        12.0,
+    );
+    let core_dia = [
+        w2c(9.0, 45.0),
+        w2c(16.0, 38.0),
+        w2c(9.0, 31.0),
+        w2c(2.0, 38.0),
+    ];
+    torso_cv.polygon(
+        &core_dia,
+        0.5,
+        Some(&Brush::RadialGradient {
+            center: w2c(9.0, 38.0),
+            radius: 7.5,
+            inner: Color::from_rgba8(240, 255, 255, 255),
+            outer: Color::from_rgba8(20, 215, 255, 255),
+        }),
+        Some(Stroke::new(1.1, Color::from_rgba8(14, 30, 58, 245))),
+        false,
+    );
+    // Layered crimson & gold kusazuri waist armor skirt plates!
+    for &(tx, ty, tw) in &[(-15.0f32, -24.0f32, 10.5f32), (1.0, -25.0, 11.5), (16.0, -23.0, 9.5)] {
+        let tasset = [
+            w2c(tx - tw, ty + 10.0),
+            w2c(tx + tw, ty + 10.0),
+            w2c(tx + tw + 2.0, ty - 12.0),
+            w2c(tx - tw - 2.0, ty - 12.0),
+        ];
+        torso_cv.polygon(
+            &tasset,
+            1.4,
+            Some(&Brush::LinearGradient {
+                a: w2c(tx, ty + 10.0),
+                b: w2c(tx, ty - 12.0),
+                c0: Color::from_rgba8(198, 34, 62, 255),
+                c1: Color::from_rgba8(98, 16, 36, 255),
+            }),
+            Some(crimson_ink),
+            false,
+        );
+        torso_cv.tapered_capsule(
+            w2c(tx - tw, ty - 9.0),
+            w2c(tx + tw, ty - 9.0),
+            1.2,
+            1.2,
+            Some(&Brush::Solid(Color::from_rgba8(248, 206, 98, 235))),
+            None,
+        );
+    }
+    // Tactical crimson waist obi + metallic gold clasp
+    torso_cv.rounded_box(
+        w2c(0.0, -9.0),
+        Vec2::new(23.5, 8.5),
+        3.5,
+        0.0,
+        Some(&Brush::MultiLinear {
+            a: w2c(-22.0, -4.0),
+            b: w2c(22.0, -16.0),
+            stops: vec![
+                (0.0, Color::from_rgba8(232, 46, 78, 255)),
+                (0.5, Color::from_rgba8(168, 22, 48, 255)),
+                (1.0, Color::from_rgba8(102, 14, 34, 255)),
+            ],
+        }),
+        Some(crimson_ink),
+    );
+    torso_cv.rounded_box(
+        w2c(6.0, -9.0),
+        Vec2::new(7.5, 5.5),
+        1.8,
+        0.0,
+        Some(&Brush::LinearGradient {
+            a: w2c(0.0, -4.0),
+            b: w2c(12.0, -14.0),
+            c0: Color::from_rgba8(255, 236, 152, 255),
+            c1: Color::from_rgba8(198, 146, 48, 255),
+        }),
+        Some(thin_ink),
+    );
+    // High wrapped crimson ronin neck scarf collar with folded pleats
+    let scarf_collar = BezierPath::new()
+        .move_to(w2c(-27.0, 68.0))
+        .cubic_to(w2c(-8.0, 76.0), w2c(12.0, 74.0), w2c(26.0, 66.0), 12)
+        .cubic_to(w2c(28.0, 56.0), w2c(16.0, 50.0), w2c(0.0, 52.0), 10)
+        .cubic_to(w2c(-16.0, 52.0), w2c(-28.0, 56.0), w2c(-27.0, 68.0), 10)
+        .close();
+    torso_cv.polygon(
+        &scarf_collar,
+        0.0,
+        Some(&Brush::MultiLinear {
+            a: w2c(-18.0, 74.0),
+            b: w2c(16.0, 52.0),
+            stops: vec![
+                (0.0, Color::from_rgba8(240, 52, 86, 255)),
+                (0.55, Color::from_rgba8(178, 22, 54, 255)),
+                (1.0, Color::from_rgba8(110, 14, 36, 255)),
+            ],
+        }),
+        Some(crimson_ink),
+        false,
+    );
+
+    // ========================================================================
+    // 7. Sleek Cyber-Ronin Head: Angular Oni Half-Mask, Glowing Holographic Visor & Razor Hair!
+    // ========================================================================
+    let mut head_cv = VectorCanvas::new(CANVAS, CANVAS);
+    head_cv.tapered_capsule(
+        w2c(0.0, 64.0),
+        w2c(2.0, 82.0),
+        7.8,
+        7.0,
+        Some(&Brush::Solid(Color::from_rgba8(224, 182, 166, 255))),
+        Some(thin_ink),
+    );
+    // Sharp sculpted anime samurai jawline
+    let face_sil = BezierPath::new()
+        .move_to(w2c(-18.0, 114.0))
+        .line_to(w2c(19.0, 114.0))
+        .cubic_to(w2c(24.0, 102.0), w2c(24.0, 86.0), w2c(17.0, 74.0), 10)
+        .cubic_to(w2c(11.0, 66.0), w2c(4.0, 65.0), w2c(-12.0, 75.0), 10)
+        .cubic_to(w2c(-22.0, 84.0), w2c(-22.0, 102.0), w2c(-18.0, 114.0), 10)
+        .close();
+    head_cv.polygon(
+        &face_sil,
+        0.0,
+        Some(&Brush::LinearGradient {
+            a: w2c(14.0, 112.0),
+            b: w2c(-16.0, 68.0),
+            c0: Color::from_rgba8(255, 232, 218, 255),
+            c1: Color::from_rgba8(220, 174, 160, 255),
+        }),
+        Some(dark_ink),
+        false,
+    );
+    // Angular cyber Oni half-mask with metallic bevel & glowing crimson-cyan respirator vents!
+    let mask_poly = [
+        w2c(-14.0, 86.0),
+        w2c(23.0, 87.0),
+        w2c(19.0, 73.0),
+        w2c(7.0, 65.5),
         w2c(-14.0, 76.0),
     ];
     head_cv.polygon(
         &mask_poly,
-        2.5,
-        Some(&Brush::LinearGradient {
-            a: w2c(12.0, 85.0),
-            b: w2c(-10.0, 68.0),
-            c0: Color::from_rgba8(54, 64, 98, 255),
-            c1: Color::from_rgba8(18, 22, 40, 255),
+        1.8,
+        Some(&Brush::MultiLinear {
+            a: w2c(18.0, 87.0),
+            b: w2c(-12.0, 66.0),
+            stops: vec![
+                (0.0, Color::from_rgba8(96, 112, 156, 255)),
+                (0.45, Color::from_rgba8(44, 52, 84, 255)),
+                (1.0, Color::from_rgba8(18, 22, 42, 255)),
+            ],
         }),
         Some(thin_ink),
         false,
     );
-    // Cyan respirator vent slits on mask
+    // Crimson cyber cheek fang accent + dual cyan respirator vents
     head_cv.tapered_capsule(
-        w2c(8.0, 78.0),
-        w2c(16.0, 77.0),
-        1.2,
+        w2c(4.0, 82.0),
+        w2c(16.0, 81.0),
         1.1,
-        Some(&Brush::Solid(Color::from_rgba8(60, 245, 255, 220))),
+        1.0,
+        Some(&Brush::Solid(Color::from_rgba8(64, 246, 255, 240))),
         None,
     );
-    // Glowing cyber visor across eyes with sharp aggressive slant
-    head_cv.paint_glow(
+    head_cv.tapered_capsule(
+        w2c(6.0, 76.5),
+        w2c(14.0, 75.5),
+        1.0,
+        0.9,
+        Some(&Brush::Solid(Color::from_rgba8(255, 62, 108, 235))),
+        None,
+    );
+    // Razor-sharp aggressive holographic visor with luminous bloom
+    head_cv.paint_glow_bounded(
         |p| {
             let q = p - w2c(10.0, 96.0);
             (q.x.abs() - 16.0).max(q.y.abs() - 4.5).max(0.0)
         },
-        Color::from_rgba8(20, 235, 255, 210),
-        13.0,
+        Some((w2c(-18.0, 114.0), w2c(38.0, 78.0))),
+        Color::from_rgba8(28, 238, 255, 225),
+        14.0,
     );
-    let visor_poly = vec![
-        w2c(-8.0, 102.0),
-        w2c(25.0, 99.0),
-        w2c(26.0, 92.0),
-        w2c(6.0, 90.0),
-        w2c(-8.0, 94.0),
+    let visor_poly = [
+        w2c(-10.0, 103.5),
+        w2c(26.5, 99.5),
+        w2c(27.5, 92.0),
+        w2c(5.0, 89.5),
+        w2c(-10.0, 94.5),
     ];
     head_cv.polygon(
         &visor_poly,
-        2.0,
-        Some(&Brush::LinearGradient {
-            a: w2c(-4.0, 102.0),
-            b: w2c(25.0, 90.0),
-            c0: Color::from_rgba8(210, 255, 255, 255),
-            c1: Color::from_rgba8(0, 200, 248, 255),
+        1.5,
+        Some(&Brush::MultiLinear {
+            a: w2c(-6.0, 103.0),
+            b: w2c(26.0, 90.0),
+            stops: vec![
+                (0.0, Color::from_rgba8(230, 255, 255, 255)),
+                (0.4, Color::from_rgba8(55, 235, 255, 255)),
+                (1.0, Color::from_rgba8(0, 146, 228, 255)),
+            ],
         }),
-        Some(Stroke::new(1.8, Color::from_rgba8(12, 20, 40, 255))),
+        Some(Stroke::new(1.5, Color::from_rgba8(14, 20, 42, 255))),
         false,
     );
-    // Bright white visor specular streak
-    head_cv.tapered_capsule(
-        w2c(6.0, 98.0),
-        w2c(22.0, 96.5),
-        1.8,
-        1.0,
-        Some(&Brush::Solid(Color::from_rgba8(255, 255, 255, 245))),
-        None,
-    );
-    // Hair crown base
-    let hair_cap = vec![
-        w2c(-25.0, 94.0),
-        w2c(-28.0, 114.0),
-        w2c(-16.0, 132.0),
-        w2c(6.0, 135.0),
-        w2c(25.0, 124.0),
-        w2c(29.0, 106.0),
-        w2c(16.0, 108.0),
-        w2c(-10.0, 106.0),
-    ];
-    let crown_grad = Brush::LinearGradient {
-        a: w2c(4.0, 136.0),
-        b: w2c(-22.0, 94.0),
-        c0: Color::from_rgba8(54, 62, 108, 255),
-        c1: Color::from_rgba8(18, 22, 46, 255),
+    // Crisp gleaming white eye-glint flare on visor
+    head_cv.star4(w2c(16.0, 96.5), 7.5, 3.2, 0.22, Color::from_rgba8(255, 255, 255, 250), 3.0);
+
+    // Sculpted windswept cyber-samurai hair crown + razor bangs (Cubic Bézier!)
+    let crown_grad = Brush::MultiLinear {
+        a: w2c(8.0, 138.0),
+        b: w2c(-24.0, 90.0),
+        stops: vec![
+            (0.0, Color::from_rgba8(82, 98, 158, 255)),
+            (0.5, Color::from_rgba8(38, 46, 88, 255)),
+            (1.0, Color::from_rgba8(18, 22, 48, 255)),
+        ],
     };
-    head_cv.polygon(&hair_cap, 3.0, Some(&crown_grad), Some(dark_ink), false);
-    // Razor-sharp anime bangs & windswept spikes over visor + sideburn lock!
-    let bang1 = sample_smooth_ribbon(
-        &[(w2c(12.0, 126.0), 6.5), (w2c(24.0, 112.0), 4.2), (w2c(34.0, 98.0), 1.0)],
-        6,
-    );
-    let bang2 = sample_smooth_ribbon(
-        &[(w2c(2.0, 124.0), 6.0), (w2c(10.0, 108.0), 3.8), (w2c(16.0, 93.0), 0.9)],
-        6,
-    );
-    let bang3 = sample_smooth_ribbon(
-        &[(w2c(-12.0, 116.0), 6.2), (w2c(-18.0, 96.0), 4.2), (w2c(-15.0, 74.0), 1.1)],
-        6,
-    );
-    let crest_spike = sample_smooth_ribbon(
-        &[(w2c(-10.0, 128.0), 6.0), (w2c(-24.0, 134.0), 3.6), (w2c(-38.0, 131.0), 1.0)],
-        6,
-    );
-    head_cv.tapered_ribbon(&crest_spike, Some(&crown_grad), Some(thin_ink), false, false);
-    head_cv.tapered_ribbon(&bang3, Some(&crown_grad), Some(thin_ink), false, false);
-    head_cv.tapered_ribbon(&bang1, Some(&crown_grad), Some(thin_ink), false, false);
-    head_cv.tapered_ribbon(&bang2, Some(&crown_grad), Some(thin_ink), false, false);
-    // Crisp cyan anime hair halo highlight
-    let halo = sample_smooth_ribbon(
-        &[(w2c(-12.0, 124.0), 2.2), (w2c(4.0, 126.0), 2.8), (w2c(18.0, 119.0), 1.8)],
-        6,
-    );
-    head_cv.tapered_ribbon(
-        &halo,
-        Some(&Brush::Solid(Color::from_rgba8(120, 232, 255, 165))),
-        None,
+    let hair_sil = BezierPath::new()
+        .move_to(w2c(-28.0, 96.0))
+        .cubic_to(w2c(-34.0, 120.0), w2c(-14.0, 140.0), w2c(8.0, 138.0), 14)
+        .cubic_to(w2c(26.0, 134.0), w2c(34.0, 118.0), w2c(38.0, 96.0), 12)
+        // Sharp layered bangs tips sweeping over visor
+        .cubic_to(w2c(28.0, 108.0), w2c(20.0, 114.0), w2c(14.0, 112.0), 8)
+        .cubic_to(w2c(16.0, 102.0), w2c(16.0, 94.0), w2c(12.0, 88.0), 8)
+        .cubic_to(w2c(6.0, 100.0), w2c(0.0, 108.0), w2c(-6.0, 108.0), 8)
+        .cubic_to(w2c(-12.0, 96.0), w2c(-14.0, 84.0), w2c(-16.0, 70.0), 10)
+        .cubic_to(w2c(-24.0, 82.0), w2c(-26.0, 90.0), w2c(-28.0, 96.0), 8)
+        .close();
+    head_cv.polygon(&hair_sil, 0.0, Some(&crown_grad), Some(hair_ink), false);
+
+    // Swept-back cyber hair crest spike + metallic forehead hachigane headband
+    let crest = BezierPath::new()
+        .move_to(w2c(-10.0, 130.0))
+        .cubic_to(w2c(-24.0, 140.0), w2c(-36.0, 138.0), w2c(-44.0, 130.0), 10)
+        .cubic_to(w2c(-30.0, 128.0), w2c(-20.0, 124.0), w2c(-12.0, 122.0), 10)
+        .close();
+    head_cv.polygon(&crest, 0.0, Some(&crown_grad), Some(thin_ink), false);
+
+    // Sharp cyan-white hair specular streak
+    let h_arc = BezierPath::new()
+        .move_to(w2c(-16.0, 124.0))
+        .quad_to(w2c(4.0, 130.0), w2c(22.0, 120.0), 12)
+        .open();
+    head_cv.stroke_tapered(
+        &h_arc,
+        0.6,
+        2.8,
+        0.5,
+        &Brush::Solid(Color::from_rgba8(145, 240, 255, 190)),
         true,
-        true,
+        PaintBlend::Screen,
     );
 
-    // 8. Curved Plasma Tachi Katana (hilt at hand (36, 4), graceful curved blade to (156, 94))
+    // ========================================================================
+    // 8. High-Frequency Plasma Tachi Katana (Razor Hamon Edge + Star Flare Tip!)
+    // ========================================================================
     let mut katana_cv = VectorCanvas::new(CANVAS, CANVAS);
     let hilt_end = Vec2::new(12.0, -14.0);
     let guard = Vec2::new(40.0, 7.0);
     let mid = Vec2::new(98.0, 48.0);
-    let tip = Vec2::new(158.0, 98.0);
-    // Cyan plasma glow aura along curved blade
+    let tip = Vec2::new(162.0, 102.0);
     let blade_spine = sample_smooth_ribbon(
-        &[(w2c(guard.x, guard.y), 4.0), (w2c(mid.x, mid.y), 3.6), (w2c(tip.x, tip.y), 1.2)],
+        &[(w2c(guard.x, guard.y), 3.6), (w2c(mid.x, mid.y), 3.2), (w2c(tip.x, tip.y), 1.0)],
         8,
     );
-    katana_cv.paint_glow(
+    katana_cv.paint_glow_bounded(
         |p| {
             let mut d = f32::INFINITY;
             for w in blade_spine.windows(2) {
@@ -526,214 +696,250 @@ fn synthesize_ronin_layers() -> Vec<LayerImage> {
             }
             d
         },
-        Color::from_rgba8(30, 235, 255, 205),
-        11.0,
+        Some((w2c(30.0, 114.0), w2c(176.0, -4.0))),
+        Color::from_rgba8(32, 238, 255, 220),
+        13.0,
     );
-    // Curved blade polygon
-    let blade_poly = vec![
-        w2c(guard.x - 2.0, guard.y + 4.8),
-        w2c(mid.x - 2.0, mid.y + 4.5),
-        w2c(tip.x - 8.0, tip.y + 2.5),
-        w2c(tip.x + 2.0, tip.y + 1.5),
-        w2c(tip.x - 3.0, tip.y - 4.2),
-        w2c(mid.x + 3.0, mid.y - 3.2),
-        w2c(guard.x + 3.0, guard.y - 3.4),
-    ];
+    let blade_sil = BezierPath::new()
+        .move_to(w2c(guard.x - 1.5, guard.y + 4.4))
+        .quad_to(w2c(mid.x - 3.0, mid.y + 4.8), w2c(tip.x - 8.0, tip.y + 2.8), 14)
+        .line_to(w2c(tip.x + 3.0, tip.y + 2.0))
+        .line_to(w2c(tip.x - 3.0, tip.y - 4.0))
+        .quad_to(w2c(mid.x + 2.5, mid.y - 3.0), w2c(guard.x + 2.8, guard.y - 3.2), 14)
+        .close();
     katana_cv.polygon(
-        &blade_poly,
-        0.7,
-        Some(&Brush::LinearGradient {
+        &blade_sil,
+        0.0,
+        Some(&Brush::MultiLinear {
             a: w2c(guard.x, guard.y + 6.0),
             b: w2c(tip.x, tip.y - 6.0),
-            c0: Color::from_rgba8(238, 248, 255, 255),
-            c1: Color::from_rgba8(116, 148, 186, 255),
+            stops: vec![
+                (0.0, Color::from_rgba8(244, 252, 255, 255)),
+                (0.55, Color::from_rgba8(178, 212, 242, 255)),
+                (1.0, Color::from_rgba8(116, 242, 255, 255)),
+            ],
         }),
-        Some(Stroke::new(1.5, ink())),
+        Some(Stroke::new(1.2, Color::from_rgba8(18, 28, 52, 245))),
         false,
     );
-    // Glowing plasma cutting edge + white tip flare
-    let edge_ribbon = sample_smooth_ribbon(
-        &[
-            (w2c(guard.x + 2.0, guard.y - 2.2), 2.1),
-            (w2c(mid.x + 2.0, mid.y - 2.0), 1.9),
-            (w2c(tip.x - 1.0, tip.y - 1.2), 1.1),
-        ],
-        8,
-    );
-    katana_cv.tapered_ribbon(
-        &edge_ribbon,
-        Some(&Brush::Solid(Color::from_rgba8(155, 255, 255, 255))),
-        None,
+    // Razor white-cyan incandescent plasma cutting edge
+    let edge_curve = BezierPath::new()
+        .move_to(w2c(guard.x + 2.0, guard.y - 2.0))
+        .quad_to(w2c(mid.x + 1.8, mid.y - 1.8), w2c(tip.x, tip.y - 0.5), 14)
+        .open();
+    katana_cv.stroke_tapered(
+        &edge_curve,
+        1.5,
+        2.0,
+        0.9,
+        &Brush::Solid(Color::from_rgba8(215, 255, 255, 255)),
         false,
-        true,
+        PaintBlend::Additive,
     );
-    katana_cv.circle(
-        w2c(tip.x, tip.y),
-        3.2,
-        Some(&Brush::Solid(Color::from_rgba8(255, 255, 255, 230))),
-        None,
-    );
-    // Hilt tsuka + gold tsuba handguard + pommel
+    katana_cv.star4(w2c(tip.x + 1.0, tip.y + 1.0), 9.0, 9.0, 0.20, Color::from_rgba8(240, 255, 255, 250), 4.0);
+    // Diamond-wrapped tsuka hilt + ornate golden tsuba guard
     katana_cv.tapered_capsule(
         w2c(hilt_end.x, hilt_end.y),
         w2c(guard.x, guard.y),
-        4.4,
-        4.8,
-        Some(&Brush::Solid(Color::from_rgba8(32, 20, 36, 255))),
-        Some(thin_ink),
-    );
-    katana_cv.circle(
-        w2c(hilt_end.x, hilt_end.y),
+        4.2,
         4.6,
-        Some(&Brush::Solid(Color::from_rgba8(238, 186, 68, 255))),
+        Some(&Brush::LinearGradient {
+            a: w2c(hilt_end.x, hilt_end.y),
+            b: w2c(guard.x, guard.y),
+            c0: Color::from_rgba8(26, 22, 42, 255),
+            c1: Color::from_rgba8(54, 24, 46, 255),
+        }),
         Some(thin_ink),
     );
+    katana_cv.circle(w2c(hilt_end.x, hilt_end.y), 4.5, Some(&Brush::Solid(Color::from_rgba8(248, 204, 82, 255))), Some(thin_ink));
     katana_cv.rounded_box(
         w2c(guard.x, guard.y),
-        Vec2::new(3.6, 12.0),
+        Vec2::new(3.4, 12.5),
         1.5,
         -0.64,
-        Some(&Brush::Solid(Color::from_rgba8(248, 198, 72, 255))),
+        Some(&Brush::LinearGradient {
+            a: w2c(guard.x - 6.0, guard.y + 12.0),
+            b: w2c(guard.x + 6.0, guard.y - 12.0),
+            c0: Color::from_rgba8(255, 234, 148, 255),
+            c1: Color::from_rgba8(196, 140, 44, 255),
+        }),
         Some(thin_ink),
     );
 
-    // 9. Front sword-wielding arm: shoulder (-18, 52) -> elbow (-2, 14) -> hand (34, 4)
+    // ========================================================================
+    // 9. Front Sword Arm + Layered 3-Tier Samurai Crimson-Gold Sode Pauldron!
+    // ========================================================================
     let mut arm_front_cv = VectorCanvas::new(CANVAS, CANVAS);
     arm_front_cv.tapered_capsule(
         w2c(-18.0, 52.0),
         w2c(-2.0, 14.0),
-        12.5,
-        10.5,
-        Some(&Brush::LinearGradient {
+        11.8,
+        9.8,
+        Some(&Brush::MultiLinear {
             a: w2c(-24.0, 56.0),
             b: w2c(6.0, 12.0),
-            c0: Color::from_rgba8(64, 78, 116, 255),
-            c1: Color::from_rgba8(28, 34, 56, 255),
+            stops: vec![
+                (0.0, Color::from_rgba8(102, 118, 166, 255)),
+                (0.55, Color::from_rgba8(52, 62, 98, 255)),
+                (1.0, Color::from_rgba8(24, 30, 52, 255)),
+            ],
         }),
         Some(dark_ink),
     );
     arm_front_cv.tapered_capsule(
         w2c(-2.0, 14.0),
         w2c(34.0, 4.0),
-        10.5,
-        8.5,
-        Some(&Brush::LinearGradient {
+        10.2,
+        8.2,
+        Some(&Brush::MultiLinear {
             a: w2c(0.0, 22.0),
             b: w2c(34.0, -4.0),
-            c0: Color::from_rgba8(82, 98, 142, 255),
-            c1: Color::from_rgba8(32, 38, 62, 255),
+            stops: vec![
+                (0.0, Color::from_rgba8(126, 144, 194, 255)),
+                (0.5, Color::from_rgba8(64, 76, 116, 255)),
+                (1.0, Color::from_rgba8(28, 34, 58, 255)),
+            ],
         }),
         Some(dark_ink),
     );
-    // Layered samurai shoulder pauldron (sode)
-    arm_front_cv.rounded_box(
-        w2c(-20.0, 54.0),
-        Vec2::new(15.0, 11.5),
-        5.5,
-        0.25,
-        Some(&Brush::LinearGradient {
-            a: w2c(-28.0, 64.0),
-            b: w2c(-12.0, 42.0),
-            c0: Color::from_rgba8(210, 40, 68, 255),
-            c1: Color::from_rgba8(110, 16, 36, 255),
-        }),
-        Some(dark_ink),
-    );
-    // Glowing gauntlet trim & gloved hand
+    // 3-Tier overlapping crimson-gold samurai sode shoulder pauldron!
+    for &(dy, dx, half_w) in &[(-8.0f32, 2.0f32, 13.5f32), (0.0, 0.0, 15.0), (8.0, -2.0, 15.5)] {
+        arm_front_cv.rounded_box(
+            w2c(-20.0 + dx, 54.0 + dy),
+            Vec2::new(half_w, 5.2),
+            2.4,
+            0.24,
+            Some(&Brush::LinearGradient {
+                a: w2c(-30.0, 62.0 + dy),
+                b: w2c(-10.0, 46.0 + dy),
+                c0: Color::from_rgba8(228, 48, 78, 255),
+                c1: Color::from_rgba8(116, 18, 40, 255),
+            }),
+            Some(crimson_ink),
+        );
+    }
+    // Gold filigree stripe on top pauldron
     arm_front_cv.tapered_capsule(
-        w2c(6.0, 13.0),
-        w2c(26.0, 7.0),
-        2.0,
-        1.8,
-        Some(&Brush::Solid(Color::from_rgba8(50, 240, 255, 235))),
+        w2c(-33.0, 59.5),
+        w2c(-10.0, 64.5),
+        1.3,
+        1.3,
+        Some(&Brush::Solid(Color::from_rgba8(255, 224, 122, 240))),
         None,
     );
-    arm_front_cv.circle(
-        w2c(35.0, 4.0),
-        8.2,
-        Some(&Brush::Solid(Color::from_rgba8(34, 40, 58, 255))),
-        Some(thin_ink),
+    // Glowing gauntlet trim & armored grip hand
+    arm_front_cv.tapered_capsule(
+        w2c(4.0, 14.0),
+        w2c(26.0, 7.5),
+        1.9,
+        1.6,
+        Some(&Brush::Solid(Color::from_rgba8(80, 248, 255, 245))),
+        None,
     );
+    arm_front_cv.circle(w2c(35.0, 4.0), 8.0, Some(&Brush::Solid(Color::from_rgba8(34, 40, 62, 255))), Some(thin_ink));
 
-    // 10. Additive Plasma Slash Energy Crescent Arc (fades in during sword cleave!)
+    // ========================================================================
+    // 10. Multi-Layer High-Impact Plasma Slash Arc (Incandescent Core + Speed Streaks + Sparks!)
+    // ========================================================================
     let mut slash_cv = VectorCanvas::new(CANVAS, CANVAS);
-    let arc_knots = sample_smooth_ribbon(
-        &[
-            (w2c(30.0, 138.0), 2.5),
-            (w2c(98.0, 115.0), 12.0),
-            (w2c(144.0, 52.0), 18.0),
-            (w2c(142.0, -24.0), 13.0),
-            (w2c(98.0, -82.0), 3.0),
-        ],
-        8,
+    let outer_crescent = BezierPath::new()
+        .move_to(w2c(26.0, 142.0))
+        .cubic_to(w2c(114.0, 132.0), w2c(166.0, 66.0), w2c(156.0, -18.0), 18)
+        .cubic_to(w2c(150.0, -56.0), w2c(126.0, -82.0), w2c(92.0, -90.0), 12)
+        .cubic_to(w2c(116.0, -68.0), w2c(130.0, -34.0), w2c(130.0, 8.0), 14)
+        .cubic_to(w2c(130.0, 68.0), w2c(94.0, 118.0), w2c(26.0, 142.0), 18)
+        .close();
+    slash_cv.paint_glow_bounded(
+        |p| crate::vector::sd_polygon(p, &outer_crescent),
+        Some((w2c(16.0, 152.0), w2c(176.0, -100.0))),
+        Color::from_rgba8(245, 52, 178, 175),
+        20.0,
     );
-    slash_cv.paint_glow(
-        |p| {
-            let mut d = f32::INFINITY;
-            for w in arc_knots.windows(2) {
-                d = d.min(crate::vector::sd_tapered_capsule(p, w[0].0, w[1].0, w[0].1 * 0.7, w[1].1 * 0.7));
-            }
-            d
-        },
-        Color::from_rgba8(255, 45, 165, 175),
-        18.0,
-    );
-    slash_cv.tapered_ribbon(
-        &arc_knots,
-        Some(&Brush::LinearGradient {
-            a: w2c(40.0, 135.0),
-            b: w2c(140.0, -60.0),
-            c0: Color::from_rgba8(90, 250, 255, 220),
-            c1: Color::from_rgba8(255, 70, 185, 230),
+    slash_cv.polygon_ex(
+        &outer_crescent,
+        0.0,
+        2.5,
+        Some(&Brush::MultiLinear {
+            a: w2c(36.0, 138.0),
+            b: w2c(142.0, -84.0),
+            stops: vec![
+                (0.0, Color::from_rgba8(85, 248, 255, 195)),
+                (0.45, Color::from_rgba8(148, 182, 255, 225)),
+                (1.0, Color::from_rgba8(255, 74, 198, 230)),
+            ],
         }),
         None,
         false,
-        true,
+        PaintBlend::Additive,
     );
-    let core_knots = sample_smooth_ribbon(
-        &[
-            (w2c(46.0, 128.0), 1.5),
-            (w2c(104.0, 108.0), 5.5),
-            (w2c(144.0, 48.0), 7.5),
-            (w2c(138.0, -22.0), 4.5),
-            (w2c(104.0, -72.0), 1.2),
-        ],
-        8,
-    );
-    slash_cv.tapered_ribbon(
-        &core_knots,
-        Some(&Brush::Solid(Color::from_rgba8(245, 255, 255, 245))),
+    // Razor-sharp pure incandescent white-cyan blade core arc
+    let inner_core = BezierPath::new()
+        .move_to(w2c(46.0, 132.0))
+        .cubic_to(w2c(118.0, 118.0), w2c(156.0, 56.0), w2c(146.0, -18.0), 16)
+        .cubic_to(w2c(140.0, -48.0), w2c(122.0, -70.0), w2c(100.0, -78.0), 10)
+        .cubic_to(w2c(122.0, -56.0), w2c(136.0, -24.0), w2c(138.0, 16.0), 12)
+        .cubic_to(w2c(140.0, 68.0), w2c(106.0, 110.0), w2c(46.0, 132.0), 16)
+        .close();
+    slash_cv.polygon_ex(
+        &inner_core,
+        0.0,
+        1.2,
+        Some(&Brush::Solid(Color::from_rgba8(245, 255, 255, 250))),
         None,
         false,
-        true,
+        PaintBlend::Additive,
     );
+    // Speed wind-shear streaks + sparkling impact star motes!
+    let streak = BezierPath::new()
+        .move_to(w2c(66.0, 112.0))
+        .cubic_to(w2c(114.0, 92.0), w2c(126.0, 42.0), w2c(118.0, -16.0), 14)
+        .open();
+    slash_cv.stroke_tapered(
+        &streak,
+        0.4,
+        2.2,
+        0.4,
+        &Brush::Solid(Color::from_rgba8(140, 252, 255, 210)),
+        false,
+        PaintBlend::Additive,
+    );
+    for &(sx, sy, sr) in &[(156.0f32, 34.0f32, 8.5f32), (144.0, -26.0, 7.0), (118.0, 96.0, 6.5)] {
+        slash_cv.star4(w2c(sx, sy), sr, sr, 0.22, Color::from_rgba8(255, 255, 255, 245), 4.0);
+    }
 
-    // 11. Fluttering crimson neck scarf ribbon tail (3-bone Spring physics trailing behind collar!)
+    // ========================================================================
+    // 11. Flowing Dual-Tone Crimson & Gold Neck Scarf Tail (3-Bone Spring Physics!)
+    // ========================================================================
     let mut scarf_cv = VectorCanvas::new(CANVAS, CANVAS);
-    let scarf_rib = sample_smooth_ribbon(
-        &[
-            (w2c(-14.0, 62.0), 7.2),
-            (w2c(-46.0, 56.0), 8.2),
-            (w2c(-78.0, 42.0), 7.6),
-            (w2c(-112.0, 26.0), 5.6),
-            (w2c(-132.0, 18.0), 2.2),
-        ],
-        8,
+    let scarf_sil = BezierPath::new()
+        .move_to(w2c(-12.0, 67.0))
+        .cubic_to(w2c(-48.0, 66.0), w2c(-86.0, 52.0), w2c(-134.0, 22.0), 16)
+        .line_to(w2c(-122.0, 17.0))
+        .line_to(w2c(-130.0, 10.0))
+        .cubic_to(w2c(-84.0, 34.0), w2c(-48.0, 48.0), w2c(-14.0, 55.0), 16)
+        .close();
+    scarf_cv.polygon(
+        &scarf_sil,
+        0.0,
+        Some(&Brush::MultiLinear {
+            a: w2c(-12.0, 66.0),
+            b: w2c(-134.0, 14.0),
+            stops: vec![
+                (0.0, Color::from_rgba8(245, 56, 92, 255)),
+                (0.6, Color::from_rgba8(186, 26, 58, 255)),
+                (1.0, Color::from_rgba8(126, 16, 42, 255)),
+            ],
+        }),
+        Some(crimson_ink),
+        false,
     );
-    let scarf_grad = Brush::LinearGradient {
-        a: w2c(-14.0, 64.0),
-        b: w2c(-132.0, 18.0),
-        c0: Color::from_rgba8(245, 52, 86, 255),
-        c1: Color::from_rgba8(172, 22, 52, 255),
-    };
-    scarf_cv.tapered_ribbon(&scarf_rib, Some(&scarf_grad), Some(thin_ink), false, false);
-    // Gold glowing end stripe on scarf tail
+    // Gold sash trim stripes near scarf tip
     scarf_cv.tapered_capsule(
-        w2c(-110.0, 27.0),
-        w2c(-126.0, 20.0),
-        4.2,
+        w2c(-104.0, 32.0),
+        w2c(-122.0, 22.0),
+        3.2,
         2.0,
-        Some(&Brush::Solid(Color::from_rgba8(255, 204, 82, 235))),
+        Some(&Brush::Solid(Color::from_rgba8(255, 218, 104, 240))),
         None,
     );
 
