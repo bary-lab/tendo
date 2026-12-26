@@ -276,7 +276,11 @@ fn export_one_showcase(
     };
 
     for (ai, clip) in asset.rig.animations.iter().enumerate() {
-        let sheet_frames = if name == "aether_leviathan" { 12 } else { 8 };
+        let sheet_frames = if name == "aether_leviathan" || name == "lumina_portrait" {
+            12
+        } else {
+            8
+        };
         let mut st = AnimationState::default();
         st.set_track(TrackEntry::new(0, ai));
         let (poses, trails) = asset.rig.bake_sequence(&st, clip.duration, sheet_frames, 2, true);
@@ -402,6 +406,10 @@ fn run_showcase(args: &[String]) -> Result<(), String> {
     }
     if target == "leviathan" || target == "all" {
         let asset = tendo::showcase::leviathan::build_aether_leviathan();
+        export_one_showcase(&asset, out_dir, fps, full_media)?;
+    }
+    if target == "lumina" || target == "all" {
+        let asset = tendo::showcase::lumina::build_lumina_portrait();
         export_one_showcase(&asset, out_dir, fps, full_media)?;
     }
     Ok(())

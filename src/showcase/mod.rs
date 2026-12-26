@@ -2,6 +2,7 @@
 //! benchmarks, and end-to-end demonstrations.
 
 pub mod leviathan;
+pub mod lumina;
 pub mod ronin;
 
 use crate::animation::RigAsset;

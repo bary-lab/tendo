@@ -124,3 +124,10 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Tuned Verlet tentacle physics to strictly streamwise flow (`wind_x=-245`, `gust=85–95`, `stiffness=16`, `damping=0.22`, `max_angle=24°`) synchronized with loop frequency (`1.0 Hz`).
   - Tightened FABRIK per-joint bend limit to `22°` and refined tentacle CDT mesh density (`10px`) + 3-segment propagating sinusoidal wave for velvety unbroken organic ribbons.
   - Upgraded Aether Leviathan contact sheet & wireframe diagnostic output to **12 frames (4×3)** for smooth frame-by-frame flight inspection.
+
+## v1.4.0 — Milestone 3: Original Showcase Portrait #3 — Lumina Portrait (Live2D-Class Anime Bust)
+- Added `src/showcase/lumina.rs`:
+  - 12-layer cel-shaded anime bust portrait (flowing lavender-sakura back hair, cyber-sailor collar + rose ribbon bow, sculpted anime face with cheek blush, dual-catchlight sapphire-cyan eyes, tapered brows, lips/mouth, cheek-framing hair locks, translucent bangs with cyber-X hairpin & halo sheen, and bouncy ahoge).
+  - Genuine vertex-level FFD/Blendshapes directly on CDT meshes (`blink`, `happy_squint`, `mouth_a`, `mouth_o`, `mouth_smile`), baked natively into Spine 4.2 `"deform"` timelines on export.
+  - 2.5D head-tilt parallax + 4 Verlet hair physics chains + 1 Spring ahoge chain.
+  - Wired into `tendo showcase lumina` (12-frame Contact Sheet + FFD Wireframe Diagnostic Sheet).
