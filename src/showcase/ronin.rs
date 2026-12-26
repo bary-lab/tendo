@@ -708,9 +708,39 @@ fn synthesize_ronin_layers() -> Vec<LayerImage> {
         true,
     );
 
+    // 11. Fluttering crimson neck scarf ribbon tail (3-bone Spring physics trailing behind collar!)
+    let mut scarf_cv = VectorCanvas::new(CANVAS, CANVAS);
+    let scarf_rib = sample_smooth_ribbon(
+        &[
+            (w2c(-14.0, 62.0), 7.2),
+            (w2c(-46.0, 56.0), 8.2),
+            (w2c(-78.0, 42.0), 7.6),
+            (w2c(-112.0, 26.0), 5.6),
+            (w2c(-132.0, 18.0), 2.2),
+        ],
+        8,
+    );
+    let scarf_grad = Brush::LinearGradient {
+        a: w2c(-14.0, 64.0),
+        b: w2c(-132.0, 18.0),
+        c0: Color::from_rgba8(245, 52, 86, 255),
+        c1: Color::from_rgba8(172, 22, 52, 255),
+    };
+    scarf_cv.tapered_ribbon(&scarf_rib, Some(&scarf_grad), Some(thin_ink), false, false);
+    // Gold glowing end stripe on scarf tail
+    scarf_cv.tapered_capsule(
+        w2c(-110.0, 27.0),
+        w2c(-126.0, 20.0),
+        4.2,
+        2.0,
+        Some(&Brush::Solid(Color::from_rgba8(255, 204, 82, 235))),
+        None,
+    );
+
     vec![
         make_layer("cape", cape_cv),
         make_layer("hair_back", hair_cv),
+        make_layer("scarf_tail", scarf_cv),
         make_layer("leg_back", leg_back_cv),
         make_layer("arm_back", arm_back_cv),
         make_layer("torso", torso_cv),
@@ -800,6 +830,26 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
             .with_rotation(4.0),
     );
 
+    // Flowing crimson scarf ribbon physics chain (3 segments trailing behind collar (-14, 62))
+    let scarf0 = skel.add_bone(
+        BoneData::new("scarf0", Some(chest))
+            .with_pos(56.0, 14.0) // world (-14, 62)
+            .with_length(38.0)
+            .with_rotation(102.0), // world 192 deg (sweeping left-down)
+    );
+    let scarf1 = skel.add_bone(
+        BoneData::new("scarf1", Some(scarf0))
+            .with_pos(38.0, 0.0)
+            .with_length(40.0)
+            .with_rotation(12.0),
+    );
+    let scarf2 = skel.add_bone(
+        BoneData::new("scarf2", Some(scarf1))
+            .with_pos(40.0, 0.0)
+            .with_length(42.0)
+            .with_rotation(6.0),
+    );
+
     // Back arm (shoulder at world (18, 52))
     let arm_b_u = skel.add_bone(
         BoneData::new("arm_b_u", Some(chest))
@@ -883,6 +933,7 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
     let specs: &[SlotSpec<'_>] = &[
         ("cape", cape0, &[cape0, cape1, cape2, cape3], SkinningMode::Dqs, BlendMode::Normal, 16.0),
         ("hair_back", hair0, &[hair0, hair1, hair2], SkinningMode::Dqs, BlendMode::Normal, 13.0),
+        ("scarf_tail", scarf0, &[scarf0, scarf1, scarf2], SkinningMode::Dqs, BlendMode::Normal, 12.0),
         ("leg_back", thigh_b, &[thigh_b, shin_b], SkinningMode::Dqs, BlendMode::Normal, 14.0),
         ("arm_back", arm_b_u, &[arm_b_u, arm_b_l], SkinningMode::Dqs, BlendMode::Normal, 12.0),
         ("torso", hips, &[hips, chest], SkinningMode::Dqs, BlendMode::Normal, 14.0),
@@ -932,16 +983,27 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
 
     let mut hair_phys = PhysicsChainData::new("ponytail_flow", vec![hair0, hair1, hair2]);
     hair_phys.solver = PhysicsSolver::Verlet;
-    hair_phys.inertia = 0.86;
-    hair_phys.stiffness = 9.0;
-    hair_phys.damping = 0.15;
+    hair_phys.inertia = 0.84;
+    hair_phys.stiffness = 12.0;
+    hair_phys.damping = 0.19;
     hair_phys.gravity = 165.0;
     hair_phys.wind_x = -255.0;
-    hair_phys.wind_gust = 175.0;
-    hair_phys.wind_freq = 2.3;
-    hair_phys.max_angle_deg = 56.0;
+    hair_phys.wind_gust = 155.0;
+    hair_phys.wind_freq = 2.2;
+    hair_phys.max_angle_deg = 40.0;
 
-    let physics_chains = vec![cape_phys, hair_phys];
+    let mut scarf_phys = PhysicsChainData::new("scarf_ribbon", vec![scarf0, scarf1, scarf2]);
+    scarf_phys.solver = PhysicsSolver::Spring;
+    scarf_phys.inertia = 0.88;
+    scarf_phys.stiffness = 11.0;
+    scarf_phys.damping = 0.16;
+    scarf_phys.gravity = 95.0;
+    scarf_phys.wind_x = -310.0;
+    scarf_phys.wind_gust = 195.0;
+    scarf_phys.wind_freq = 2.6;
+    scarf_phys.max_angle_deg = 46.0;
+
+    let physics_chains = vec![cape_phys, hair_phys, scarf_phys];
 
     // ========================================================================
     // Animation 1: `idle` (1.2s loop — breathing stance + poised katana)
@@ -1182,11 +1244,52 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
         ],
     });
 
+    // ========================================================================
+    // Animation 4: `guard_parry` (0.9s loop — defensive katana parry & crisp counter-deflect)
+    // ========================================================================
+    let mut parry = AnimationClip::new("guard_parry", 0.9, true);
+    parry.add_translate(
+        hips,
+        vec![
+            Vec2Keyframe::new(0.0, 0.0, -8.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.32, -10.0, -18.0, Curve::SNAPPY),
+            Vec2Keyframe::new(0.58, 8.0, -10.0, Curve::EASE_OUT),
+            Vec2Keyframe::new(0.9, 0.0, -8.0, Curve::Linear),
+        ],
+    );
+    parry.add_rotate(
+        chest,
+        vec![
+            ScalarKeyframe::new(0.0, 4.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(0.32, 14.0, Curve::SNAPPY),
+            ScalarKeyframe::new(0.58, -10.0, Curve::EASE_OUT),
+            ScalarKeyframe::new(0.9, 4.0, Curve::Linear),
+        ],
+    );
+    parry.add_translate(
+        hand_f_ik,
+        vec![
+            Vec2Keyframe::new(0.0, 10.0, 14.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.32, 22.0, 34.0, Curve::SNAPPY),
+            Vec2Keyframe::new(0.58, 36.0, 18.0, Curve::EASE_OUT),
+            Vec2Keyframe::new(0.9, 10.0, 14.0, Curve::Linear),
+        ],
+    );
+    parry.add_rotate(
+        hand_f,
+        vec![
+            ScalarKeyframe::new(0.0, 28.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(0.32, 54.0, Curve::SNAPPY),
+            ScalarKeyframe::new(0.58, -12.0, Curve::EASE_OUT),
+            ScalarKeyframe::new(0.9, 28.0, Curve::Linear),
+        ],
+    );
+
     let rig = RigAsset {
         skeleton: skel,
         constraints,
         physics_chains,
-        animations: vec![idle, run, slash],
+        animations: vec![idle, run, slash, parry],
     };
 
     ShowcaseAsset {
@@ -1242,8 +1345,8 @@ mod tests {
         );
         let json = export_spine_json_value(&asset.rig).to_json_string(false);
         let val = validate_spine_json(&json).expect("valid Spine 4.2 JSON");
-        assert!(val.bone_count >= 20);
-        assert_eq!(val.mesh_count, 10);
-        assert_eq!(val.animation_count, 3);
+        assert!(val.bone_count >= 26);
+        assert_eq!(val.mesh_count, 11);
+        assert_eq!(val.animation_count, 4);
     }
 }

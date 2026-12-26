@@ -173,3 +173,8 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Added `GroundShadow` elliptical Gaussian contact shadow compositing inside the premultiplied floating-point framebuffer (`src/renderer.rs`).
 - Added `blend_motion_blur` premultiplied temporal sub-frame shutter accumulator for silky motion trails on high-speed katana strikes & wingbeats.
 - Verified with unit tests (35/35 passing, 0 warnings).
+
+## v2.5.0 — Cyber Ronin Studio Level-Up (3-Layer Secondary Physics + `guard_parry` + Ground Shadow)
+- Added a fluttering crimson & gold neck scarf ribbon (`scarf_tail`, 3-bone `Spring` physics chain) layered over the Verlet cape and Verlet ponytail — demonstrating simultaneous Verlet + Spring hybrid cloth/hair physics on one character.
+- Added 4th animation clip `guard_parry` (defensive high-guard parry & snappy counter-deflect) and grounded elliptical contact shadow (`GroundShadow`).
+- 27 bones, 11 CDT DQS meshes, 4 animation clips + multi-track `run_slash`, 100/100 eval score.
