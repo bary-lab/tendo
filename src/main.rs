@@ -418,13 +418,13 @@ fn export_one_showcase(
     std::fs::write(char_dir.join(format!("{name}_layers.psd")), psd_bytes)
         .map_err(|e| format!("write psd: {e}"))?;
 
-    // 4. Render 8-frame Contact Sheet + CDT/Bone Wireframe Diagnostic Sheet for every animation clip
+    // 4. Render 8/12-frame Contact Sheet + CDT/Bone Wireframe Diagnostic Sheet for every animation clip
     let preview_cfg = RenderConfig {
-        width: 340,
-        height: 340,
+        width: 384,
+        height: 384,
         ssaa: 2,
         camera_center: asset.default_camera_center,
-        zoom: asset.default_zoom * (340.0 / asset.rig.skeleton.width.max(1.0)),
+        zoom: asset.default_zoom * (384.0 / asset.rig.skeleton.width.max(1.0)),
         background: [0, 0, 0, 0],
         ground_shadow: asset.default_ground_shadow,
     };
