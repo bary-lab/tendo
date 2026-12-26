@@ -868,8 +868,8 @@ pub fn build_lumina_portrait() -> ShowcaseAsset {
     attach_cdt_layer(&mut skel, &atlas, layer_by("hair_back"), cw, ch, "hair_back", head, &[head, bh_l0, bh_l1, bh_r0, bh_r1], SkinningMode::Dqs, BlendMode::Normal, 18.0);
     attach_cdt_layer(&mut skel, &atlas, layer_by("shoulders"), cw, ch, "shoulders", body, &[body], SkinningMode::Dqs, BlendMode::Normal, 18.0);
     attach_cdt_layer(&mut skel, &atlas, layer_by("face"), cw, ch, "face", head, &[head], SkinningMode::Dqs, BlendMode::Normal, 16.0);
-    attach_cdt_layer(&mut skel, &atlas, layer_by("eye_left"), cw, ch, "eye_left", features, &[features], SkinningMode::Dqs, BlendMode::Normal, 9.0);
-    attach_cdt_layer(&mut skel, &atlas, layer_by("eye_right"), cw, ch, "eye_right", features, &[features], SkinningMode::Dqs, BlendMode::Normal, 9.0);
+    attach_cdt_layer(&mut skel, &atlas, layer_by("eye_left"), cw, ch, "eye_left", features, &[features], SkinningMode::Dqs, BlendMode::Normal, 7.0);
+    attach_cdt_layer(&mut skel, &atlas, layer_by("eye_right"), cw, ch, "eye_right", features, &[features], SkinningMode::Dqs, BlendMode::Normal, 7.0);
     attach_cdt_layer(&mut skel, &atlas, layer_by("brow_left"), cw, ch, "brow_left", brow_l_b, &[brow_l_b], SkinningMode::Dqs, BlendMode::Normal, 10.0);
     attach_cdt_layer(&mut skel, &atlas, layer_by("brow_right"), cw, ch, "brow_right", brow_r_b, &[brow_r_b], SkinningMode::Dqs, BlendMode::Normal, 10.0);
     attach_cdt_layer(&mut skel, &atlas, layer_by("mouth"), cw, ch, "mouth", features, &[features], SkinningMode::Dqs, BlendMode::Normal, 6.0);
@@ -1131,9 +1131,9 @@ pub fn build_lumina_portrait() -> ShowcaseAsset {
             "blink",
             vec![
                 ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
-                ScalarKeyframe::new(0.95, 0.0, Curve::EASE_IN),
-                ScalarKeyframe::new(1.08, 0.92, Curve::EASE_OUT),
-                ScalarKeyframe::new(1.22, 0.0, Curve::Linear),
+                ScalarKeyframe::new(1.02, 0.0, Curve::EASE_IN),
+                ScalarKeyframe::new(1.17, 0.96, Curve::EASE_OUT),
+                ScalarKeyframe::new(1.32, 0.0, Curve::Linear),
                 ScalarKeyframe::new(2.0, 0.0, Curve::Linear),
             ],
         );

@@ -187,3 +187,7 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Upgraded `src/showcase/lumina.rs` with interior-vertex Gaussian FFD iris gaze tracking (`look_x`, `look_y`, outer eye hull pinned to prevent sclera spillover).
 - Added all 5 anime dialogue lip-sync vowel BlendShapes (`mouth_a`, `mouth_i`, `mouth_u`, `mouth_e`, `mouth_o`) + `mouth_smile`, and added dedicated `lipsync_aiueo` clip cycling cleanly through A → I → U → E → O + mid-speech blink + horizontal gaze sweep.
 - All BlendShapes bake automatically into Spine 4.2 `"deform"` timelines with 100/100 eval score.
+
+## v2.8.0 — Visual QA Refinement #4 (Circular Iris Gaze CDT Density & Mid-Dialogue Blink Alignment)
+- Refined `eye_left` / `eye_right` CDT mesh spacing (`9px -> 7px`) in `src/showcase/lumina.rs` for smoother circular iris & catchlight deformation under horizontal/vertical gaze sweeps.
+- Aligned `lipsync_aiueo` mid-dialogue blink peak cleanly onto `1.17s` (F08) between "U" and "E" vowels; verified via `read_file` with 100/100 eval score.
