@@ -21,5 +21,6 @@ pub mod showcase;
 pub mod skeleton;
 pub mod skinning;
 pub mod spine_io;
+pub mod spine_skel;
 #[cfg(feature = "vector-synth")]
 pub mod vector;

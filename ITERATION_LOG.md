@@ -204,3 +204,8 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Re-benchmarked all 3 upgraded studio showcase rigs (`512×512`, 8 cores): **341–1,110 fps** (SSAA 1×), **113–353 fps** (SSAA 2×), all 3 scoring **100/100** on `eval` with 0 issues.
 - Updated `BENCHMARK_REPORT.md`, `README.md`, `README.zh-CN.md`, and staged all 10 curated Contact Sheet & Wireframe previews in `docs/previews/`.
 - Verified 100% local-only Git history (**31 tagged releases `v0.1.0` -> `v3.0.0`**, zero remote repositories).
+
+## v3.1.0 — Spine 4.2 Compact Binary `.skel` Exporter & Parser
+- Added `src/spine_skel.rs`: pure-Rust Spine 4.2 `SkeletonBinary` `.skel` exporter and lossless importer (big-endian wire layout, unsigned/ZigZag LEB128 varints, shared string pool, bones with all 5 `InheritMode`s, slots, IK/FABRIK/Transform/Path/Physics constraints, weighted & unweighted CDT meshes, sparse-encoded deform timelines with baked BlendShapes, and Linear/Stepped/Bézier curves).
+- Added `--formats skel` to `tendo build`, automatic `.skel`/`.json` detection in `tendo render-spine`, and `.skel` export + compactness reporting in `tendo showcase`.
+- Verified round-trip pose & deform parity (`< 1e-2` bone drift, `< 1e-4` deform delta) and >2×–4× size reduction over JSON (**38/38 tests passing**, 0 clippy warnings across `full` & `lite`).

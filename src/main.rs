@@ -15,6 +15,7 @@ use tendo::renderer::{
     DebugOverlayConfig, RenderConfig, compose_contact_sheet, render_sequence_parallel,
 };
 use tendo::spine_io::export_spine_bundle;
+use tendo::spine_skel::{export_spine_skel_bundle, import_spine_skel};
 
 fn print_help() {
     println!(
@@ -22,8 +23,8 @@ fn print_help() {
 
 USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-                     [--fps 60] [--ssaa 2] [--formats spine,sheet,apng,gif,mp4,contact,wireframe] [--autofix]
-  tendo render-spine <skel.json> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
+                     [--fps 60] [--ssaa 2] [--formats spine,skel,sheet,apng,gif,mp4,contact,wireframe] [--autofix]
+  tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
                      [--formats contact,wireframe,sheet,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
   tendo psd-unpack   <in.psd> --out <dir>
@@ -88,6 +89,15 @@ fn run_build(args: &[String]) -> Result<(), String> {
         println!(
             "  exported Spine 4.2 bundle -> {}/{}.json + .atlas + .png",
             out_dir, rig.skeleton.name
+        );
+    }
+    if want("skel") {
+        let sz = export_spine_skel_bundle(&rig, &atlas, out_p, &rig.skeleton.name)?;
+        println!(
+            "  exported Spine 4.2 binary -> {}/{}.skel ({} KB)",
+            out_dir,
+            rig.skeleton.name,
+            sz / 1024
         );
     }
 
@@ -207,13 +217,18 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
     let formats = flag_value(args, "--formats").unwrap_or("contact,wireframe");
     let autofix = has_flag(args, "--autofix");
 
-    let json_text = std::fs::read_to_string(json_path)
-        .map_err(|e| format!("read {json_path}: {e}"))?;
     let stem = Path::new(json_path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("spine_rig");
-    let mut rig = tendo::spine_io::import_spine_json(&json_text, stem)?;
+    let mut rig = if json_path.ends_with(".skel") {
+        let bytes = std::fs::read(json_path).map_err(|e| format!("read {json_path}: {e}"))?;
+        import_spine_skel(&bytes, stem)?
+    } else {
+        let json_text =
+            std::fs::read_to_string(json_path).map_err(|e| format!("read {json_path}: {e}"))?;
+        tendo::spine_io::import_spine_json(&json_text, stem)?
+    };
     let atlas = tendo::atlas::TextureAtlas::load_spine_atlas(atlas_path)?;
 
     if autofix {
@@ -384,8 +399,15 @@ fn export_one_showcase(
         asset.atlas.fill_ratio() * 100.0
     );
 
-    // 2. Export Spine 4.2 runtime bundle (.json + .atlas + .png)
-    export_spine_bundle(&asset.rig, &asset.atlas, &char_dir, name)?;
+    // 2. Export Spine 4.2 runtime bundles (.json + .skel + .atlas + .png)
+    let json_str = export_spine_bundle(&asset.rig, &asset.atlas, &char_dir, name)?;
+    let skel_sz = export_spine_skel_bundle(&asset.rig, &asset.atlas, &char_dir, name)?;
+    println!(
+        "[{name}] spine4.2: json={:.1} KB vs binary .skel={:.1} KB ({:.1}x smaller)",
+        json_str.len() as f64 / 1024.0,
+        skel_sz as f64 / 1024.0,
+        json_str.len() as f64 / skel_sz.max(1) as f64
+    );
 
     // 3. Export source layered PSD (for verifying real PSD round-trip!)
     let psd_bytes = tendo::psd::encode_psd(
