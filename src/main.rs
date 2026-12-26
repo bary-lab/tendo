@@ -6,10 +6,14 @@ use std::process::ExitCode;
 use tendo::animation::{AnimationState, TrackEntry};
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use tendo::eval::{evaluate_and_autofix, evaluate_rig};
-use tendo::export::{
-    export_apng_file, export_gif_file, export_png_sequence, export_sprite_sheet,
-    export_video_ffmpeg,
-};
+#[cfg(feature = "apng")]
+use tendo::export::export_apng_file;
+#[cfg(feature = "gif")]
+use tendo::export::export_gif_file;
+#[cfg(feature = "mp4")]
+use tendo::export::export_video_ffmpeg;
+use tendo::export::{export_png_sequence, export_sprite_sheet};
+#[cfg(feature = "mcp")]
 use tendo::mcp::McpServer;
 use tendo::renderer::{
     DebugOverlayConfig, RenderConfig, compose_contact_sheet, render_motion_blur_sequence_parallel,
@@ -184,16 +188,19 @@ fn run_build(args: &[String]) -> Result<(), String> {
                 export_png_sequence(&frames, &dir)?;
                 println!("  exported PNG sequence ({n_frames}F) -> {}", dir.display());
             }
+            #[cfg(feature = "apng")]
             if want("apng") {
                 let p = out_p.join(format!("{}_{}.apng", rig.skeleton.name, clip.name));
                 export_apng_file(&frames, fps, &p)?;
                 println!("  exported APNG -> {}", p.display());
             }
+            #[cfg(feature = "gif")]
             if want("gif") {
                 let p = out_p.join(format!("{}_{}.gif", rig.skeleton.name, clip.name));
                 export_gif_file(&frames, fps, &p)?;
                 println!("  exported GIF -> {}", p.display());
             }
+            #[cfg(feature = "mp4")]
             if want("mp4") {
                 let p = out_p.join(format!("{}_{}.mp4", rig.skeleton.name, clip.name));
                 export_video_ffmpeg(&frames, fps, &p)?;
@@ -321,12 +328,15 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
                 out_p.join(format!("{stem}_{}_spritesheet.json", clip.name)),
             )?;
         }
+        #[cfg(feature = "apng")]
         if want("apng") {
             export_apng_file(&frames, fps, out_p.join(format!("{stem}_{}.apng", clip.name)))?;
         }
+        #[cfg(feature = "gif")]
         if want("gif") {
             export_gif_file(&frames, fps, out_p.join(format!("{stem}_{}.gif", clip.name)))?;
         }
+        #[cfg(feature = "mp4")]
         if want("mp4") {
             export_video_ffmpeg(&frames, fps, out_p.join(format!("{stem}_{}.mp4", clip.name)))?;
         }
@@ -706,6 +716,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "psd")]
 fn run_psd_unpack(args: &[String]) -> Result<(), String> {
     let psd_path = args
         .first()
@@ -732,6 +743,7 @@ fn run_psd_unpack(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "psd")]
 fn run_psd_pack(args: &[String]) -> Result<(), String> {
     let png_dir = args
         .first()
@@ -777,8 +789,11 @@ fn main() -> ExitCode {
         "build" => run_build(&args[1..]),
         "render-spine" => run_render_spine(&args[1..]),
         "eval" => run_eval(&args[1..]),
+        #[cfg(feature = "psd")]
         "psd-unpack" => run_psd_unpack(&args[1..]),
+        #[cfg(feature = "psd")]
         "psd-pack" => run_psd_pack(&args[1..]),
+        #[cfg(feature = "mcp")]
         "mcp" => McpServer::new().run_stdio(),
         #[cfg(feature = "vector-synth")]
         "showcase" => run_showcase(&args[1..]),

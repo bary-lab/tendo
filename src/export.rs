@@ -6,11 +6,15 @@
 //! - MP4 / WebM video via system `ffmpeg` (auto-detected)
 
 use std::fs;
+#[cfg(feature = "mp4")]
 use std::io::Write;
 use std::path::Path;
+#[cfg(feature = "mp4")]
 use std::process::{Command, Stdio};
 
-use crate::image::{RgbaImage, encode_apng};
+#[cfg(feature = "apng")]
+use crate::image::encode_apng;
+use crate::image::RgbaImage;
 use crate::json::JsonValue;
 
 /// Export rendered frames as a tight transparent Sprite Sheet PNG + JSON frame manifest.
@@ -90,6 +94,7 @@ pub fn export_png_sequence(frames: &[RgbaImage], out_dir: impl AsRef<Path>) -> R
 }
 
 /// Export an animated APNG file.
+#[cfg(feature = "apng")]
 pub fn export_apng_file(
     frames: &[RgbaImage],
     fps: u16,
@@ -111,6 +116,7 @@ pub fn export_apng_file(
 
 /// Encode frames as a looping transparent **GIF89a** using a global 255-color median-cut palette
 /// (index 255 reserved for transparency) and standard variable-width GIF LZW compression.
+#[cfg(feature = "gif")]
 pub fn encode_gif(frames: &[RgbaImage], fps: u16) -> Result<Vec<u8>, String> {
     if frames.is_empty() {
         return Err("encode_gif requires >= 1 frame".into());
@@ -218,6 +224,7 @@ pub fn encode_gif(frames: &[RgbaImage], fps: u16) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[cfg(feature = "gif")]
 pub fn export_gif_file(
     frames: &[RgbaImage],
     fps: u16,
@@ -233,6 +240,7 @@ pub fn export_gif_file(
     Ok(bytes.len())
 }
 
+#[cfg(feature = "gif")]
 fn build_median_cut_palette(frames: &[RgbaImage], max_colors: usize) -> Vec<[u8; 3]> {
     let mut samples: Vec<[u8; 3]> = Vec::new();
     let total_px: usize = frames.iter().map(|f| (f.width * f.height) as usize).sum();
@@ -307,6 +315,7 @@ fn build_median_cut_palette(frames: &[RgbaImage], max_colors: usize) -> Vec<[u8;
 }
 
 /// Standard GIF LZW compressor (variable code size up to 12 bits, LSB-first packing).
+#[cfg(feature = "gif")]
 fn gif_lzw_compress(indices: &[u8], min_code_size: u8) -> Vec<u8> {
     let clear_code: u16 = 1 << min_code_size;
     let eoi_code: u16 = clear_code + 1;
@@ -385,6 +394,7 @@ fn gif_lzw_compress(indices: &[u8], min_code_size: u8) -> Vec<u8> {
 }
 
 /// Export frames to MP4 (H.264) or WebM (VP9 alpha) by piping raw RGBA directly to system `ffmpeg`.
+#[cfg(feature = "mp4")]
 pub fn export_video_ffmpeg(
     frames: &[RgbaImage],
     fps: u16,
@@ -472,7 +482,7 @@ pub fn export_video_ffmpeg(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gif"))]
 mod tests {
     use super::*;
 

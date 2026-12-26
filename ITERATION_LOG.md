@@ -243,3 +243,8 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Upgraded `RigAsset::bake_sequence` (`src/animation.rs`) with adaptive periodic warm-up convergence (`max_err < 0.35` world units between consecutive cycle seams) for mathematically pop-free looping cloth/hair orbits.
 - Attached body-capsule colliders to Cyber Ronin's battle cape (torso shield) and Lumina Portrait's framing cheek locks (face shield).
 - Verified with `collision_capsule_deflects_hanging_cloth_without_penetration` (**41/41 tests passing**, 100/100 eval across all 3 showcase rigs, 0 clippy warnings).
+
+## v3.8.0 — Fine-Grained Feature-Gate Slimming (`release-lite` Shrinks to 670 KB!)
+- Wired true `#[cfg(feature = "...")]` gating across `src/lib.rs`, `src/dsl.rs`, `src/export.rs`, and `src/main.rs` for `psd`, `gif`, `apng`, `mp4`, `mcp`, and `vector-synth`.
+- Despite adding Spine 4.2 binary `.skel`, polygon Clipping masks, ARM64 NEON SIMD rasterizer, multi-island CDT, and physics collision capsules, **`release-lite` shrank from 688 KB down to 670 KB** (`686,240 B`, 52% under 1.4 MB cap) while full **`release`** sits at **834 KB** (`854,096 B`, 67% under 2.5 MB cap)!
+- Verified both full (`41/41`) and lite (`31/31`, 0.03s) test suites and zero-warning clippy across both profiles.

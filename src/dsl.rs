@@ -16,6 +16,7 @@ use crate::image::{LayerImage, load_png_folder};
 use crate::math::{Color, Vec2};
 use crate::mesh_gen::{MeshGenConfig, generate_mesh_from_image};
 use crate::physics::{PhysicsChainData, PhysicsSolver};
+#[cfg(feature = "psd")]
 use crate::psd::load_psd;
 use crate::skeleton::{
     Attachment, BlendMode, BoneData, InheritMode, MeshAttachment, SkeletonData, SkinningMode,
@@ -1018,7 +1019,14 @@ pub fn load_layers_from_source(source: &Path) -> Result<Vec<LayerImage>, String>
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
     {
-        Ok(load_psd(source)?.layers)
+        #[cfg(feature = "psd")]
+        {
+            Ok(load_psd(source)?.layers)
+        }
+        #[cfg(not(feature = "psd"))]
+        {
+            Err("PSD loading requires the `psd` feature (rebuild without `--features lite`)".into())
+        }
     } else {
         Err(format!(
             "unsupported source '{}': expected PNG folder or .psd file",

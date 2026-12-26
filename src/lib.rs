@@ -11,9 +11,11 @@ pub mod export;
 pub mod image;
 pub mod json;
 pub mod math;
+#[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod mesh_gen;
 pub mod physics;
+#[cfg(feature = "psd")]
 pub mod psd;
 pub mod renderer;
 #[cfg(feature = "vector-synth")]
