@@ -1,0 +1,774 @@
+//! Curve timelines (Linear, Stepped, Cubic Bézier), AnimationClips, and Multi-Track
+//! AnimationState with Replace/Additive blending, bone masking, crossfades, and loop warm-up.
+
+use crate::constraints::ConstraintRig;
+use crate::math::{
+    Color, Vec2, eval_cubic_bezier_easing, lerp_f32, shortest_angle_delta_deg, wrap_angle_deg,
+};
+use crate::physics::PhysicsWorld;
+use crate::skeleton::{SkeletonData, SkeletonPose};
+
+/// Keyframe interpolation curve (Spine 4.2 compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Curve {
+    #[default]
+    Linear,
+    Stepped,
+    /// Normalized cubic Bézier `(cx1, cy1, cx2, cy2)` in `[0, 1]` X-domain.
+    Bezier(f32, f32, f32, f32),
+}
+
+impl Curve {
+    pub const EASE_IN_OUT: Self = Self::Bezier(0.42, 0.0, 0.58, 1.0);
+    pub const EASE_OUT: Self = Self::Bezier(0.0, 0.0, 0.35, 1.0);
+    pub const EASE_IN: Self = Self::Bezier(0.55, 0.0, 1.0, 1.0);
+    pub const SNAPPY: Self = Self::Bezier(0.22, 1.0, 0.36, 1.0);
+
+    #[inline]
+    pub fn evaluate(self, progress: f32) -> f32 {
+        match self {
+            Self::Linear => progress.clamp(0.0, 1.0),
+            Self::Stepped => 0.0,
+            Self::Bezier(c1, c2, c3, c4) => eval_cubic_bezier_easing(c1, c2, c3, c4, progress),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScalarKeyframe {
+    pub time: f32,
+    pub value: f32,
+    pub curve: Curve,
+}
+
+impl ScalarKeyframe {
+    pub fn new(time: f32, value: f32, curve: Curve) -> Self {
+        Self { time, value, curve }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Vec2Keyframe {
+    pub time: f32,
+    pub x: f32,
+    pub y: f32,
+    pub curve: Curve,
+}
+
+impl Vec2Keyframe {
+    pub fn new(time: f32, x: f32, y: f32, curve: Curve) -> Self {
+        Self { time, x, y, curve }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ColorKeyframe {
+    pub time: f32,
+    pub color: Color,
+    pub curve: Curve,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachmentKeyframe {
+    pub time: f32,
+    pub attachment: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeformKeyframe {
+    pub time: f32,
+    pub offsets: Vec<Vec2>,
+    pub curve: Curve,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoneRotateTimeline {
+    pub bone_index: usize,
+    pub frames: Vec<ScalarKeyframe>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoneTranslateTimeline {
+    pub bone_index: usize,
+    pub frames: Vec<Vec2Keyframe>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoneScaleTimeline {
+    pub bone_index: usize,
+    pub frames: Vec<Vec2Keyframe>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoneShearTimeline {
+    pub bone_index: usize,
+    pub frames: Vec<Vec2Keyframe>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlotColorTimeline {
+    pub slot_index: usize,
+    pub frames: Vec<ColorKeyframe>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlotAttachmentTimeline {
+    pub slot_index: usize,
+    pub frames: Vec<AttachmentKeyframe>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlendShapeTimeline {
+    pub slot_name: String,
+    pub attachment_name: String,
+    pub shape_name: String,
+    pub frames: Vec<ScalarKeyframe>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeformTimeline {
+    pub slot_name: String,
+    pub attachment_name: String,
+    pub frames: Vec<DeformKeyframe>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IkMixTimeline {
+    pub ik_index: usize,
+    pub frames: Vec<ScalarKeyframe>,
+}
+
+/// Complete animation clip containing bone, slot, blendshape, FFD deform, and IK timelines.
+#[derive(Debug, Clone)]
+pub struct AnimationClip {
+    pub name: String,
+    pub duration: f32,
+    pub looped: bool,
+    pub bone_rotate: Vec<BoneRotateTimeline>,
+    pub bone_translate: Vec<BoneTranslateTimeline>,
+    pub bone_scale: Vec<BoneScaleTimeline>,
+    pub bone_shear: Vec<BoneShearTimeline>,
+    pub slot_color: Vec<SlotColorTimeline>,
+    pub slot_attachment: Vec<SlotAttachmentTimeline>,
+    pub blendshapes: Vec<BlendShapeTimeline>,
+    pub deforms: Vec<DeformTimeline>,
+    pub ik_mix: Vec<IkMixTimeline>,
+}
+
+/// Parameters controlling how an `AnimationClip` is sampled onto a `SkeletonPose`.
+#[derive(Debug, Clone, Copy)]
+pub struct ApplyParams<'a> {
+    pub time: f32,
+    pub alpha: f32,
+    pub blend: MixBlend,
+    pub bone_mask: Option<&'a [usize]>,
+}
+
+impl AnimationClip {
+    pub fn new(name: impl Into<String>, duration: f32, looped: bool) -> Self {
+        Self {
+            name: name.into(),
+            duration: duration.max(1e-4),
+            looped,
+            bone_rotate: Vec::new(),
+            bone_translate: Vec::new(),
+            bone_scale: Vec::new(),
+            bone_shear: Vec::new(),
+            slot_color: Vec::new(),
+            slot_attachment: Vec::new(),
+            blendshapes: Vec::new(),
+            deforms: Vec::new(),
+            ik_mix: Vec::new(),
+        }
+    }
+
+    pub fn add_rotate(&mut self, bone_index: usize, frames: Vec<ScalarKeyframe>) {
+        self.bone_rotate.push(BoneRotateTimeline { bone_index, frames });
+    }
+
+    pub fn add_translate(&mut self, bone_index: usize, frames: Vec<Vec2Keyframe>) {
+        self.bone_translate
+            .push(BoneTranslateTimeline { bone_index, frames });
+    }
+
+    pub fn add_scale(&mut self, bone_index: usize, frames: Vec<Vec2Keyframe>) {
+        self.bone_scale.push(BoneScaleTimeline { bone_index, frames });
+    }
+
+    pub fn add_shear(&mut self, bone_index: usize, frames: Vec<Vec2Keyframe>) {
+        self.bone_shear.push(BoneShearTimeline { bone_index, frames });
+    }
+
+    pub fn add_blendshape(
+        &mut self,
+        slot_name: impl Into<String>,
+        attachment_name: impl Into<String>,
+        shape_name: impl Into<String>,
+        frames: Vec<ScalarKeyframe>,
+    ) {
+        self.blendshapes.push(BlendShapeTimeline {
+            slot_name: slot_name.into(),
+            attachment_name: attachment_name.into(),
+            shape_name: shape_name.into(),
+            frames,
+        });
+    }
+
+    /// Sample this animation onto `pose` with blend parameters `params`.
+    pub fn apply(
+        &self,
+        skel: &SkeletonData,
+        pose: &mut SkeletonPose,
+        constraints: Option<&mut ConstraintRig>,
+        params: ApplyParams<'_>,
+    ) {
+        let a = params.alpha.clamp(0.0, 1.0);
+        if a <= 1e-6 {
+            return;
+        }
+        let t = if self.looped && self.duration > 1e-5 {
+            params.time.rem_euclid(self.duration)
+        } else {
+            params.time.clamp(0.0, self.duration)
+        };
+        let blend = params.blend;
+        let allowed = |bi: usize| params.bone_mask.is_none_or(|m| m.contains(&bi));
+
+        // Bone rotations (deltas relative to setup pose, matching Spine 4.2!)
+        for tl in &self.bone_rotate {
+            if tl.bone_index >= pose.bones.len() || !allowed(tl.bone_index) {
+                continue;
+            }
+            if let Some(delta_deg) = sample_scalar(&tl.frames, t) {
+                let setup = skel.bones[tl.bone_index].rotation;
+                let bp = &mut pose.bones[tl.bone_index];
+                match blend {
+                    MixBlend::Replace => {
+                        let target = wrap_angle_deg(setup + delta_deg);
+                        let diff = shortest_angle_delta_deg(bp.rotation, target);
+                        bp.rotation = wrap_angle_deg(bp.rotation + diff * a);
+                    }
+                    MixBlend::Additive => {
+                        bp.rotation = wrap_angle_deg(bp.rotation + delta_deg * a);
+                    }
+                }
+            }
+        }
+
+        // Bone translations (deltas relative to setup pose)
+        for tl in &self.bone_translate {
+            if tl.bone_index >= pose.bones.len() || !allowed(tl.bone_index) {
+                continue;
+            }
+            if let Some((dx, dy)) = sample_vec2(&tl.frames, t) {
+                let setup_x = skel.bones[tl.bone_index].x;
+                let setup_y = skel.bones[tl.bone_index].y;
+                let bp = &mut pose.bones[tl.bone_index];
+                match blend {
+                    MixBlend::Replace => {
+                        bp.x = lerp_f32(bp.x, setup_x + dx, a);
+                        bp.y = lerp_f32(bp.y, setup_y + dy, a);
+                    }
+                    MixBlend::Additive => {
+                        bp.x += dx * a;
+                        bp.y += dy * a;
+                    }
+                }
+            }
+        }
+
+        // Bone scale (multipliers relative to setup scale, 1.0 = identity)
+        for tl in &self.bone_scale {
+            if tl.bone_index >= pose.bones.len() || !allowed(tl.bone_index) {
+                continue;
+            }
+            if let Some((sx, sy)) = sample_vec2(&tl.frames, t) {
+                let setup_sx = skel.bones[tl.bone_index].scale_x;
+                let setup_sy = skel.bones[tl.bone_index].scale_y;
+                let bp = &mut pose.bones[tl.bone_index];
+                match blend {
+                    MixBlend::Replace => {
+                        bp.scale_x = lerp_f32(bp.scale_x, setup_sx * sx, a);
+                        bp.scale_y = lerp_f32(bp.scale_y, setup_sy * sy, a);
+                    }
+                    MixBlend::Additive => {
+                        bp.scale_x += (sx - 1.0) * setup_sx * a;
+                        bp.scale_y += (sy - 1.0) * setup_sy * a;
+                    }
+                }
+            }
+        }
+
+        // Bone shear (deltas relative to setup pose)
+        for tl in &self.bone_shear {
+            if tl.bone_index >= pose.bones.len() || !allowed(tl.bone_index) {
+                continue;
+            }
+            if let Some((shx, shy)) = sample_vec2(&tl.frames, t) {
+                let setup_shx = skel.bones[tl.bone_index].shear_x;
+                let setup_shy = skel.bones[tl.bone_index].shear_y;
+                let bp = &mut pose.bones[tl.bone_index];
+                match blend {
+                    MixBlend::Replace => {
+                        bp.shear_x = lerp_f32(bp.shear_x, setup_shx + shx, a);
+                        bp.shear_y = lerp_f32(bp.shear_y, setup_shy + shy, a);
+                    }
+                    MixBlend::Additive => {
+                        bp.shear_x += shx * a;
+                        bp.shear_y += shy * a;
+                    }
+                }
+            }
+        }
+
+        // Slot color
+        for tl in &self.slot_color {
+            if tl.slot_index >= pose.slots.len() {
+                continue;
+            }
+            if let Some(col) = sample_color(&tl.frames, t) {
+                pose.slots[tl.slot_index].color = pose.slots[tl.slot_index].color.lerp(col, a);
+            }
+        }
+
+        // Slot attachment switching
+        for tl in &self.slot_attachment {
+            if tl.slot_index >= pose.slots.len() || tl.frames.is_empty() {
+                continue;
+            }
+            let mut chosen = &tl.frames[0].attachment;
+            for kf in &tl.frames {
+                if kf.time <= t + 1e-6 {
+                    chosen = &kf.attachment;
+                } else {
+                    break;
+                }
+            }
+            pose.slots[tl.slot_index].attachment = chosen.clone();
+        }
+
+        // Blendshapes
+        for tl in &self.blendshapes {
+            if let Some(val) = sample_scalar(&tl.frames, t) {
+                let key = (
+                    tl.slot_name.clone(),
+                    tl.attachment_name.clone(),
+                    tl.shape_name.clone(),
+                );
+                let cur = pose.blendshape_weights.get(&key).copied().unwrap_or(0.0);
+                let next = match blend {
+                    MixBlend::Replace => lerp_f32(cur, val, a),
+                    MixBlend::Additive => cur + val * a,
+                };
+                pose.blendshape_weights.insert(key, next);
+            }
+        }
+
+        // FFD vertex deform timelines
+        for tl in &self.deforms {
+            if let Some(offsets) = sample_deform(&tl.frames, t) {
+                let key = (tl.slot_name.clone(), tl.attachment_name.clone());
+                let entry = pose
+                    .ffd_offsets
+                    .entry(key)
+                    .or_insert_with(|| vec![Vec2::ZERO; offsets.len()]);
+                if entry.len() < offsets.len() {
+                    entry.resize(offsets.len(), Vec2::ZERO);
+                }
+                for (dst, src) in entry.iter_mut().zip(offsets.iter()) {
+                    *dst = match blend {
+                        MixBlend::Replace => dst.lerp(*src, a),
+                        MixBlend::Additive => *dst + *src * a,
+                    };
+                }
+            }
+        }
+
+        // IK mix timelines
+        if let Some(rig) = constraints {
+            for tl in &self.ik_mix {
+                if tl.ik_index < rig.ik.len()
+                    && let Some(v) = sample_scalar(&tl.frames, t)
+                {
+                    rig.ik[tl.ik_index].mix = lerp_f32(rig.ik[tl.ik_index].mix, v, a);
+                }
+            }
+        }
+    }
+}
+
+pub fn sample_scalar(frames: &[ScalarKeyframe], t: f32) -> Option<f32> {
+    if frames.is_empty() {
+        return None;
+    }
+    if frames.len() == 1 || t <= frames[0].time {
+        return Some(frames[0].value);
+    }
+    let last = frames.len() - 1;
+    if t >= frames[last].time {
+        return Some(frames[last].value);
+    }
+    let idx = frames.partition_point(|k| k.time <= t).saturating_sub(1);
+    let k0 = &frames[idx];
+    let k1 = &frames[(idx + 1).min(last)];
+    let span = (k1.time - k0.time).max(1e-6);
+    let p = ((t - k0.time) / span).clamp(0.0, 1.0);
+    let f = k0.curve.evaluate(p);
+    Some(lerp_f32(k0.value, k1.value, f))
+}
+
+pub fn sample_vec2(frames: &[Vec2Keyframe], t: f32) -> Option<(f32, f32)> {
+    if frames.is_empty() {
+        return None;
+    }
+    if frames.len() == 1 || t <= frames[0].time {
+        return Some((frames[0].x, frames[0].y));
+    }
+    let last = frames.len() - 1;
+    if t >= frames[last].time {
+        return Some((frames[last].x, frames[last].y));
+    }
+    let idx = frames.partition_point(|k| k.time <= t).saturating_sub(1);
+    let k0 = &frames[idx];
+    let k1 = &frames[(idx + 1).min(last)];
+    let span = (k1.time - k0.time).max(1e-6);
+    let p = ((t - k0.time) / span).clamp(0.0, 1.0);
+    let f = k0.curve.evaluate(p);
+    Some((lerp_f32(k0.x, k1.x, f), lerp_f32(k0.y, k1.y, f)))
+}
+
+fn sample_color(frames: &[ColorKeyframe], t: f32) -> Option<Color> {
+    if frames.is_empty() {
+        return None;
+    }
+    if frames.len() == 1 || t <= frames[0].time {
+        return Some(frames[0].color);
+    }
+    let last = frames.len() - 1;
+    if t >= frames[last].time {
+        return Some(frames[last].color);
+    }
+    let idx = frames.partition_point(|k| k.time <= t).saturating_sub(1);
+    let k0 = &frames[idx];
+    let k1 = &frames[(idx + 1).min(last)];
+    let span = (k1.time - k0.time).max(1e-6);
+    let p = ((t - k0.time) / span).clamp(0.0, 1.0);
+    let f = k0.curve.evaluate(p);
+    Some(k0.color.lerp(k1.color, f))
+}
+
+fn sample_deform(frames: &[DeformKeyframe], t: f32) -> Option<Vec<Vec2>> {
+    if frames.is_empty() {
+        return None;
+    }
+    if frames.len() == 1 || t <= frames[0].time {
+        return Some(frames[0].offsets.clone());
+    }
+    let last = frames.len() - 1;
+    if t >= frames[last].time {
+        return Some(frames[last].offsets.clone());
+    }
+    let idx = frames.partition_point(|k| k.time <= t).saturating_sub(1);
+    let k0 = &frames[idx];
+    let k1 = &frames[(idx + 1).min(last)];
+    let span = (k1.time - k0.time).max(1e-6);
+    let p = ((t - k0.time) / span).clamp(0.0, 1.0);
+    let f = k0.curve.evaluate(p);
+    let n = k0.offsets.len().max(k1.offsets.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = k0.offsets.get(i).copied().unwrap_or(Vec2::ZERO);
+        let b = k1.offsets.get(i).copied().unwrap_or(Vec2::ZERO);
+        out.push(a.lerp(b, f));
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MixBlend {
+    #[default]
+    Replace,
+    Additive,
+}
+
+/// Active animation track in the multi-track state machine.
+#[derive(Debug, Clone)]
+pub struct TrackEntry {
+    pub track_index: usize,
+    pub clip_index: usize,
+    pub time: f32,
+    pub time_scale: f32,
+    pub alpha: f32,
+    pub mix_blend: MixBlend,
+    pub bone_mask: Option<Vec<usize>>,
+    /// Optional previous clip crossfading out over `mix_duration`.
+    pub prev_clip: Option<(usize, f32)>,
+    pub mix_time: f32,
+    pub mix_duration: f32,
+}
+
+impl TrackEntry {
+    pub fn new(track_index: usize, clip_index: usize) -> Self {
+        Self {
+            track_index,
+            clip_index,
+            time: 0.0,
+            time_scale: 1.0,
+            alpha: 1.0,
+            mix_blend: MixBlend::Replace,
+            bone_mask: None,
+            prev_clip: None,
+            mix_time: 0.0,
+            mix_duration: 0.0,
+        }
+    }
+}
+
+/// Multi-track animation state machine supporting simultaneous layered motions & smooth crossfades.
+#[derive(Debug, Clone, Default)]
+pub struct AnimationState {
+    pub tracks: Vec<TrackEntry>,
+}
+
+impl AnimationState {
+    pub fn set_track(&mut self, entry: TrackEntry) {
+        if let Some(existing) = self
+            .tracks
+            .iter_mut()
+            .find(|t| t.track_index == entry.track_index)
+        {
+            *existing = entry;
+        } else {
+            self.tracks.push(entry);
+            self.tracks.sort_by_key(|t| t.track_index);
+        }
+    }
+
+    /// Smoothly crossfade a track from its current animation to `next_clip_index`.
+    pub fn crossfade(&mut self, track_index: usize, next_clip_index: usize, mix_duration: f32) {
+        if let Some(existing) = self.tracks.iter_mut().find(|t| t.track_index == track_index) {
+            existing.prev_clip = Some((existing.clip_index, existing.time));
+            existing.clip_index = next_clip_index;
+            existing.time = 0.0;
+            existing.mix_time = 0.0;
+            existing.mix_duration = mix_duration.max(0.0);
+        } else {
+            self.set_track(TrackEntry::new(track_index, next_clip_index));
+        }
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        for tr in &mut self.tracks {
+            let scaled_dt = dt * tr.time_scale;
+            tr.time += scaled_dt;
+            if let Some((_, ref mut prev_t)) = tr.prev_clip {
+                *prev_t += scaled_dt;
+                tr.mix_time += dt;
+                if tr.mix_time >= tr.mix_duration {
+                    tr.prev_clip = None;
+                }
+            }
+        }
+    }
+
+    pub fn apply(
+        &self,
+        skel: &SkeletonData,
+        clips: &[AnimationClip],
+        pose: &mut SkeletonPose,
+        mut constraints: Option<&mut ConstraintRig>,
+    ) {
+        for tr in &self.tracks {
+            let Some(clip) = clips.get(tr.clip_index) else {
+                continue;
+            };
+            let mask = tr.bone_mask.as_deref();
+            if let Some((prev_idx, prev_t)) = tr.prev_clip
+                && tr.mix_duration > 1e-5
+                && let Some(prev_clip) = clips.get(prev_idx)
+            {
+                let mix_f = (tr.mix_time / tr.mix_duration).clamp(0.0, 1.0);
+                prev_clip.apply(
+                    skel,
+                    pose,
+                    constraints.as_deref_mut(),
+                    ApplyParams {
+                        time: prev_t,
+                        alpha: tr.alpha,
+                        blend: tr.mix_blend,
+                        bone_mask: mask,
+                    },
+                );
+                clip.apply(
+                    skel,
+                    pose,
+                    constraints.as_deref_mut(),
+                    ApplyParams {
+                        time: tr.time,
+                        alpha: tr.alpha * mix_f,
+                        blend: tr.mix_blend,
+                        bone_mask: mask,
+                    },
+                );
+                continue;
+            }
+            clip.apply(
+                skel,
+                pose,
+                constraints.as_deref_mut(),
+                ApplyParams {
+                    time: tr.time,
+                    alpha: tr.alpha,
+                    blend: tr.mix_blend,
+                    bone_mask: mask,
+                },
+            );
+        }
+    }
+}
+
+/// Complete animated rig asset bundling skeleton, constraints, physics definitions, and clips.
+#[derive(Debug, Clone)]
+pub struct RigAsset {
+    pub skeleton: SkeletonData,
+    pub constraints: ConstraintRig,
+    pub physics_chains: Vec<crate::physics::PhysicsChainData>,
+    pub animations: Vec<AnimationClip>,
+}
+
+impl RigAsset {
+    pub fn find_animation(&self, name: &str) -> Option<usize> {
+        self.animations.iter().position(|a| a.name == name)
+    }
+
+    /// Evaluate a full sequence of `frame_count` poses over `duration` seconds using active
+    /// `AnimationState` tracks, performing automatic physics warm-up (`warmup_cycles`) so looping
+    /// cloth/hair/tentacles match seamlessly from last frame back to frame 0!
+    pub fn bake_sequence(
+        &self,
+        initial_state: &AnimationState,
+        duration: f32,
+        frame_count: usize,
+        warmup_cycles: usize,
+        record_trails: bool,
+    ) -> (Vec<SkeletonPose>, Vec<Vec<Vec2>>) {
+        let frames = frame_count.max(1);
+        let dt = if frames > 1 {
+            duration / frames as f32
+        } else {
+            1.0 / 60.0
+        };
+
+        let mut state = initial_state.clone();
+        let mut physics = PhysicsWorld::new(self.physics_chains.clone());
+        let mut rig_constraints = self.constraints.clone();
+        let mut pose = SkeletonPose::from_data(&self.skeleton);
+
+        // Warm-up cycles to settle secondary physics into steady periodic orbit
+        let warmup_steps = warmup_cycles * frames;
+        for _ in 0..warmup_steps {
+            pose.set_to_setup_pose(&self.skeleton);
+            state.apply(&self.skeleton, &self.animations, &mut pose, Some(&mut rig_constraints));
+            pose.update_world_transforms(&self.skeleton);
+            rig_constraints.apply_all(&self.skeleton, &mut pose);
+            physics.step(&self.skeleton, &mut pose, dt);
+            state.update(dt);
+        }
+
+        // Reset track time cleanly to exact phase `0.0` while preserving warm physics momentum
+        for (tr, init_tr) in state.tracks.iter_mut().zip(initial_state.tracks.iter()) {
+            tr.time = init_tr.time;
+        }
+        physics.record_trails = record_trails;
+
+        let mut out_poses = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            pose.set_to_setup_pose(&self.skeleton);
+            state.apply(&self.skeleton, &self.animations, &mut pose, Some(&mut rig_constraints));
+            pose.update_world_transforms(&self.skeleton);
+            rig_constraints.apply_all(&self.skeleton, &mut pose);
+            physics.step(&self.skeleton, &mut pose, dt);
+            out_poses.push(pose.clone());
+            state.update(dt);
+        }
+
+        let trails = physics
+            .tip_trails()
+            .into_iter()
+            .map(|s| s.to_vec())
+            .collect();
+        (out_poses, trails)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skeleton::BoneData;
+
+    #[test]
+    fn bezier_stepped_and_multitrack_additive_blending() {
+        let mut skel = SkeletonData::new("hero");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let chest = skel.add_bone(BoneData::new("chest", Some(root)).with_pos(0.0, 20.0));
+        let arm = skel.add_bone(BoneData::new("arm", Some(chest)).with_length(30.0));
+        let leg = skel.add_bone(BoneData::new("leg", Some(root)).with_length(40.0));
+        skel.compute_bind_poses();
+
+        // Track 0: Walk (leg swings +30 -> -30 -> +30 with EASE_IN_OUT)
+        let mut walk = AnimationClip::new("walk", 1.0, true);
+        walk.add_rotate(
+            leg,
+            vec![
+                ScalarKeyframe::new(0.0, 30.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.5, -30.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.0, 30.0, Curve::Linear),
+            ],
+        );
+        // Track 1: Additive breathing (chest lifts +4 px at t=0.5)
+        let mut breathe = AnimationClip::new("breathe", 1.0, true);
+        breathe.add_translate(
+            chest,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(0.5, 0.0, 4.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(1.0, 0.0, 0.0, Curve::Linear),
+            ],
+        );
+        // Track 2: Stepped wave on arm only
+        let mut wave = AnimationClip::new("wave", 1.0, true);
+        wave.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, 45.0, Curve::Stepped),
+                ScalarKeyframe::new(0.5, 90.0, Curve::Stepped),
+            ],
+        );
+
+        let clips = vec![walk, breathe, wave];
+        let mut state = AnimationState::default();
+        state.set_track(TrackEntry::new(0, 0));
+        let mut tr1 = TrackEntry::new(1, 1);
+        tr1.mix_blend = MixBlend::Additive;
+        state.set_track(tr1);
+        let mut tr2 = TrackEntry::new(2, 2);
+        tr2.bone_mask = Some(vec![arm]);
+        state.set_track(tr2);
+
+        state.update(0.25);
+        let mut pose = SkeletonPose::from_data(&skel);
+        state.apply(&skel, &clips, &mut pose, None);
+
+        // At t=0.25 (midpoint of symmetric ease-in-out): leg == 0, chest.y == 22, arm == 45 (stepped)
+        assert!(pose.bones[leg].rotation.abs() < 1e-2);
+        assert!((pose.bones[chest].y - 22.0).abs() < 1e-2);
+        assert!((pose.bones[arm].rotation - 45.0).abs() < 1e-3);
+
+        state.update(0.25); // t = 0.50
+        pose.set_to_setup_pose(&skel);
+        state.apply(&skel, &clips, &mut pose, None);
+        assert!((pose.bones[leg].rotation + 30.0).abs() < 1e-2);
+        assert!((pose.bones[chest].y - 24.0).abs() < 1e-2);
+        assert!((pose.bones[arm].rotation - 90.0).abs() < 1e-3);
+    }
+}

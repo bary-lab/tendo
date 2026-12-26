@@ -53,3 +53,11 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `PhysicsChainData` & `PhysicsWorld` supporting both `PhysicsSolver::Verlet` (distance-constrained cloth/cape/hair/tentacle chains) and `PhysicsSolver::Spring` (Spine 4.2-compatible damped harmonic springs).
   - Automatic `<= 1/120s` sub-stepping, inertial root carry, gravity, directional wind + traveling sinusoidal gusts, angular cone limits, and tip trail recording for diagnostic overlays.
 - Tests: 20/20 passing, 0 warnings, clippy clean.
+
+## v0.8.0 — Curve Timelines, Multi-Track Animation State Machine & Loop Warm-Up Baker
+- Implemented `src/animation.rs`:
+  - `Curve` (`Linear`, `Stepped`, normalized `Bezier` with presets `EASE_IN_OUT`, `EASE_OUT`, `EASE_IN`, `SNAPPY`).
+  - Full Spine 4.2 timeline suite: bone rotate/translate/scale/shear, slot color/attachment, blendshapes, FFD deform, and IK mix.
+  - Multi-track `AnimationState` with `MixBlend::Replace` / `Additive`, bone masks, and smooth crossfades.
+  - `RigAsset::bake_sequence` running periodic physics warm-up cycles for seamless looping cloth/hair/tentacle frames.
+- Tests: 21/21 passing, 0 warnings, clippy clean.
