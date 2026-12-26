@@ -1,0 +1,919 @@
+//! AI-native declarative `.tendo` 2D rigging & animation DSL parser and compiler.
+//!
+//! Enables indie developers and AI agents to define a complete bone hierarchy, automatic CDT
+//! mesh + geodesic heat-diffusion skinning, 2-Bone/FABRIK IK, Transform constraints, Spring/Verlet
+//! secondary physics chains, and multi-clip Bézier animations in ~15 readable lines.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe, Vec2Keyframe};
+use crate::atlas::{TextureAtlas, pack_atlas};
+use crate::constraints::{
+    ConstraintRig, FabrikConstraintData, IkConstraintData, TransformConstraintData,
+};
+use crate::image::{LayerImage, load_png_folder};
+use crate::math::{Color, Vec2};
+use crate::mesh_gen::{MeshGenConfig, generate_mesh_from_image};
+use crate::physics::{PhysicsChainData, PhysicsSolver};
+use crate::psd::load_psd;
+use crate::skeleton::{
+    Attachment, BlendMode, BoneData, InheritMode, MeshAttachment, SkeletonData, SkinningMode,
+    SlotData,
+};
+use crate::skinning::{AutoBindConfig, auto_bind_weights, bind_rigid_to_bone};
+
+#[derive(Debug, Clone)]
+pub struct DslRigSpec {
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+    pub fps: f32,
+    pub source: Option<String>,
+    pub bones: Vec<DslBone>,
+    pub slots: Vec<DslSlot>,
+    pub iks: Vec<DslIk>,
+    pub fabriks: Vec<DslFabrik>,
+    pub transforms: Vec<DslTransform>,
+    pub physics: Vec<DslPhysics>,
+    pub anims: Vec<DslAnim>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslBone {
+    pub name: String,
+    pub parent: Option<String>,
+    pub x: f32,
+    pub y: f32,
+    pub length: f32,
+    pub rotation: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub inherit: InheritMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslSlot {
+    pub name: String,
+    pub bone: String,
+    pub layer: String,
+    pub bind_bones: Vec<String>,
+    pub skinning: SkinningMode,
+    pub blend: BlendMode,
+    pub mesh_spacing: f32,
+    /// Optional explicit world-space center placement `(x, y)` for the layer mesh.
+    pub at: Option<Vec2>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslIk {
+    pub name: String,
+    pub bones: Vec<String>,
+    pub target: String,
+    pub bend_positive: bool,
+    pub softness: f32,
+    pub stretch: bool,
+    pub mix: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslFabrik {
+    pub name: String,
+    pub bones: Vec<String>,
+    pub target: String,
+    pub max_angle_deg: Option<f32>,
+    pub mix: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslTransform {
+    pub name: String,
+    pub bones: Vec<String>,
+    pub target: String,
+    pub rotate_mix: f32,
+    pub translate_mix: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslPhysics {
+    pub name: String,
+    pub bones: Vec<String>,
+    pub solver: PhysicsSolver,
+    pub inertia: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub gravity: f32,
+    pub wind_x: f32,
+    pub wind_gust: f32,
+    pub wind_freq: f32,
+    pub max_angle_deg: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslAnim {
+    pub name: String,
+    pub duration: f32,
+    pub looped: bool,
+    pub keys: Vec<DslKeyTrack>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DslKeyTrack {
+    Rotate {
+        bone: String,
+        frames: Vec<ScalarKeyframe>,
+    },
+    Translate {
+        bone: String,
+        frames: Vec<Vec2Keyframe>,
+    },
+    Scale {
+        bone: String,
+        frames: Vec<Vec2Keyframe>,
+    },
+    Shear {
+        bone: String,
+        frames: Vec<Vec2Keyframe>,
+    },
+    BlendShape {
+        slot: String,
+        shape: String,
+        frames: Vec<ScalarKeyframe>,
+    },
+}
+
+/// Parse a declarative `.tendo` DSL script into a typed `DslRigSpec`.
+pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
+    let mut spec = DslRigSpec {
+        name: "character".into(),
+        width: 512.0,
+        height: 512.0,
+        fps: 60.0,
+        source: None,
+        bones: Vec::new(),
+        slots: Vec::new(),
+        iks: Vec::new(),
+        fabriks: Vec::new(),
+        transforms: Vec::new(),
+        physics: Vec::new(),
+        anims: Vec::new(),
+    };
+
+    for (line_idx, raw_line) in src.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+
+        match tokens[0] {
+            "rig" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected rig name"));
+                }
+                spec.name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                if let Some(sz) = kv.get("size")
+                    && let Some((w, h)) = sz.split_once('x')
+                {
+                    spec.width = parse_f32(w, line_no)?;
+                    spec.height = parse_f32(h, line_no)?;
+                }
+                if let Some(fps) = kv.get("fps") {
+                    spec.fps = parse_f32(fps, line_no)?;
+                }
+                if let Some(src_path) = kv.get("source") {
+                    spec.source = Some((*src_path).to_string());
+                }
+            }
+            "bone" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected bone name"));
+                }
+                let name = tokens[1].to_string();
+                let mut parent = None;
+                let mut x = 0.0f32;
+                let mut y = 0.0f32;
+                let mut length = 0.0f32;
+                let mut rotation = 0.0f32;
+                let mut scale_x = 1.0f32;
+                let mut scale_y = 1.0f32;
+                let mut inherit = InheritMode::Normal;
+
+                let mut i = 2;
+                while i < tokens.len() {
+                    if tokens[i] == "at" && i + 1 < tokens.len() {
+                        let (px, py) = parse_pair(tokens[i + 1], line_no)?;
+                        x = px;
+                        y = py;
+                        i += 2;
+                        continue;
+                    }
+                    if let Some((k, v)) = tokens[i].split_once('=') {
+                        match k {
+                            "parent" => parent = Some(v.to_string()),
+                            "len" | "length" => length = parse_f32(v, line_no)?,
+                            "rot" | "rotation" => rotation = parse_f32(v, line_no)?,
+                            "scale" => {
+                                let (sx, sy) = parse_pair(v, line_no)?;
+                                scale_x = sx;
+                                scale_y = sy;
+                            }
+                            "inherit" => inherit = InheritMode::from_str_loose(v),
+                            "at" => {
+                                let (px, py) = parse_pair(v, line_no)?;
+                                x = px;
+                                y = py;
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                spec.bones.push(DslBone {
+                    name,
+                    parent,
+                    x,
+                    y,
+                    length,
+                    rotation,
+                    scale_x,
+                    scale_y,
+                    inherit,
+                });
+            }
+            "slot" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected slot name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let bone = kv
+                    .get("bone")
+                    .ok_or_else(|| format!("line {line_no}: slot '{name}' missing bone=..."))?
+                    .to_string();
+                let layer = kv.get("layer").copied().unwrap_or(&name).to_string();
+                let bind_bones: Vec<String> = kv
+                    .get("bind")
+                    .map(|s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
+                    .unwrap_or_else(|| vec![bone.clone()]);
+                let skinning = match kv.get("skin").copied().unwrap_or("dqs") {
+                    "lbs" => SkinningMode::Lbs,
+                    _ => SkinningMode::Dqs,
+                };
+                let blend = kv
+                    .get("blend")
+                    .map(|b| BlendMode::from_str_loose(b))
+                    .unwrap_or(BlendMode::Normal);
+                let mesh_spacing = kv
+                    .get("spacing")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(16.0);
+                let at = if let Some(v) = kv.get("at") {
+                    let (ax, ay) = parse_pair(v, line_no)?;
+                    Some(Vec2::new(ax, ay))
+                } else {
+                    None
+                };
+
+                spec.slots.push(DslSlot {
+                    name,
+                    bone,
+                    layer,
+                    bind_bones,
+                    skinning,
+                    blend,
+                    mesh_spacing,
+                    at,
+                });
+            }
+            "ik" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected ik name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let bones: Vec<String> = kv
+                    .get("bones")
+                    .ok_or_else(|| format!("line {line_no}: ik missing bones=..."))?
+                    .split(',')
+                    .map(String::from)
+                    .collect();
+                let target = kv
+                    .get("target")
+                    .ok_or_else(|| format!("line {line_no}: ik missing target=..."))?
+                    .to_string();
+                let bend_positive = kv.get("bend").copied().unwrap_or("+") != "-";
+                let softness = kv
+                    .get("softness")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                let stretch = kv.get("stretch").copied() == Some("true");
+                let mix = kv
+                    .get("mix")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                spec.iks.push(DslIk {
+                    name,
+                    bones,
+                    target,
+                    bend_positive,
+                    softness,
+                    stretch,
+                    mix,
+                });
+            }
+            "fabrik" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected fabrik name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let bones: Vec<String> = kv
+                    .get("bones")
+                    .ok_or_else(|| format!("line {line_no}: fabrik missing bones=..."))?
+                    .split(',')
+                    .map(String::from)
+                    .collect();
+                let target = kv
+                    .get("target")
+                    .ok_or_else(|| format!("line {line_no}: fabrik missing target=..."))?
+                    .to_string();
+                let max_angle_deg = kv
+                    .get("max_angle")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?;
+                let mix = kv
+                    .get("mix")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                spec.fabriks.push(DslFabrik {
+                    name,
+                    bones,
+                    target,
+                    max_angle_deg,
+                    mix,
+                });
+            }
+            "transform" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected transform name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let bones: Vec<String> = kv
+                    .get("bones")
+                    .ok_or_else(|| format!("line {line_no}: transform missing bones=..."))?
+                    .split(',')
+                    .map(String::from)
+                    .collect();
+                let target = kv
+                    .get("target")
+                    .ok_or_else(|| format!("line {line_no}: transform missing target=..."))?
+                    .to_string();
+                let rotate_mix = kv
+                    .get("rot_mix")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                let translate_mix = kv
+                    .get("trans_mix")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                spec.transforms.push(DslTransform {
+                    name,
+                    bones,
+                    target,
+                    rotate_mix,
+                    translate_mix,
+                });
+            }
+            "physics" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected physics chain name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let bones: Vec<String> = kv
+                    .get("bones")
+                    .ok_or_else(|| format!("line {line_no}: physics missing bones=..."))?
+                    .split(',')
+                    .map(String::from)
+                    .collect();
+                let solver = match kv.get("solver").copied().unwrap_or("verlet") {
+                    "spring" => PhysicsSolver::Spring,
+                    _ => PhysicsSolver::Verlet,
+                };
+                spec.physics.push(DslPhysics {
+                    name,
+                    bones,
+                    solver,
+                    inertia: kv.get("inertia").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.85),
+                    stiffness: kv.get("stiffness").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(14.0),
+                    damping: kv.get("damping").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.14),
+                    gravity: kv.get("gravity").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(220.0),
+                    wind_x: kv.get("wind").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0),
+                    wind_gust: kv.get("gust").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0),
+                    wind_freq: kv.get("freq").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(1.6),
+                    max_angle_deg: kv.get("max_angle").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(65.0),
+                });
+            }
+            "anim" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected animation name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let duration = kv
+                    .get("duration")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                let looped = kv.get("loop").copied().unwrap_or("true") != "false";
+                spec.anims.push(DslAnim {
+                    name,
+                    duration,
+                    looped,
+                    keys: Vec::new(),
+                });
+            }
+            "key" => {
+                let anim = spec
+                    .anims
+                    .last_mut()
+                    .ok_or_else(|| format!("line {line_no}: 'key' outside 'anim' block"))?;
+                if tokens.len() < 3 {
+                    return Err(format!("line {line_no}: malformed key track"));
+                }
+                let target = tokens[1];
+                let (obj, prop) = target
+                    .split_once('.')
+                    .ok_or_else(|| format!("line {line_no}: expected '<target>.<prop>'"))?;
+
+                let mut curve = Curve::Linear;
+                let mut key_tokens = Vec::new();
+                for &tok in &tokens[2..] {
+                    if let Some(c) = tok.strip_prefix("curve=") {
+                        curve = parse_curve(c, line_no)?;
+                    } else if tok.contains('=') {
+                        key_tokens.push(tok);
+                    }
+                }
+
+                if prop == "rotate" {
+                    let mut frames = Vec::new();
+                    for tok in key_tokens {
+                        let (ts, vs) = tok.split_once('=').unwrap();
+                        frames.push(ScalarKeyframe::new(
+                            parse_f32(ts, line_no)?,
+                            parse_f32(vs, line_no)?,
+                            curve,
+                        ));
+                    }
+                    anim.keys.push(DslKeyTrack::Rotate {
+                        bone: obj.to_string(),
+                        frames,
+                    });
+                } else if prop == "translate" || prop == "scale" || prop == "shear" {
+                    let mut frames = Vec::new();
+                    for tok in key_tokens {
+                        let (ts, vs) = tok.split_once('=').unwrap();
+                        let clean = vs.trim_matches(|c| c == '(' || c == ')');
+                        let (x, y) = parse_pair(clean, line_no)?;
+                        frames.push(Vec2Keyframe::new(parse_f32(ts, line_no)?, x, y, curve));
+                    }
+                    let tr = match prop {
+                        "translate" => DslKeyTrack::Translate {
+                            bone: obj.to_string(),
+                            frames,
+                        },
+                        "scale" => DslKeyTrack::Scale {
+                            bone: obj.to_string(),
+                            frames,
+                        },
+                        _ => DslKeyTrack::Shear {
+                            bone: obj.to_string(),
+                            frames,
+                        },
+                    };
+                    anim.keys.push(tr);
+                } else if let Some(shape) = prop.strip_prefix("blendshape:") {
+                    let mut frames = Vec::new();
+                    for tok in key_tokens {
+                        let (ts, vs) = tok.split_once('=').unwrap();
+                        frames.push(ScalarKeyframe::new(
+                            parse_f32(ts, line_no)?,
+                            parse_f32(vs, line_no)?,
+                            curve,
+                        ));
+                    }
+                    anim.keys.push(DslKeyTrack::BlendShape {
+                        slot: obj.to_string(),
+                        shape: shape.to_string(),
+                        frames,
+                    });
+                } else {
+                    return Err(format!("line {line_no}: unknown key property '{prop}'"));
+                }
+            }
+            other => {
+                return Err(format!("line {line_no}: unknown DSL directive '{other}'"));
+            }
+        }
+    }
+
+    if spec.bones.is_empty() {
+        return Err("DSL rig must define at least one bone".into());
+    }
+    Ok(spec)
+}
+
+fn parse_kv<'a>(tokens: &[&'a str]) -> HashMap<&'a str, &'a str> {
+    let mut m = HashMap::new();
+    for &t in tokens {
+        if let Some((k, v)) = t.split_once('=') {
+            m.insert(k, v);
+        }
+    }
+    m
+}
+
+fn parse_f32(s: &str, line_no: usize) -> Result<f32, String> {
+    s.parse::<f32>()
+        .map_err(|_| format!("line {line_no}: invalid float '{s}'"))
+}
+
+fn parse_pair(s: &str, line_no: usize) -> Result<(f32, f32), String> {
+    let (a, b) = s
+        .split_once(',')
+        .ok_or_else(|| format!("line {line_no}: expected 'x,y' pair, got '{s}'"))?;
+    Ok((parse_f32(a, line_no)?, parse_f32(b, line_no)?))
+}
+
+fn parse_curve(s: &str, line_no: usize) -> Result<Curve, String> {
+    match s {
+        "linear" => Ok(Curve::Linear),
+        "stepped" | "step" => Ok(Curve::Stepped),
+        "ease" | "ease_in_out" => Ok(Curve::EASE_IN_OUT),
+        "ease_in" => Ok(Curve::EASE_IN),
+        "ease_out" => Ok(Curve::EASE_OUT),
+        "snappy" => Ok(Curve::SNAPPY),
+        other => {
+            let parts: Vec<&str> = other.split(',').collect();
+            if parts.len() == 4 {
+                Ok(Curve::Bezier(
+                    parse_f32(parts[0], line_no)?,
+                    parse_f32(parts[1], line_no)?,
+                    parse_f32(parts[2], line_no)?,
+                    parse_f32(parts[3], line_no)?,
+                ))
+            } else {
+                Err(format!("line {line_no}: invalid curve '{other}'"))
+            }
+        }
+    }
+}
+
+/// Compile a parsed `DslRigSpec` together with layered artwork into a fully packed, CDT-meshed,
+/// geodesic-weighted `(RigAsset, TextureAtlas)`!
+pub fn compile_dsl(
+    spec: &DslRigSpec,
+    layers: &[LayerImage],
+) -> Result<(RigAsset, TextureAtlas), String> {
+    let mut skel = SkeletonData::new(&spec.name);
+    skel.width = spec.width;
+    skel.height = spec.height;
+    skel.fps = spec.fps;
+
+    // 1. Build bones in topological order
+    for b in &spec.bones {
+        let parent = match &b.parent {
+            Some(pname) => Some(
+                skel.find_bone(pname)
+                    .ok_or_else(|| format!("bone '{}' references unknown parent '{}'", b.name, pname))?,
+            ),
+            None => None,
+        };
+        skel.add_bone(
+            BoneData::new(&b.name, parent)
+                .with_pos(b.x, b.y)
+                .with_length(b.length)
+                .with_rotation(b.rotation)
+                .with_scale(b.scale_x, b.scale_y)
+                .with_inherit(b.inherit),
+        );
+    }
+    skel.compute_bind_poses();
+
+    // 2. Pack layers into compact anti-bleed TextureAtlas
+    let atlas = pack_atlas(format!("{}.png", spec.name), layers, 2, true, false)?;
+
+    // 3. Build slots + auto-CDT meshes + geodesic heat-diffusion bone weights
+    for s in &spec.slots {
+        let bone_idx = skel
+            .find_bone(&s.bone)
+            .ok_or_else(|| format!("slot '{}' references unknown bone '{}'", s.name, s.bone))?;
+        let mut slot = SlotData::new(&s.name, bone_idx);
+        slot.blend = s.blend;
+        skel.add_slot(slot);
+
+        let Some(layer) = layers.iter().find(|l| l.name == s.layer) else {
+            continue;
+        };
+        let Some(region) = atlas.get_region(&s.layer) else {
+            continue;
+        };
+
+        // Trim image identically to atlas region and run Marching Squares + CDT
+        let (trimmed, off_x, off_y) = layer.image.trim_transparent(2);
+        let mesh_cfg = MeshGenConfig {
+            alpha_threshold: 10,
+            dilate_px: 2,
+            rdp_epsilon: 1.8,
+            max_edge_len: s.mesh_spacing.max(6.0),
+            interior_spacing: s.mesh_spacing.max(6.0),
+        };
+        let generated = generate_mesh_from_image(&trimmed, &mesh_cfg);
+
+        // Map trimmed pixel coords into skeleton world coordinates (Y-up centered on canvas or slot `at`)
+        let center_world = s.at.unwrap_or_else(|| {
+            let cx = layer.offset_x as f32 + off_x as f32 + trimmed.width as f32 * 0.5
+                - spec.width * 0.5;
+            let cy = spec.height * 0.5
+                - (layer.offset_y as f32 + off_y as f32 + trimmed.height as f32 * 0.5);
+            Vec2::new(cx, cy)
+        });
+        let world_verts: Vec<Vec2> = generated
+            .vertices
+            .iter()
+            .map(|&p| {
+                Vec2::new(
+                    center_world.x + (p.x - trimmed.width as f32 * 0.5),
+                    center_world.y + (trimmed.height as f32 * 0.5 - p.y),
+                )
+            })
+            .collect();
+
+        let mut mesh = MeshAttachment {
+            name: s.name.clone(),
+            region_name: region.name.clone(),
+            width: trimmed.width as f32,
+            height: trimmed.height as f32,
+            vertices: world_verts,
+            uvs: generated.uvs,
+            triangles: generated.triangles,
+            hull_len: generated.hull_len,
+            weights: Vec::new(),
+            skinning: s.skinning,
+            blendshapes: Vec::new(),
+            color: Color::WHITE,
+        };
+
+        let mut bind_indices = Vec::new();
+        for bn in &s.bind_bones {
+            if let Some(bi) = skel.find_bone(bn) {
+                bind_indices.push(bi);
+            }
+        }
+        if bind_indices.len() <= 1 {
+            bind_rigid_to_bone(&skel, &mut mesh, bind_indices.first().copied().unwrap_or(bone_idx));
+        } else {
+            auto_bind_weights(&skel, &mut mesh, &bind_indices, &AutoBindConfig::default());
+        }
+        skel.default_skin.insert(&s.name, Attachment::Mesh(mesh));
+    }
+
+    // 4. Build constraints
+    let mut constraints = ConstraintRig::default();
+    for (idx, ik) in spec.iks.iter().enumerate() {
+        let mut b_idxs = Vec::new();
+        for bn in &ik.bones {
+            b_idxs.push(
+                skel.find_bone(bn)
+                    .ok_or_else(|| format!("ik '{}' unknown bone '{}'", ik.name, bn))?,
+            );
+        }
+        let target = skel
+            .find_bone(&ik.target)
+            .ok_or_else(|| format!("ik '{}' unknown target '{}'", ik.name, ik.target))?;
+        constraints.ik.push(IkConstraintData {
+            name: ik.name.clone(),
+            order: idx as i32,
+            bones: b_idxs,
+            target_bone: target,
+            mix: ik.mix,
+            softness: ik.softness,
+            bend_positive: ik.bend_positive,
+            compress: false,
+            stretch: ik.stretch,
+        });
+    }
+    for (idx, fk) in spec.fabriks.iter().enumerate() {
+        let mut b_idxs = Vec::new();
+        for bn in &fk.bones {
+            b_idxs.push(
+                skel.find_bone(bn)
+                    .ok_or_else(|| format!("fabrik '{}' unknown bone '{}'", fk.name, bn))?,
+            );
+        }
+        let target = skel
+            .find_bone(&fk.target)
+            .ok_or_else(|| format!("fabrik '{}' unknown target '{}'", fk.name, fk.target))?;
+        let mut f = FabrikConstraintData::new(&fk.name, b_idxs, target);
+        f.order = 50 + idx as i32;
+        f.mix = fk.mix;
+        f.max_joint_angle_deg = fk.max_angle_deg;
+        constraints.fabrik.push(f);
+    }
+    for (idx, tc) in spec.transforms.iter().enumerate() {
+        let mut b_idxs = Vec::new();
+        for bn in &tc.bones {
+            b_idxs.push(
+                skel.find_bone(bn)
+                    .ok_or_else(|| format!("transform '{}' unknown bone '{}'", tc.name, bn))?,
+            );
+        }
+        let target = skel
+            .find_bone(&tc.target)
+            .ok_or_else(|| format!("transform '{}' unknown target '{}'", tc.name, tc.target))?;
+        let mut t = TransformConstraintData::new(&tc.name, b_idxs, target);
+        t.order = 80 + idx as i32;
+        t.rotate_mix = tc.rotate_mix;
+        t.translate_mix_x = tc.translate_mix;
+        t.translate_mix_y = tc.translate_mix;
+        constraints.transform.push(t);
+    }
+
+    // 5. Secondary physics chains
+    let mut physics_chains = Vec::new();
+    for (idx, pc) in spec.physics.iter().enumerate() {
+        let mut b_idxs = Vec::new();
+        for bn in &pc.bones {
+            b_idxs.push(
+                skel.find_bone(bn)
+                    .ok_or_else(|| format!("physics '{}' unknown bone '{}'", pc.name, bn))?,
+            );
+        }
+        physics_chains.push(PhysicsChainData {
+            name: pc.name.clone(),
+            order: 100 + idx as i32,
+            bones: b_idxs,
+            solver: pc.solver,
+            inertia: pc.inertia,
+            stiffness: pc.stiffness,
+            damping: pc.damping,
+            gravity: pc.gravity,
+            wind_x: pc.wind_x,
+            wind_gust: pc.wind_gust,
+            wind_freq: pc.wind_freq,
+            max_angle_deg: pc.max_angle_deg,
+            mix: 1.0,
+            mass: 1.0,
+        });
+    }
+
+    // 6. Animations
+    let mut animations = Vec::new();
+    for da in &spec.anims {
+        let mut clip = AnimationClip::new(&da.name, da.duration, da.looped);
+        for track in &da.keys {
+            match track {
+                DslKeyTrack::Rotate { bone, frames } => {
+                    if let Some(bi) = skel.find_bone(bone) {
+                        clip.add_rotate(bi, frames.clone());
+                    }
+                }
+                DslKeyTrack::Translate { bone, frames } => {
+                    if let Some(bi) = skel.find_bone(bone) {
+                        clip.add_translate(bi, frames.clone());
+                    }
+                }
+                DslKeyTrack::Scale { bone, frames } => {
+                    if let Some(bi) = skel.find_bone(bone) {
+                        clip.add_scale(bi, frames.clone());
+                    }
+                }
+                DslKeyTrack::Shear { bone, frames } => {
+                    if let Some(bi) = skel.find_bone(bone) {
+                        clip.add_shear(bi, frames.clone());
+                    }
+                }
+                DslKeyTrack::BlendShape {
+                    slot,
+                    shape,
+                    frames,
+                } => {
+                    clip.add_blendshape(slot, slot, shape, frames.clone());
+                }
+            }
+        }
+        animations.push(clip);
+    }
+
+    Ok((
+        RigAsset {
+            skeleton: skel,
+            constraints,
+            physics_chains,
+            animations,
+        },
+        atlas,
+    ))
+}
+
+/// Load artwork layers referenced by a `.tendo` DSL file's `source=` (PNG folder or `.psd` file).
+pub fn load_layers_from_source(source: &Path) -> Result<Vec<LayerImage>, String> {
+    if source.is_dir() {
+        load_png_folder(source)
+    } else if source
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
+    {
+        Ok(load_psd(source)?.layers)
+    } else {
+        Err(format!(
+            "unsupported source '{}': expected PNG folder or .psd file",
+            source.display()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::RgbaImage;
+
+    #[test]
+    fn fifteen_line_dsl_compiles_rig_cdt_ik_physics_and_anims() {
+        let script = r#"
+rig mini_knight size=256x256 fps=60
+bone root at 0,-60
+bone torso parent=root at 0,20 len=60 rot=90
+bone arm_u parent=torso at 50,0 len=36 rot=-115
+bone arm_l parent=arm_u at 36,0 len=32 rot=25
+bone hand_ik parent=root at 48,45
+bone cape0 parent=torso at 55,-8 len=30 rot=165
+bone cape1 parent=cape0 at 30,0 len=34 rot=-8
+slot cape bone=cape0 bind=cape0,cape1 skin=dqs spacing=14
+slot body bone=torso bind=torso,arm_u,arm_l skin=dqs spacing=14
+ik sword_arm bones=arm_u,arm_l target=hand_ik bend=+
+physics cape_flow bones=cape0,cape1 solver=verlet gravity=220 wind=-80 gust=35 damping=0.14
+anim idle duration=1.0 loop=true
+  key torso.translate 0.0=(0,0) 0.5=(0,5) 1.0=(0,0) curve=ease
+  key hand_ik.translate 0.0=(0,0) 0.5=(10,12) 1.0=(0,0) curve=snappy
+"#;
+        let spec = parse_dsl(script).expect("parse dsl");
+        assert_eq!(spec.bones.len(), 7);
+        assert_eq!(spec.slots.len(), 2);
+        assert_eq!(spec.iks.len(), 1);
+        assert_eq!(spec.physics.len(), 1);
+        assert_eq!(spec.anims.len(), 1);
+
+        let mut body_img = RgbaImage::new(256, 256);
+        for y in 70..190 {
+            for x in 96..164 {
+                body_img.set_pixel(x, y, [70, 95, 165, 255]);
+            }
+        }
+        let mut cape_img = RgbaImage::new(256, 256);
+        for y in 85..210 {
+            for x in 68..126 {
+                cape_img.set_pixel(x, y, [195, 40, 60, 255]);
+            }
+        }
+        let layers = vec![
+            LayerImage {
+                name: "cape".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: cape_img,
+            },
+            LayerImage {
+                name: "body".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: body_img,
+            },
+        ];
+
+        let (rig, atlas) = compile_dsl(&spec, &layers).expect("compile dsl");
+        assert_eq!(rig.skeleton.bones.len(), 7);
+        assert_eq!(rig.constraints.ik.len(), 1);
+        assert_eq!(rig.physics_chains.len(), 1);
+        assert_eq!(atlas.regions.len(), 2);
+    }
+}

@@ -5,6 +5,7 @@
 pub mod animation;
 pub mod atlas;
 pub mod constraints;
+pub mod dsl;
 pub mod export;
 pub mod image;
 pub mod json;

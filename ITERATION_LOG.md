@@ -81,3 +81,9 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 ## v0.11.0 — High-Craft Anti-Aliased SDF Vector Layer Synthesizer
 - Implemented `src/vector.rs`: `VectorCanvas` with premultiplied float compositing, linear/radial gradient `Brush`, crisp `Stroke` ink outlines, alpha-clipped cel-shading (`ellipse_clipped`), soft Gaussian additive glow (`paint_glow`), tapered capsules, rounded polygons, and Catmull-Rom variable-width ribbons (`tapered_ribbon` / `sample_smooth_ribbon`).
 - Tests: 26/26 passing, 0 warnings, clippy clean.
+
+## v0.12.0 — AI-Native Declarative `.tendo` 2D Rigging & Animation DSL
+- Implemented `src/dsl.rs`:
+  - Concise declarative `.tendo` language supporting `rig`, `bone`, `slot` (auto-CDT + auto-geodesic skinning), `ik`, `fabrik`, `transform`, `physics`, `anim`, and `key` (with `ease`/`snappy`/`stepped`/custom Bézier curves and blendshapes) in ~15 readable lines.
+  - `compile_dsl` compiles AST + layered PNG folder or PSD directly into a ready-to-render/export `(RigAsset, TextureAtlas)`.
+- Tests: 27/27 passing, 0 warnings, clippy clean.
