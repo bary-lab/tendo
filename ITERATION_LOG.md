@@ -30,3 +30,12 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Implemented `src/psd.rs`: lightweight Adobe PSD (`8BPS`) layered parser supporting Raw & PackBits RLE channels, layer bounds, opacity, visibility, and names, plus PSD writer for round-trip verification.
 - Implemented `src/atlas.rs`: MaxRects Best-Short-Side-Fit texture packer with edge-extruded anti-bleed padding gutters and Spine 4.2 `.atlas` text export.
 - Tests: 13/13 passing, 0 warnings, clippy clean.
+
+## v0.5.0 — Marching Squares Contour Extraction, RDP Simplification & Constrained Delaunay Triangulation (CDT)
+- Implemented `src/mesh_gen.rs`:
+  - Alpha mask extraction with anti-clipping dilation (`dilate_px`) so AA silhouettes stay inside the mesh.
+  - Marching Squares closed contour tracing + closed-polygon Ramer-Douglas-Peucker simplification + long-edge subdivision.
+  - Hexagonal interior Steiner point refinement with boundary clearance.
+  - Bowyer-Watson Delaunay triangulation + Sloan constraint edge recovery + exterior pruning + interior Delaunay legalization (`legalize_interior_edges`).
+  - `MeshQuality` diagnostics verifying concave L-shape non-bridging, 0 inverted triangles, 0 missing hull edges, and min-angle > 18° on organic shapes.
+- Tests: 15/15 passing, 0 warnings, clippy clean.

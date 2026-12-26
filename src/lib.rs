@@ -6,5 +6,6 @@ pub mod atlas;
 pub mod constraints;
 pub mod image;
 pub mod math;
+pub mod mesh_gen;
 pub mod psd;
 pub mod skeleton;
