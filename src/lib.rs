@@ -16,3 +16,4 @@ pub mod renderer;
 pub mod skeleton;
 pub mod skinning;
 pub mod spine_io;
+pub mod vector;

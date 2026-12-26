@@ -77,3 +77,7 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Strict `validate_spine_json` round-trip validator verifying topological bone order, weighted vertex packet integrity, weight sum == 1.0, and index bounds.
 - Implemented `src/export.rs`: transparent Sprite Sheet PNG + JSON manifest, 60fps PNG sequence, APNG file export, pure-Rust transparent animated GIF89a (median-cut 255-color quantizer + variable-width LZW), and MP4/WebM export via system `ffmpeg`.
 - Tests: 25/25 passing, 0 warnings, clippy clean.
+
+## v0.11.0 — High-Craft Anti-Aliased SDF Vector Layer Synthesizer
+- Implemented `src/vector.rs`: `VectorCanvas` with premultiplied float compositing, linear/radial gradient `Brush`, crisp `Stroke` ink outlines, alpha-clipped cel-shading (`ellipse_clipped`), soft Gaussian additive glow (`paint_glow`), tapered capsules, rounded polygons, and Catmull-Rom variable-width ribbons (`tapered_ribbon` / `sample_smooth_ribbon`).
+- Tests: 26/26 passing, 0 warnings, clippy clean.
