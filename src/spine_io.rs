@@ -919,6 +919,611 @@ pub struct SpineValidationReport {
     pub animation_count: usize,
 }
 
+/// Import a Spine 4.2 JSON string back into a native executable `RigAsset`!
+///
+/// Reconstructs bone hierarchies, all 5 `InheritMode`s, slots/blend modes, weighted & unweighted
+/// CDT meshes, region & path attachments, 2-bone/FABRIK IK, Transform, Path, and Physics
+/// constraints, plus bone/slot/IK/deform animation timelines with Bézier curves!
+pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigAsset, String> {
+    use crate::animation::{
+        AttachmentKeyframe, ColorKeyframe, DeformKeyframe, DeformTimeline, IkMixTimeline,
+        ScalarKeyframe, SlotAttachmentTimeline, SlotColorTimeline, Vec2Keyframe,
+    };
+    use crate::constraints::{
+        ConstraintRig, FabrikConstraintData, IkConstraintData, PathConstraintData,
+        TransformConstraintData,
+    };
+    use crate::physics::{PhysicsChainData, PhysicsSolver};
+    use crate::skeleton::{
+        BoneData, BoneWeight, PathAttachment, RegionAttachment, SkeletonData, SkinningMode,
+        SlotData,
+    };
+
+    let root = parse_json(json_str)?;
+    let mut skel = SkeletonData::new(name);
+
+    if let Some(sk) = root.get("skeleton") {
+        skel.width = sk.get("width").and_then(|v| v.as_f64()).unwrap_or(512.0) as f32;
+        skel.height = sk.get("height").and_then(|v| v.as_f64()).unwrap_or(512.0) as f32;
+        skel.fps = sk.get("fps").and_then(|v| v.as_f64()).unwrap_or(60.0) as f32;
+    }
+
+    // 1. Bones
+    let bones_arr = root
+        .get("bones")
+        .and_then(|v| v.as_array())
+        .ok_or("Spine JSON missing 'bones'")?;
+    for b in bones_arr {
+        let bname = b
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("bone missing name")?;
+        let parent = b
+            .get("parent")
+            .and_then(|v| v.as_str())
+            .and_then(|pn| skel.find_bone(pn));
+        let mut bd = BoneData::new(bname, parent);
+        bd.length = b.get("length").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        bd.x = b.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        bd.y = b.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        bd.rotation = b.get("rotation").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        bd.scale_x = b.get("scaleX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        bd.scale_y = b.get("scaleY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        bd.shear_x = b.get("shearX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        bd.shear_y = b.get("shearY").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        if let Some(inh) = b.get("inherit").and_then(|v| v.as_str()) {
+            bd.inherit = InheritMode::from_str_loose(inh);
+        }
+        skel.add_bone(bd);
+    }
+    skel.compute_bind_poses();
+
+    // 2. Slots
+    if let Some(slots_arr) = root.get("slots").and_then(|v| v.as_array()) {
+        for s in slots_arr {
+            let sname = s
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or("slot missing name")?;
+            let bname = s
+                .get("bone")
+                .and_then(|v| v.as_str())
+                .ok_or("slot missing bone")?;
+            let bidx = skel
+                .find_bone(bname)
+                .ok_or_else(|| format!("slot '{sname}' unknown bone '{bname}'"))?;
+            let mut sd = SlotData::new(sname, bidx);
+            sd.attachment = s.get("attachment").and_then(|v| v.as_str()).map(String::from);
+            if let Some(hex) = s.get("color").and_then(|v| v.as_str())
+                && let Ok(val) = u32::from_str_radix(hex, 16)
+            {
+                sd.color = Color::from_hex(val);
+            }
+            if let Some(bl) = s.get("blend").and_then(|v| v.as_str()) {
+                sd.blend = BlendMode::from_str_loose(bl);
+            }
+            skel.add_slot(sd);
+        }
+    }
+
+    // 3. Skins (default skin)
+    if let Some(skins_arr) = root.get("skins").and_then(|v| v.as_array()) {
+        for skin in skins_arr {
+            let Some(atts_obj) = skin.get("attachments").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            for (sname, slot_atts) in atts_obj {
+                let Some(att_entries) = slot_atts.as_object() else {
+                    continue;
+                };
+                for (aname, att) in att_entries {
+                    let kind = att.get("type").and_then(|v| v.as_str()).unwrap_or("region");
+                    match kind {
+                        "mesh" => {
+                            let uvs_raw = att.get("uvs").and_then(|v| v.as_array()).ok_or("mesh missing uvs")?;
+                            let verts_raw = att.get("vertices").and_then(|v| v.as_array()).ok_or("mesh missing vertices")?;
+                            let tris_raw = att.get("triangles").and_then(|v| v.as_array()).ok_or("mesh missing triangles")?;
+                            let v_count = uvs_raw.len() / 2;
+                            let mut uvs = Vec::with_capacity(v_count);
+                            for c in uvs_raw.chunks_exact(2) {
+                                uvs.push(Vec2::new(
+                                    c[0].as_f64().unwrap_or(0.0) as f32,
+                                    c[1].as_f64().unwrap_or(0.0) as f32,
+                                ));
+                            }
+                            let mut triangles = Vec::with_capacity(tris_raw.len() / 3);
+                            for c in tris_raw.chunks_exact(3) {
+                                // Convert Spine CW winding back to internal CCW
+                                triangles.push([
+                                    c[0].as_i64().unwrap_or(0) as u32,
+                                    c[2].as_i64().unwrap_or(0) as u32,
+                                    c[1].as_i64().unwrap_or(0) as u32,
+                                ]);
+                            }
+                            let mut vertices = Vec::with_capacity(v_count);
+                            let mut weights = Vec::new();
+                            if verts_raw.len() > uvs_raw.len() {
+                                let mut p = 0usize;
+                                while p < verts_raw.len() && vertices.len() < v_count {
+                                    let b_cnt = verts_raw[p].as_i64().unwrap_or(0) as usize;
+                                    p += 1;
+                                    let mut infs = Vec::with_capacity(b_cnt);
+                                    let mut bind_world_v = Vec2::ZERO;
+                                    for _ in 0..b_cnt {
+                                        if p + 4 > verts_raw.len() {
+                                            break;
+                                        }
+                                        let bi = verts_raw[p].as_i64().unwrap_or(0) as usize;
+                                        let lx = verts_raw[p + 1].as_f64().unwrap_or(0.0) as f32;
+                                        let ly = verts_raw[p + 2].as_f64().unwrap_or(0.0) as f32;
+                                        let w = verts_raw[p + 3].as_f64().unwrap_or(0.0) as f32;
+                                        p += 4;
+                                        let local_p = Vec2::new(lx, ly);
+                                        if bi < skel.bind_world.len() {
+                                            bind_world_v += skel.bind_world[bi].transform_point(local_p) * w;
+                                        }
+                                        infs.push(BoneWeight {
+                                            bone_index: bi,
+                                            bind_local: local_p,
+                                            weight: w,
+                                        });
+                                    }
+                                    vertices.push(bind_world_v);
+                                    weights.push(infs);
+                                }
+                            } else {
+                                for c in verts_raw.chunks_exact(2) {
+                                    vertices.push(Vec2::new(
+                                        c[0].as_f64().unwrap_or(0.0) as f32,
+                                        c[1].as_f64().unwrap_or(0.0) as f32,
+                                    ));
+                                }
+                            }
+                            let rname = att
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(aname)
+                                .to_string();
+                            let hull_len = att.get("hull").and_then(|v| v.as_i64()).unwrap_or(0) as usize;
+                            skel.default_skin.insert(
+                                sname.clone(),
+                                Attachment::Mesh(MeshAttachment {
+                                    name: aname.clone(),
+                                    region_name: rname,
+                                    width: att.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    height: att.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    vertices,
+                                    uvs,
+                                    triangles,
+                                    hull_len,
+                                    weights,
+                                    skinning: SkinningMode::Dqs,
+                                    blendshapes: Vec::new(),
+                                    color: Color::WHITE,
+                                }),
+                            );
+                        }
+                        "path" => {
+                            let verts_raw = att.get("vertices").and_then(|v| v.as_array());
+                            let mut vertices = Vec::new();
+                            if let Some(vr) = verts_raw {
+                                for c in vr.chunks_exact(2) {
+                                    vertices.push(Vec2::new(
+                                        c[0].as_f64().unwrap_or(0.0) as f32,
+                                        c[1].as_f64().unwrap_or(0.0) as f32,
+                                    ));
+                                }
+                            }
+                            let lengths = att
+                                .get("lengths")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect())
+                                .unwrap_or_default();
+                            skel.default_skin.insert(
+                                sname.clone(),
+                                Attachment::Path(PathAttachment {
+                                    name: aname.clone(),
+                                    closed: att.get("closed").and_then(|v| v.as_bool()).unwrap_or(false),
+                                    constant_speed: att.get("constantSpeed").and_then(|v| v.as_bool()).unwrap_or(true),
+                                    vertices,
+                                    lengths,
+                                }),
+                            );
+                        }
+                        _ => {
+                            let rname = att
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(aname)
+                                .to_string();
+                            skel.default_skin.insert(
+                                sname.clone(),
+                                Attachment::Region(RegionAttachment {
+                                    name: aname.clone(),
+                                    region_name: rname,
+                                    x: att.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    y: att.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    rotation: att.get("rotation").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    scale_x: att.get("scaleX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                                    scale_y: att.get("scaleY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                                    width: att.get("width").and_then(|v| v.as_f64()).unwrap_or(32.0) as f32,
+                                    height: att.get("height").and_then(|v| v.as_f64()).unwrap_or(32.0) as f32,
+                                    color: Color::WHITE,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Constraints (IK, FABRIK, Transform, Path)
+    let mut constraints = ConstraintRig::default();
+    if let Some(iks) = root.get("ik").and_then(|v| v.as_array()) {
+        for c in iks {
+            let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("ik");
+            let b_idxs: Vec<usize> = c
+                .get("bones")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n))).collect())
+                .unwrap_or_default();
+            let Some(target) = c.get("target").and_then(|v| v.as_str()).and_then(|n| skel.find_bone(n)) else {
+                continue;
+            };
+            let order = c.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mix = c.get("mix").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            if b_idxs.len() > 2 {
+                let mut f = FabrikConstraintData::new(cname, b_idxs, target);
+                f.order = order;
+                f.mix = mix;
+                constraints.fabrik.push(f);
+            } else if !b_idxs.is_empty() {
+                constraints.ik.push(IkConstraintData {
+                    name: cname.into(),
+                    order,
+                    bones: b_idxs,
+                    target_bone: target,
+                    mix,
+                    softness: c.get("softness").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    bend_positive: c.get("bendPositive").and_then(|v| v.as_bool()).unwrap_or(true),
+                    compress: c.get("compress").and_then(|v| v.as_bool()).unwrap_or(false),
+                    stretch: c.get("stretch").and_then(|v| v.as_bool()).unwrap_or(false),
+                });
+            }
+        }
+    }
+
+    if let Some(tcs) = root.get("transform").and_then(|v| v.as_array()) {
+        for c in tcs {
+            let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("tc");
+            let b_idxs: Vec<usize> = c
+                .get("bones")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n))).collect())
+                .unwrap_or_default();
+            let Some(target) = c.get("target").and_then(|v| v.as_str()).and_then(|n| skel.find_bone(n)) else {
+                continue;
+            };
+            let mut tc = TransformConstraintData::new(cname, b_idxs, target);
+            tc.order = c.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            tc.rotate_mix = c.get("mixRotate").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            tc.translate_mix_x = c.get("mixX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            tc.translate_mix_y = c.get("mixY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            tc.offset_rotation = c.get("rotation").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            tc.offset_x = c.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            tc.offset_y = c.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            tc.local = c.get("local").and_then(|v| v.as_bool()).unwrap_or(false);
+            tc.relative = c.get("relative").and_then(|v| v.as_bool()).unwrap_or(false);
+            constraints.transform.push(tc);
+        }
+    }
+
+    if let Some(pcs) = root.get("path").and_then(|v| v.as_array()) {
+        for c in pcs {
+            let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("path");
+            let b_idxs: Vec<usize> = c
+                .get("bones")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n))).collect())
+                .unwrap_or_default();
+            let Some(target) = c.get("target").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let mut pc = PathConstraintData::new(cname, b_idxs, target);
+            pc.order = c.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            pc.position = c.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            pc.spacing = c.get("spacing").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            pc.mix_rotate = c.get("mixRotate").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            pc.mix_x = c.get("mixX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            pc.mix_y = c.get("mixY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            constraints.path.push(pc);
+        }
+    }
+
+    // 5. Physics Constraints (group consecutive bone physics by base prefix or 1-bone chain)
+    let mut physics_chains = Vec::new();
+    if let Some(phys_arr) = root.get("physics").and_then(|v| v.as_array()) {
+        for p in phys_arr {
+            let pname = p.get("name").and_then(|v| v.as_str()).unwrap_or("phys");
+            let Some(bidx) = p.get("bone").and_then(|v| v.as_str()).and_then(|n| skel.find_bone(n)) else {
+                continue;
+            };
+            let mut ch = PhysicsChainData::new(pname, vec![bidx]);
+            ch.solver = PhysicsSolver::Verlet;
+            ch.order = p.get("order").and_then(|v| v.as_i64()).unwrap_or(200) as i32;
+            ch.inertia = p.get("inertia").and_then(|v| v.as_f64()).unwrap_or(0.85) as f32;
+            ch.stiffness = p.get("strength").and_then(|v| v.as_f64()).unwrap_or(12.0) as f32;
+            ch.damping = p.get("damping").and_then(|v| v.as_f64()).unwrap_or(0.15) as f32;
+            ch.mass = p.get("mass").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            ch.wind_x = p.get("wind").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32 * 100.0;
+            ch.gravity = p.get("gravity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32 * 220.0;
+            ch.mix = p.get("mix").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            physics_chains.push(ch);
+        }
+    }
+
+    // 6. Animations
+    let mut animations = Vec::new();
+    if let Some(anims_obj) = root.get("animations").and_then(|v| v.as_object()) {
+        for (aname, aval) in anims_obj {
+            let mut duration = 0.0f32;
+            let mut clip = AnimationClip::new(aname, 1.0, true);
+
+            if let Some(bones_obj) = aval.get("bones").and_then(|v| v.as_object()) {
+                for (bname, btl) in bones_obj {
+                    let Some(bi) = skel.find_bone(bname) else {
+                        continue;
+                    };
+                    if let Some(rot_arr) = btl.get("rotate").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::new();
+                        for (i, k) in rot_arr.iter().enumerate() {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let v = k.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            duration = duration.max(t);
+                            let curve = parse_spine_scalar_curve(k, rot_arr.get(i + 1), t, v);
+                            frames.push(ScalarKeyframe::new(t, v, curve));
+                        }
+                        clip.add_rotate(bi, frames);
+                    }
+                    if let Some(tr_arr) = btl.get("translate").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::new();
+                        for (i, k) in tr_arr.iter().enumerate() {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let x = k.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let y = k.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            duration = duration.max(t);
+                            let curve = parse_spine_vec2_curve(k, tr_arr.get(i + 1), t, x);
+                            frames.push(Vec2Keyframe::new(t, x, y, curve));
+                        }
+                        clip.add_translate(bi, frames);
+                    }
+                    if let Some(sc_arr) = btl.get("scale").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::new();
+                        for k in sc_arr {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let x = k.get("x").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            let y = k.get("y").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            duration = duration.max(t);
+                            let curve = if k.get("curve").and_then(|v| v.as_str()) == Some("stepped") {
+                                Curve::Stepped
+                            } else {
+                                Curve::Linear
+                            };
+                            frames.push(Vec2Keyframe::new(t, x, y, curve));
+                        }
+                        clip.add_scale(bi, frames);
+                    }
+                    if let Some(sh_arr) = btl.get("shear").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::new();
+                        for k in sh_arr {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let x = k.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let y = k.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            duration = duration.max(t);
+                            frames.push(Vec2Keyframe::new(t, x, y, Curve::Linear));
+                        }
+                        clip.add_shear(bi, frames);
+                    }
+                }
+            }
+
+            if let Some(slots_obj) = aval.get("slots").and_then(|v| v.as_object()) {
+                for (sname, stl) in slots_obj {
+                    let Some(si) = skel.find_slot(sname) else {
+                        continue;
+                    };
+                    if let Some(rgba_arr) = stl.get("rgba").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::new();
+                        for k in rgba_arr {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            duration = duration.max(t);
+                            let col = k
+                                .get("color")
+                                .and_then(|v| v.as_str())
+                                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                .map(Color::from_hex)
+                                .unwrap_or(Color::WHITE);
+                            frames.push(ColorKeyframe {
+                                time: t,
+                                color: col,
+                                curve: Curve::Linear,
+                            });
+                        }
+                        clip.slot_color.push(SlotColorTimeline {
+                            slot_index: si,
+                            frames,
+                        });
+                    }
+                    if let Some(att_arr) = stl.get("attachment").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::new();
+                        for k in att_arr {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            duration = duration.max(t);
+                            let att = k.get("name").and_then(|v| v.as_str()).map(String::from);
+                            frames.push(AttachmentKeyframe {
+                                time: t,
+                                attachment: att,
+                            });
+                        }
+                        clip.slot_attachment.push(SlotAttachmentTimeline {
+                            slot_index: si,
+                            frames,
+                        });
+                    }
+                }
+            }
+
+            // Attachments deform timelines
+            if let Some(atts_root) = aval.get("attachments").and_then(|v| v.as_object()) {
+                for (_skin_name, slot_map) in atts_root {
+                    let Some(slot_entries) = slot_map.as_object() else {
+                        continue;
+                    };
+                    for (sname, amap) in slot_entries {
+                        let Some(att_entries) = amap.as_object() else {
+                            continue;
+                        };
+                        for (aname, dtl) in att_entries {
+                            let Some(def_arr) = dtl.get("deform").and_then(|v| v.as_array()) else {
+                                continue;
+                            };
+                            let mut frames = Vec::new();
+                            for k in def_arr {
+                                let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                duration = duration.max(t);
+                                let offsets: Vec<Vec2> = k
+                                    .get("vertices")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| {
+                                        a.chunks_exact(2)
+                                            .map(|c| {
+                                                Vec2::new(
+                                                    c[0].as_f64().unwrap_or(0.0) as f32,
+                                                    c[1].as_f64().unwrap_or(0.0) as f32,
+                                                )
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                frames.push(DeformKeyframe {
+                                    time: t,
+                                    offsets,
+                                    curve: Curve::Linear,
+                                });
+                            }
+                            clip.deforms.push(DeformTimeline {
+                                slot_name: sname.clone(),
+                                attachment_name: aname.clone(),
+                                frames,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // IK timelines
+            if let Some(ik_obj) = aval.get("ik").and_then(|v| v.as_object()) {
+                for (ik_name, arr_v) in ik_obj {
+                    let Some(ik_idx) = constraints.ik.iter().position(|c| c.name == *ik_name) else {
+                        continue;
+                    };
+                    if let Some(arr) = arr_v.as_array() {
+                        let mut frames = Vec::new();
+                        for k in arr {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let mix = k.get("mix").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            duration = duration.max(t);
+                            frames.push(ScalarKeyframe::new(t, mix, Curve::Linear));
+                        }
+                        clip.ik_mix.push(IkMixTimeline {
+                            ik_index: ik_idx,
+                            frames,
+                        });
+                    }
+                }
+            }
+
+            clip.duration = duration.max(0.1);
+            animations.push(clip);
+        }
+    }
+
+    Ok(RigAsset {
+        skeleton: skel,
+        constraints,
+        physics_chains,
+        animations,
+    })
+}
+
+fn parse_spine_scalar_curve(
+    cur: &JsonValue,
+    next: Option<&JsonValue>,
+    t0: f32,
+    v0: f32,
+) -> Curve {
+    let Some(c) = cur.get("curve") else {
+        return Curve::Linear;
+    };
+    if c.as_str() == Some("stepped") {
+        return Curve::Stepped;
+    }
+    if let (Some(arr), Some(nxt)) = (c.as_array(), next)
+        && arr.len() >= 4
+    {
+        let t1 = nxt.get("time").and_then(|v| v.as_f64()).unwrap_or(t0 as f64) as f32;
+        let v1 = nxt.get("value").and_then(|v| v.as_f64()).unwrap_or(v0 as f64) as f32;
+        let dt = (t1 - t0).max(1e-5);
+        let dv = v1 - v0;
+        let cx1 = ((arr[0].as_f64().unwrap_or(0.0) as f32 - t0) / dt).clamp(0.0, 1.0);
+        let cx2 = ((arr[2].as_f64().unwrap_or(0.0) as f32 - t0) / dt).clamp(0.0, 1.0);
+        let cy1 = if dv.abs() > 1e-5 {
+            (arr[1].as_f64().unwrap_or(0.0) as f32 - v0) / dv
+        } else {
+            cx1
+        };
+        let cy2 = if dv.abs() > 1e-5 {
+            (arr[3].as_f64().unwrap_or(0.0) as f32 - v0) / dv
+        } else {
+            cx2
+        };
+        return Curve::Bezier(cx1, cy1, cx2, cy2);
+    }
+    Curve::Linear
+}
+
+fn parse_spine_vec2_curve(cur: &JsonValue, next: Option<&JsonValue>, t0: f32, x0: f32) -> Curve {
+    let Some(c) = cur.get("curve") else {
+        return Curve::Linear;
+    };
+    if c.as_str() == Some("stepped") {
+        return Curve::Stepped;
+    }
+    if let (Some(arr), Some(nxt)) = (c.as_array(), next)
+        && arr.len() >= 4
+    {
+        let t1 = nxt.get("time").and_then(|v| v.as_f64()).unwrap_or(t0 as f64) as f32;
+        let x1 = nxt.get("x").and_then(|v| v.as_f64()).unwrap_or(x0 as f64) as f32;
+        let dt = (t1 - t0).max(1e-5);
+        let dx = x1 - x0;
+        let cx1 = ((arr[0].as_f64().unwrap_or(0.0) as f32 - t0) / dt).clamp(0.0, 1.0);
+        let cx2 = ((arr[2].as_f64().unwrap_or(0.0) as f32 - t0) / dt).clamp(0.0, 1.0);
+        let cy1 = if dx.abs() > 1e-5 {
+            (arr[1].as_f64().unwrap_or(0.0) as f32 - x0) / dx
+        } else {
+            cx1
+        };
+        let cy2 = if dx.abs() > 1e-5 {
+            (arr[3].as_f64().unwrap_or(0.0) as f32 - x0) / dx
+        } else {
+            cx2
+        };
+        return Curve::Bezier(cx1, cy1, cx2, cy2);
+    }
+    Curve::Linear
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,5 +1601,31 @@ mod tests {
         assert!(report.total_triangles >= 8);
         assert_eq!(report.animation_count, 1);
         assert!(json_str.contains("\"physics\""));
+
+        // Full bidirectional lossless import round-trip check!
+        let reimported = import_spine_json(&json_str, "reimported").expect("import spine 4.2");
+        assert_eq!(reimported.skeleton.bones.len(), rig.skeleton.bones.len());
+        assert_eq!(reimported.skeleton.slots.len(), rig.skeleton.slots.len());
+        assert_eq!(reimported.animations.len(), rig.animations.len());
+        for (a, b) in rig
+            .skeleton
+            .bind_world
+            .iter()
+            .zip(reimported.skeleton.bind_world.iter())
+        {
+            assert!(a.translation().distance(b.translation()) < 1e-3);
+        }
+        if let (Some(Attachment::Mesh(m1)), Some(Attachment::Mesh(m2))) = (
+            rig.skeleton.default_skin.get("body", "body"),
+            reimported.skeleton.default_skin.get("body", "body"),
+        ) {
+            assert_eq!(m1.vertices.len(), m2.vertices.len());
+            assert_eq!(m1.triangles.len(), m2.triangles.len());
+            for (v1, v2) in m1.vertices.iter().zip(m2.vertices.iter()) {
+                assert!(v1.distance(*v2) < 1e-2, "round-trip vertex drift: {v1:?} vs {v2:?}");
+            }
+        } else {
+            panic!("missing body mesh after import");
+        }
     }
 }

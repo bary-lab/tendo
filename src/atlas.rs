@@ -120,6 +120,136 @@ impl TextureAtlas {
         std::fs::write(dir.join(atlas_filename), self.to_spine_atlas_text())
             .map_err(|e| format!("write .atlas failed: {e}"))
     }
+
+    /// Parse a Spine 4.2 `.atlas` text file and load its companion page PNG from `base_dir`.
+    pub fn load_spine_atlas(atlas_path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = atlas_path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read .atlas failed: {e}"))?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        Self::parse_spine_atlas(&text, |page_file| RgbaImage::load_png(base_dir.join(page_file)))
+    }
+
+    /// Parse Spine 4.2 `.atlas` text given a page loader closure.
+    pub fn parse_spine_atlas<F>(text: &str, mut load_page: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Result<RgbaImage, String>,
+    {
+        let mut lines = text.lines().map(str::trim).peekable();
+        // Skip leading blank lines
+        while lines.peek().is_some_and(|l| l.is_empty()) {
+            lines.next();
+        }
+        let page_name = lines
+            .next()
+            .ok_or("empty .atlas file: missing page image name")?
+            .to_string();
+
+        // Parse page header key:val lines
+        while let Some(&l) = lines.peek() {
+            if l.is_empty() {
+                lines.next();
+                break;
+            }
+            if l.contains(':') {
+                lines.next();
+            } else {
+                break;
+            }
+        }
+
+        let image = load_page(&page_name)?;
+        let mut regions = Vec::new();
+        let mut index = HashMap::new();
+
+        while let Some(line) = lines.next() {
+            if line.is_empty() {
+                continue;
+            }
+            let rname = line.to_string();
+            let mut x = 0u32;
+            let mut y = 0u32;
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let mut rotated = false;
+            let mut orig_w = 0u32;
+            let mut orig_h = 0u32;
+            let mut off_x = 0u32;
+            let mut off_y_bot = 0u32;
+            let mut has_offsets = false;
+
+            while let Some(&kv) = lines.peek() {
+                if kv.is_empty() || !kv.contains(':') {
+                    break;
+                }
+                let kv = lines.next().unwrap();
+                if let Some((k, v)) = kv.split_once(':') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    match k {
+                        "bounds" => {
+                            let nums: Vec<u32> = v
+                                .split(',')
+                                .filter_map(|s| s.trim().parse().ok())
+                                .collect();
+                            if nums.len() == 4 {
+                                x = nums[0];
+                                y = nums[1];
+                                w = nums[2];
+                                h = nums[3];
+                            }
+                        }
+                        "offsets" => {
+                            let nums: Vec<u32> = v
+                                .split(',')
+                                .filter_map(|s| s.trim().parse().ok())
+                                .collect();
+                            if nums.len() == 4 {
+                                off_x = nums[0];
+                                off_y_bot = nums[1];
+                                orig_w = nums[2];
+                                orig_h = nums[3];
+                                has_offsets = true;
+                            }
+                        }
+                        "rotate" => {
+                            rotated = v == "90" || v.eq_ignore_ascii_case("true");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if !has_offsets {
+                orig_w = w;
+                orig_h = h;
+            }
+            let off_y = orig_h.saturating_sub(off_y_bot + h);
+            let idx = regions.len();
+            index.insert(rname.clone(), idx);
+            regions.push(AtlasRegion {
+                name: rname,
+                x,
+                y,
+                width: w,
+                height: h,
+                rotated,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                offset_x: off_x,
+                offset_y: off_y,
+                canvas_x: off_x as i32,
+                canvas_y: off_y as i32,
+            });
+        }
+
+        Ok(Self {
+            page_name,
+            image,
+            padding: 2,
+            regions,
+            index,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

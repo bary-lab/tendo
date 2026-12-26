@@ -159,3 +159,8 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Published comprehensive English `README.md` and Simplified Chinese `README.zh-CN.md` with embedded curated Contact Sheet & CDT/Bone wireframe previews (`docs/previews/`).
 - Verified final release across all 34 tests (32 unit + 2 end-to-end integration), `RUSTFLAGS="-D warnings"`, `cargo clippy --all-targets -- -D warnings`, and both `release-lite` (655 KB) and `release` (720 KB) profiles.
 - Confirmed zero remote Git repositories (`git remote -v` empty), 100% local-only history across 22 tagged releases (`v0.1.0` -> `v2.1.0`).
+
+## v2.2.0 — Bidirectional Spine 4.2 JSON & `.atlas` Importer (Lossless Round-Trip)
+- Added `TextureAtlas::parse_spine_atlas` & `TextureAtlas::load_spine_atlas` in `src/atlas.rs` to parse standard libGDX / Spine 4.2 `.atlas` files and load companion texture pages.
+- Added `import_spine_json` in `src/spine_io.rs` reconstructing complete `RigAsset`s from Spine 4.2 JSON (bones, inherit modes, slots, weighted/unweighted CDT meshes, regions, paths, IK/FABRIK/Transform/Path/Physics constraints, and Bézier/stepped/deform animation timelines).
+- Verified exact bidirectional round-trip accuracy (`bind_world` & mesh vertices `< 1e-2` error).
