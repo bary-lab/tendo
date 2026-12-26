@@ -47,3 +47,9 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Bind-space FFD & named `BlendShape` morph target superposition rotating cleanly with bone transforms.
   - `smooth_mesh_weights` utility for `eval --autofix` skinning tear healing.
 - Tests: 18/18 passing, 0 warnings, clippy clean.
+
+## v0.7.0 — Secondary Bone Physics (Verlet & Spine 4.2 Spring-Damper Chains)
+- Implemented `src/physics.rs`:
+  - `PhysicsChainData` & `PhysicsWorld` supporting both `PhysicsSolver::Verlet` (distance-constrained cloth/cape/hair/tentacle chains) and `PhysicsSolver::Spring` (Spine 4.2-compatible damped harmonic springs).
+  - Automatic `<= 1/120s` sub-stepping, inertial root carry, gravity, directional wind + traveling sinusoidal gusts, angular cone limits, and tip trail recording for diagnostic overlays.
+- Tests: 20/20 passing, 0 warnings, clippy clean.
