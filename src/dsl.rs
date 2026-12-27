@@ -1474,9 +1474,15 @@ pub fn load_layers_from_source(source: &Path) -> Result<Vec<LayerImage>, String>
         {
             Err("PSD loading requires the `psd` feature (rebuild without `--features lite`)".into())
         }
+    } else if source
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
+        Ok(crate::svg_io::import_svg_file(source, &crate::svg_io::SvgImportConfig::default())?.layers)
     } else {
         Err(format!(
-            "unsupported source '{}': expected PNG folder or .psd file",
+            "unsupported source '{}': expected PNG folder, .psd, or .svg file",
             source.display()
         ))
     }

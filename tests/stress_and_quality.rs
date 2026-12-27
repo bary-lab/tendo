@@ -671,4 +671,25 @@ fn fuzz_hardening_corrupt_binaries_and_malformed_dsl_never_panic() {
     ] {
         assert!(parse_dsl(bad_dsl).is_err(), "expected Err for malformed DSL: {bad_dsl:?}");
     }
+
+    // 6. Malformed & deeply nested SVG payloads must return Err or safe output, NEVER panic!
+    let svg_cfg = tendo::svg_io::SvgImportConfig {
+        max_size: 64,
+        curve_steps: 6,
+    };
+    let deep_svg = format!(
+        "<svg viewBox='0 0 64 64'>{}<rect width='10' height='10'/>{}</svg>",
+        "<g>".repeat(120),
+        "</g>".repeat(120)
+    );
+    for bad_svg in [
+        "",
+        "<<<>>>",
+        "<svg viewBox='0 0 -10 10'><circle cx='5' cy='5' r='5'/></svg>",
+        "<svg viewBox='0 0 64 64'><path d='M 0 0 C NaN Inf 1 2 3 4 Q Z L'/></svg>",
+        "<svg viewBox='0 0 64 64'><g transform='matrix(1) rotate(x,y,z)'><polygon points='bad'/></g></svg>",
+        &deep_svg,
+    ] {
+        let _ = tendo::svg_io::import_svg_layers(bad_svg, &svg_cfg);
+    }
 }

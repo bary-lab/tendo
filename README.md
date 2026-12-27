@@ -2,9 +2,9 @@
 
 > **English** | [简体中文](./README.zh-CN.md)
 
-**`tendo` v4.4.0** is a pure-Rust, ultra-lightweight (**751 KB lite / 931 KB full**), AI-native headless 2D skeletal rigging, multi-island Constrained Delaunay Triangulation (CDT) mesh skinning, Live2D-class **`WarpDeformer` lattice cage** & 2.5D parameter grid & polygon Clipping mask, pure-Rust WAV audio lip-sync, browser-ready **WASM direct framebuffer API**, IK/physics, and cross-platform **ARM64 NEON + x86_64 SSE2** 5-mode SIMD-accelerated 60fps rendering engine — engineered as a programmable, zero-license-cliff alternative to **Spine 2D Pro ($389+)** and **Live2D Cubism**.
+**`tendo` v4.5.0** is a pure-Rust, ultra-lightweight (**800 KB lite / 980 KB full**), AI-native headless 2D skeletal rigging, multi-island Constrained Delaunay Triangulation (CDT) mesh skinning, pure-Rust **SVG vector layer importer (`tendo import-svg`)**, Live2D-class **`WarpDeformer` lattice cage** & 2.5D parameter grid & polygon Clipping mask, pure-Rust WAV audio lip-sync, browser-ready **WASM direct framebuffer API**, IK/physics, and cross-platform **ARM64 NEON + x86_64 SSE2** 5-mode SIMD-accelerated 60fps rendering engine — engineered as a programmable, zero-license-cliff alternative to **Spine 2D Pro ($389+)** and **Live2D Cubism**.
 
-Feed `tendo` a folder of transparent PNG layers, a layered 8-bit/16-bit Adobe `.psd` file (with blend modes, opacity, visibility & group dividers), a `.wav` voice track (`tendo lipsync`), or procedural Cubic Bézier illustration layers — either **zero-DSL via `tendo auto-rig`**, alongside a concise ~15-line `.tendo` DSL file (with `warp_deformer` & `param_grid`), via its **Slim 5-tool MCP server**, or directly in browser WebAssembly (`WasmSession`) — and it autonomously infers/compiles a hierarchical skeleton, packs a bleed-free texture atlas, extracts multi-island alpha contours, builds curvature-adaptive CDT meshes, solves geodesic heat-diffusion weights, simulates Dual-Quaternion Skinning (DQS) + Live2D `WarpDeformer` bicubic/Bernstein cages & 2.5D bilinear parameter grids (`ParamAngleX/Y`, `ParamBodyAngleX`, `ParamEyeBallX/Y`, `ParamBreath`) + multi-track pose cross-fading (`mix_duration`) & additive layering (`MixBlend::Add`) + IK/FABRIK + native Spine 4.2 `physics` & capsule-collided Verlet/Spring physics + animated stencil Clipping masks + Named Skins + Animation Events + Two-Color Tint, audits defects via `eval --autofix`, and exports **Spine 4.2-compatible JSON & compact binary `.skel` + `.atlas` + PNG** alongside transparent **Sprite Sheets, zero-dep single-file HTML5 Canvas previews with interactive 2.5D parameter sliders, 60fps PNG sequences, APNG, GIF89a, motion-blurred renders, and MP4/WebM**.
+Feed `tendo` a folder of transparent PNG layers, a layered 8-bit/16-bit Adobe `.psd` file (with blend modes, opacity, visibility & group dividers), an **Illustrator/Figma `.svg` vector character (`tendo import-svg --auto-rig`)**, a `.wav` voice track (`tendo lipsync`), or procedural Cubic Bézier illustration layers — either **zero-DSL via `tendo auto-rig`**, alongside a concise ~15-line `.tendo` DSL file (with `warp_deformer` & `param_grid`), via its **Slim 5-tool MCP server**, or directly in browser WebAssembly (`WasmSession`) — and it autonomously infers/compiles a hierarchical skeleton, packs a bleed-free texture atlas, extracts multi-island alpha contours, builds curvature-adaptive CDT meshes, solves geodesic heat-diffusion weights, simulates Dual-Quaternion Skinning (DQS) + Live2D `WarpDeformer` bicubic/Bernstein cages & 2.5D bilinear parameter grids (`ParamAngleX/Y`, `ParamBodyAngleX`, `ParamEyeBallX/Y`, `ParamBreath`) + multi-track pose cross-fading (`mix_duration`) & additive layering (`MixBlend::Add`) + IK/FABRIK + native Spine 4.2 `physics` & capsule-collided Verlet/Spring physics + animated stencil Clipping masks + Named Skins + Animation Events + Two-Color Tint, audits defects via `eval --autofix`, and exports **Spine 4.2-compatible JSON & compact binary `.skel` + `.atlas` + PNG** alongside transparent **Sprite Sheets, zero-CDN single-file interactive HTML5 Live2D/Spine Inspector (2.5D sliders, live Bones/CDT Mesh/WarpDeformer cage toggles, Named Skin selector & Animation Event toast/log), 60fps PNG sequences, APNG, GIF89a, motion-blurred renders, and MP4/WebM**.
 
 ---
 
@@ -31,11 +31,12 @@ Feed `tendo` a folder of transparent PNG layers, a layered 8-bit/16-bit Adobe `.
 
 ## Core Capabilities
 
-- **Tiny Single Binary, Browser-Ready WASM API & Total Zero-Unwrap Hardening**: Pure Rust (`miniz_oxide` is the sole external crate) with **0 production `.unwrap()/.expect()` across 100% of `src/**/*.rs`** (fuzz-hardened against corrupt PSD/PNG/WAV/`.skel` and malformed DSL). Includes zero-dep **`WasmSession`** (`src/wasm_api.rs`, verified on `wasm32-unknown-unknown`) for zero-copy RGBA8 browser framebuffer rendering, live `set_param`, and timeline stepping. Automated CI & Release binaries for **macOS arm64, Linux x86_64, and Windows x86_64**.
-  - **`release-lite` (Pure CPU Core)**: **751 KB** (`<= 795 KB`), **~3.5–5 ms** cold start.
-  - **`release` (Full Stack + WarpDeformer + WASM API + Auto-Rig + WAV Lip-Sync + 2.5D Param Grid + Spine JSON/`.skel` + 8/16-bit PSD CLI + HTML5 Preview + APNG/GIF/MP4 + MCP + Bézier Synth + 3 Showcases)**: **931 KB** (`<= 1.02 MB`), **~4–5 ms** cold start.
-- **Zero-DSL `tendo auto-rig`, Pure-Rust WAV Lip-Sync & 8/16-bit PSD Input**:
-  - **`tendo auto-rig <dir|psd> --out <rig.tendo>`** (and MCP `auto_rig: true`) infers bone hierarchy, CDT mesh slots, secondary physics chains (`hair`/`cape`/`ribbon`/`tail`), and a breathing `idle` starter clip automatically from layer bounds, alpha centroids, overlap adjacency, and semantic names.
+- **Tiny Single Binary, Browser-Ready WASM API & Total Zero-Unwrap Hardening**: Pure Rust (`miniz_oxide` is the sole external crate) with **0 production `.unwrap()/.expect()` across 100% of `src/**/*.rs`** (fuzz-hardened against corrupt PSD/PNG/SVG/WAV/`.skel` and malformed DSL). Includes zero-dep **`WasmSession`** (`src/wasm_api.rs`, verified on `wasm32-unknown-unknown`) for zero-copy RGBA8 browser framebuffer rendering, live `set_param`, and timeline stepping. Automated CI & Release binaries for **macOS arm64, Linux x86_64, and Windows x86_64**.
+  - **`release-lite` (Pure CPU Core)**: **800 KB** (`<= 820 KB`), **~3.5–5 ms** cold start.
+  - **`release` (Full Stack + SVG Importer + WarpDeformer + WASM API + Auto-Rig + WAV Lip-Sync + 2.5D Param Grid + Spine JSON/`.skel` + 8/16-bit PSD CLI + Upgraded HTML5 Inspector + APNG/GIF/MP4 + MCP + Bézier Synth + 3 Showcases)**: **980 KB** (`<= 1.05 MB`), **~4–5 ms** cold start.
+- **Pure-Rust SVG Vector Importer, Zero-DSL `tendo auto-rig`, WAV Lip-Sync & 8/16-bit PSD Input**:
+  - **`tendo import-svg <character.svg> --out <layers_dir> [--size 512] [--auto-rig]`** (`src/svg_io.rs`) parses `<svg viewBox>`, named `<g id="...">` groups, `<path d="M/m/L/l/H/h/V/v/C/c/S/s/Q/q/T/t/Z/z">`, `<rect>`, `<circle>`, `<ellipse>`, `<polygon>`, hex/rgb `fill`/`stroke`/`stroke-width`/`opacity`, and `transform="translate/scale/rotate"` into aligned transparent RGBA PNGs — and optionally chains directly into `auto-rig` for **1-command `.svg` → layered PNGs → CDT rigged `.tendo` + idle animation**!
+  - **`tendo auto-rig <dir|psd|svg> --out <rig.tendo>`** (and MCP `auto_rig: true`) infers bone hierarchy, CDT mesh slots, secondary physics chains (`hair`/`cape`/`ribbon`/`tail`), and a breathing `idle` starter clip automatically from layer bounds, alpha centroids, overlap adjacency, and semantic names.
   - **`tendo lipsync <audio.wav> --out <lipsync.tendo|json>`** decodes 8-bit/16-bit PCM & 32-bit float RIFF/WAVE audio (mono/stereo) with zero extra deps, runs Goertzel 7-formant spectral analysis + RMS/ZCR hysteresis, and generates smooth **A / I / U / E / O / Silence** mouth BlendShape & jaw animation keyframes.
   - Imports transparent PNG folders, **8-bit & 16-bit per channel Adobe PSD (`8BPS`, Raw & PackBits RLE)** with automatic 16->8-bit rounding, per-layer **opacity, visibility, blend mode (`Normal`/`Multiply`/`Screen`/`Overlay`/`Additive`), Unicode `luni` names, and `lsct`/`lsdk` group divider tracking**, or built-in Cubic Bézier vector canvases.
   - Auto-trims and packs via **MaxRects Best-Short-Side-Fit** with extruded edge-bleed padding gutters (`64.7%–82.1%` atlas fill ratio, up to **121×** smaller than raw layered RGBA).
@@ -50,7 +51,7 @@ Feed `tendo` a folder of transparent PNG layers, a layered 8-bit/16-bit Adobe `.
 - **Cross-Platform 5-Mode SIMD Compositor (ARM64 NEON + x86_64 SSE2) & Full-Stack Production Export**:
   - Bidirectional **Spine 4.2 JSON & compact binary `.skel` (`2.6×` smaller)** + `.atlas` + PNG (including Named Skins, Events, Two-Color Tint & Native 14-Field Physics; strictly schema-validated for Godot / Unity / Unreal / PixiJS / Bevy).
   - Multi-core CPU renderer with **ARM64 NEON + x86_64 SSE2 4-lane SIMD** for all 5 premultiplied W3C blend modes (`Normal`, `Additive`, `Multiply`, `Screen`, `Overlay`), analytical scanline span clipping, 2×2 SSAA, and multi-subframe `--motion-blur` hitting **598–1,332 fps** (`512×512` 1×) and **170–398 fps** (`512×512` 2× SSAA) on Apple M1!
-  - Exports transparent **Sprite Sheets + JSON**, **zero-dep single-file interactive HTML5 Canvas previews (`--formats html`)** with play/pause, timeline scrubber, FPS toggle, background switcher, zoom, and live **2.5D parameter sliders**, **60fps PNG sequences**, **APNG**, **Transparent GIF89a**, and **MP4 / WebM** (via `ffmpeg`).
+  - Exports transparent **Sprite Sheets + JSON**, **zero-CDN single-file interactive HTML5 Live2D/Spine Inspector (`--formats html`)** with play/pause, timeline scrubber, FPS toggle, background switcher, zoom, live **Skeleton Bone + CDT Mesh Wireframe + WarpDeformer Cage vector overlays**, **Named Skin selector**, **2.5D parameter sliders**, and **Animation Event firing toast & log**, **60fps PNG sequences**, **APNG**, **Transparent GIF89a**, and **MP4 / WebM** (via `ffmpeg`).
 - **AI-Native Closed Loop**:
   - Declarative **`.tendo` DSL v3** (~15 lines define skeleton, CDT slots, `clipping` masks, IK/FABRIK/Path, `physics` + `capsule` colliders, `blendshape`s & Bézier animations).
   - **`eval --autofix`** QA auditor & self-healer + **Slim 5-Tool MCP Server (`tendo mcp`)**.
@@ -61,10 +62,10 @@ Feed `tendo` a folder of transparent PNG layers, a layered 8-bit/16-bit Adobe `.
 
 ### Build
 ```bash
-# Full binary (931 KB stripped: Auto-Rig, WAV Lip-Sync, 2.5D Param Grid, Spine JSON/.skel, 8/16-bit PSD, HTML5 preview, APNG, GIF, MP4, MCP, Bézier synth & showcases)
+# Full binary (980 KB stripped: SVG Importer, Auto-Rig, WAV Lip-Sync, WarpDeformer, 2.5D Param Grid, WASM API, Spine JSON/.skel, 8/16-bit PSD, Upgraded HTML5 Inspector, APNG, GIF, MP4, MCP, Bézier synth & showcases)
 cargo build --release
 
-# Ultra-compact pure-CPU lite binary (751 KB stripped)
+# Ultra-compact pure-CPU lite binary (800 KB stripped)
 cargo build --profile release-lite --no-default-features --features lite
 ```
 
@@ -79,7 +80,10 @@ cargo build --profile release-lite --no-default-features --features lite
 
 ### Auto-Rig, Build, Inspect & Render External Spine 4.2 Assets
 ```bash
-# Zero-DSL automatic rigging from a layered PSD or PNG folder (infers bones, physics & idle animation!)
+# Single-command Illustrator/Figma .svg -> layered RGBA PNGs -> CDT rigged .tendo + breathing idle!
+./target/release/tendo import-svg character.svg --out ./svg_layers --size 512 --auto-rig
+
+# Zero-DSL automatic rigging from a layered PSD, SVG, or PNG folder (infers bones, physics & idle animation!)
 ./target/release/tendo auto-rig character.psd --out ./character.tendo --name hero
 
 # Pure-Rust WAV audio -> A/I/U/E/O lip-sync keyframes (.tendo DSL or .json)

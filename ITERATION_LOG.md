@@ -340,3 +340,17 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - **Verified Footprint & Tests**:
   - `release-lite`: **751 KB** (`769,328 B`, `<= 795 KB`), `release` (full): **931 KB** (`953,792 B`, `<= 1.02 MB`).
   - **72/72 full tests** (59 unit + 4 E2E integration + 9 stress/fuzz) & **58/58 lite tests**, `wasm32` build & check clean, 0 clippy warnings across `full` & `lite`.
+
+## v4.5.0 — Pure-Rust SVG Vector Layer Importer & Full Interactive Live2D/Spine HTML5 Inspector
+- **Pure-Rust Zero-New-Dep SVG Vector Layer Importer (`src/svg_io.rs`, `src/lib.rs`, `src/dsl.rs`, `src/main.rs`)**:
+  - Implemented zero-panic XML DOM & SVG rasterizer backed by `tendo`'s anti-aliased cubic Bézier & multi-contour even-odd SDF `VectorCanvas` (promoted to always-compiled in `lite` & `full`).
+  - Supports `<svg viewBox=...>`, top-level named `<g id="...">` groups (each becoming an aligned transparent RGBA layer, skipping `display="none"`/`visibility="hidden"` & non-drawing `<defs>`), nested group style/transform inheritance, `<path d="M/m/L/l/H/h/V/v/C/c/S/s/Q/q/T/t/Z/z">`, `<rect>` (incl. rounded `rx`/`ry`), `<circle>`, `<ellipse>`, `<polygon>`, `<polyline>`, `<line>`, hex/rgb/rgba/named `fill`, `stroke`, `stroke-width`, `opacity`, inline `style="..."`, and chained `transform="translate/scale/rotate/skew/matrix"`.
+  - Exposed library API `import_svg_layers` / `import_svg_file` / `export_svg_layers_to_dir`, native `.svg` loading in `dsl::load_layers_from_source`, and CLI `tendo import-svg <character.svg> --out <layers_dir> [--size 512] [--auto-rig]` enabling **1-command `.svg` → layered PNGs → CDT rigged `.tendo` + idle animation**.
+  - Verified with unit, E2E (`svg_import_auto_rig_and_upgraded_html5_inspector_end_to_end`), and corrupt/deeply-nested SVG zero-panic fuzz tests (`svg_corrupt_and_malformed_inputs_never_panic` + `stress_and_quality.rs`).
+- **Upgraded Interactive HTML5 Live2D/Spine Inspector (`src/export.rs`, `src/main.rs`, `src/mcp.rs`)**:
+  - Upgraded `generate_html_preview_with_params` and added `extract_html_frame_overlay`, `extract_html_anim_events`, and `build_html_inspector_bundle` wired across `tendo build --formats html`, `tendo render-spine --formats html`, and MCP `tendo_export_assets`.
+  - Embeds live zoom-scaled Canvas 2D **Skeleton Bone + CDT Mesh Wireframe + `WarpDeformer` Cage overlay toggles**, **Named Skin selector**, and **Animation Event firing floating toast + clickable Event Log**, alongside existing 2.5D parameter sliders — 100% zero-CDN single-file offline HTML5.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **800 KB** (`819,232 B`, `<= 820 KB`), `release` (full): **980 KB** (`1,003,680 B`, `<= 1.05 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **76/76 full tests** (62 unit + 5 E2E integration + 9 stress/fuzz) & **62/62 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings across `full` & `lite`.

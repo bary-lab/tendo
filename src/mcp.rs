@@ -17,8 +17,8 @@ use crate::autorig::infer_auto_rig_from_path;
 use crate::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use crate::eval::{evaluate_and_autofix, evaluate_rig};
 use crate::export::{
-    export_apng_file, export_gif_file, export_html_preview, export_sprite_sheet,
-    export_video_ffmpeg,
+    build_html_inspector_bundle, export_apng_file, export_gif_file,
+    export_html_preview_with_params, export_sprite_sheet, export_video_ffmpeg,
 };
 use crate::json::{JsonValue, parse_json};
 use crate::lipsync::{LipSyncConfig, generate_lipsync_clip};
@@ -382,11 +382,14 @@ impl McpServer {
             }
             if want("html") {
                 let p = out_p.join(format!("{}_{}_preview.html", rig.skeleton.name, clip.name));
-                export_html_preview(
-                    &frames,
+                let (all_frames, panel) =
+                    build_html_inspector_bundle(rig, atlas, anim_idx, &cfg, fps as f32, 1)?;
+                export_html_preview_with_params(
+                    &all_frames,
                     8,
                     fps as f32,
                     &format!("{} | {}", rig.skeleton.name, clip.name),
+                    Some(&panel),
                     &p,
                 )?;
                 written.push(p.display().to_string());

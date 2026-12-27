@@ -1,6 +1,6 @@
 [package]
 name = "tendo"
-version = "4.4.0"
+version = "4.5.0"
 edition = "2024"
 rust-version = "1.87"
 description = "Pure-Rust AI-native headless 2D skeletal mesh deformation, rigging & animation engine (Spine 4.2 compatible)"

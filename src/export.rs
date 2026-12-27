@@ -6,6 +6,7 @@
 //! - Pure-Rust transparent animated GIF89a (median-cut 255-color quantizer + LZW)
 //! - MP4 / WebM video via system `ffmpeg` (auto-detected)
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(feature = "mp4")]
 use std::io::Write;
@@ -13,10 +14,16 @@ use std::path::Path;
 #[cfg(feature = "mp4")]
 use std::process::{Command, Stdio};
 
+use crate::animation::{AnimationClip, AnimationState, RigAsset, TrackEntry};
+use crate::atlas::TextureAtlas;
 #[cfg(feature = "apng")]
 use crate::image::encode_apng;
 use crate::image::RgbaImage;
 use crate::json::JsonValue;
+use crate::math::Vec2;
+use crate::renderer::{RenderConfig, render_motion_blur_sequence_parallel, render_sequence_parallel};
+use crate::skeleton::{Attachment, SkeletonData, SkeletonPose};
+use crate::skinning::deform_mesh_vertices;
 
 /// Export rendered frames as a tight transparent Sprite Sheet PNG + JSON frame manifest.
 pub fn export_sprite_sheet(
@@ -153,13 +160,368 @@ pub struct HtmlParamSlider1D {
     pub steps: usize,
 }
 
-/// Optional 2.5D Live2D-style interactive parameter panel bundled into an HTML5 preview.
+/// Deformed `WarpDeformer` lattice cage overlay for a single HTML5 preview frame.
+#[derive(Debug, Clone)]
+pub struct HtmlWarpCageOverlay {
+    pub name: String,
+    pub cols: usize,
+    pub rows: usize,
+    /// Deformed control-point positions in frame pixel coordinates (row-major `cols * rows`).
+    pub pts: Vec<[f32; 2]>,
+}
+
+/// Per-frame Skeleton Bone + CDT Mesh Wireframe + WarpDeformer Cage overlay data.
+#[derive(Debug, Clone, Default)]
+pub struct HtmlFrameOverlay {
+    /// Bone segments `[x0, y0, x1, y1]` in frame pixel coordinates.
+    pub bones: Vec<[f32; 4]>,
+    /// Deduplicated CDT mesh wireframe edges `[x0, y0, x1, y1]` in frame pixel coordinates.
+    pub mesh_edges: Vec<[f32; 4]>,
+    /// Active `WarpDeformer` lattice cages in frame pixel coordinates.
+    pub warp_cages: Vec<HtmlWarpCageOverlay>,
+}
+
+/// Named Skin track descriptor embedded in the HTML5 Canvas inspector.
+#[derive(Debug, Clone)]
+pub struct HtmlSkinTrack {
+    pub name: String,
+    /// Starting frame index in the packed sprite sheet for this skin's animation track.
+    pub frame_offset: usize,
+    /// Number of frames in this skin's animation track.
+    pub frame_count: usize,
+}
+
+/// Timed Animation Event descriptor that fires a floating toast + event log entry in HTML5.
+#[derive(Debug, Clone)]
+pub struct HtmlAnimEvent {
+    /// Frame index (`0..anim_frame_count`) where the event triggers.
+    pub frame: usize,
+    /// Event timestamp in seconds.
+    pub time: f32,
+    pub name: String,
+    pub detail: String,
+}
+
+/// Optional 2.5D Live2D/Spine interactive inspector bundle embedded into an HTML5 preview.
 #[derive(Debug, Clone, Default)]
 pub struct HtmlParamPanel {
     /// Number of leading frames that belong to the animation timeline (`0..anim_frame_count`).
     pub anim_frame_count: usize,
     pub grid_2d: Option<HtmlParamGrid2D>,
     pub sliders_1d: Vec<HtmlParamSlider1D>,
+    /// Optional per-frame Skeleton Bone + CDT Mesh Wireframe + WarpDeformer Cage overlays.
+    pub overlays: Vec<HtmlFrameOverlay>,
+    /// Optional Named Skin selector tracks (`default` + custom skins).
+    pub skins: Vec<HtmlSkinTrack>,
+    /// Optional timed Animation Events that fire floating toasts + live event log entries.
+    pub events: Vec<HtmlAnimEvent>,
+}
+
+#[inline]
+fn round1(v: f32) -> f32 {
+    (v * 10.0).round() * 0.1
+}
+
+/// Extract per-frame Skeleton Bone, CDT Mesh Wireframe, and WarpDeformer Cage overlays
+/// projected into frame pixel coordinates matching `RenderConfig`.
+pub fn extract_html_frame_overlay(
+    skel: &SkeletonData,
+    pose: &SkeletonPose,
+    cfg: &RenderConfig,
+) -> HtmlFrameOverlay {
+    let hw = cfg.width as f32 * 0.5;
+    let hh = cfg.height as f32 * 0.5;
+    let to_px = |p: Vec2| -> [f32; 2] {
+        [
+            round1(hw + (p.x - cfg.camera_center.x) * cfg.zoom),
+            round1(hh - (p.y - cfg.camera_center.y) * cfg.zoom),
+        ]
+    };
+
+    // 1. Bones
+    let mut bones = Vec::with_capacity(skel.bones.len());
+    for (bi, bdata) in skel.bones.iter().enumerate() {
+        let Some(bpose) = pose.bones.get(bi) else {
+            continue;
+        };
+        let wmat = bpose.world;
+        let p0 = to_px(Vec2::new(wmat.tx, wmat.ty));
+        let tip_world = if bdata.length > 0.5 {
+            wmat.transform_point(Vec2::new(bdata.length, 0.0))
+        } else {
+            Vec2::new(wmat.tx, wmat.ty)
+        };
+        let p1 = to_px(tip_world);
+        bones.push([p0[0], p0[1], p1[0], p1[1]]);
+    }
+
+    // 2. Deduplicated CDT Mesh Wireframe edges
+    let mut mesh_edges = Vec::new();
+    for (si, slot) in skel.slots.iter().enumerate() {
+        let Some(spose) = pose.slots.get(si) else {
+            continue;
+        };
+        let Some(att_name) = spose.attachment.as_deref() else {
+            continue;
+        };
+        let Some(Attachment::Mesh(mesh)) =
+            skel.get_attachment(pose.active_skin.as_deref(), &slot.name, att_name)
+        else {
+            continue;
+        };
+        let deformed = deform_mesh_vertices(skel, pose, &slot.name, slot.bone_index, mesh);
+        let mut seen = HashSet::with_capacity(mesh.triangles.len() * 2);
+        for &[a, b, c] in &mesh.triangles {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                if seen.insert(key)
+                    && let (Some(&va), Some(&vb)) = (deformed.get(u as usize), deformed.get(v as usize))
+                {
+                    let pa = to_px(va);
+                    let pb = to_px(vb);
+                    mesh_edges.push([pa[0], pa[1], pb[0], pb[1]]);
+                }
+            }
+        }
+    }
+
+    // 3. WarpDeformer lattice cages
+    let mut warp_cages = Vec::with_capacity(skel.warp_deformers.len());
+    for wd in &skel.warp_deformers {
+        let dyn_off = pose.warp_offsets.get(&wd.name);
+        let mut pts = Vec::with_capacity(wd.cols * wd.rows);
+        for r in 0..wd.rows {
+            for c in 0..wd.cols {
+                let idx = r * wd.cols + c;
+                let mut wp = wd.rest_control_point(c, r);
+                if let Some(&ro) = wd.rest_offsets.get(idx) {
+                    wp += ro;
+                }
+                if let Some(d) = dyn_off.and_then(|v| v.get(idx)) {
+                    wp += *d;
+                }
+                pts.push(to_px(wp));
+            }
+        }
+        warp_cages.push(HtmlWarpCageOverlay {
+            name: wd.name.clone(),
+            cols: wd.cols,
+            rows: wd.rows,
+            pts,
+        });
+    }
+
+    HtmlFrameOverlay {
+        bones,
+        mesh_edges,
+        warp_cages,
+    }
+}
+
+/// Extract timed Animation Events mapped to frame indices for the HTML5 inspector toast & log.
+pub fn extract_html_anim_events(clip: &AnimationClip, anim_frame_count: usize) -> Vec<HtmlAnimEvent> {
+    if anim_frame_count == 0 || clip.events.is_empty() {
+        return Vec::new();
+    }
+    let dur = clip.duration.max(1e-4);
+    let max_idx = anim_frame_count.saturating_sub(1);
+    let mut out: Vec<HtmlAnimEvent> = clip
+        .events
+        .iter()
+        .map(|ev| {
+            let t_norm = (ev.time / dur).clamp(0.0, 1.0);
+            let frame = ((t_norm * max_idx as f32).round() as usize).min(max_idx);
+            let mut parts = Vec::new();
+            if !ev.string_value.is_empty() {
+                parts.push(ev.string_value.clone());
+            }
+            if ev.int_value != 0 {
+                parts.push(format!("int={}", ev.int_value));
+            }
+            if ev.float_value.abs() > 1e-4 {
+                parts.push(format!("float={:.2}", ev.float_value));
+            }
+            HtmlAnimEvent {
+                frame,
+                time: ev.time,
+                name: ev.name.clone(),
+                detail: parts.join(" · "),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.frame.cmp(&b.frame).then_with(|| a.time.total_cmp(&b.time)));
+    out
+}
+
+/// Build a full interactive HTML5 Live2D/Spine inspector frame bundle from a `RigAsset`:
+/// includes main animation frames, per-frame Bones/Mesh/Warp overlays, Named Skin tracks,
+/// 2.5D ParamRig grid/slider poses, and timed Animation Events.
+pub fn build_html_inspector_bundle(
+    rig: &RigAsset,
+    atlas: &TextureAtlas,
+    anim_idx: usize,
+    cfg: &RenderConfig,
+    fps: f32,
+    motion_blur: usize,
+) -> Result<(Vec<RgbaImage>, HtmlParamPanel), String> {
+    let clip = rig
+        .animations
+        .get(anim_idx)
+        .ok_or("animation index out of range for HTML5 inspector")?;
+    let n_frames = ((clip.duration * fps.max(1.0)).round() as usize).clamp(4, 300);
+
+    let mut st = AnimationState::default();
+    st.set_track(TrackEntry::new(0, anim_idx));
+    let (base_poses, _) = rig.bake_sequence(&st, clip.duration, n_frames, 2, false);
+    let base_frames = if motion_blur > 1 {
+        render_motion_blur_sequence_parallel(rig, &st, atlas, clip.duration, n_frames, motion_blur, cfg)
+    } else {
+        render_sequence_parallel(
+            &rig.skeleton,
+            &base_poses,
+            atlas,
+            cfg,
+            Some(&rig.constraints),
+            None,
+            None,
+        )
+    };
+
+    let mut all_frames = base_frames;
+    let mut overlays: Vec<HtmlFrameOverlay> = base_poses
+        .iter()
+        .map(|p| extract_html_frame_overlay(&rig.skeleton, p, cfg))
+        .collect();
+
+    // Named Skins (render each extra named skin track if skeleton defines named skins)
+    let mut skins = Vec::new();
+    if !rig.skeleton.skins.is_empty() {
+        skins.push(HtmlSkinTrack {
+            name: "default".into(),
+            frame_offset: 0,
+            frame_count: n_frames,
+        });
+        let mut skin_names: Vec<String> = rig.skeleton.skins.iter().map(|s| s.name.clone()).collect();
+        skin_names.sort();
+        for sname in skin_names {
+            let off = all_frames.len();
+            let skin_poses: Vec<SkeletonPose> = base_poses
+                .iter()
+                .map(|p| {
+                    let mut sp = p.clone();
+                    sp.active_skin = Some(sname.clone());
+                    sp
+                })
+                .collect();
+            let sframes = render_sequence_parallel(
+                &rig.skeleton,
+                &skin_poses,
+                atlas,
+                cfg,
+                Some(&rig.constraints),
+                None,
+                None,
+            );
+            for sp in &skin_poses {
+                overlays.push(extract_html_frame_overlay(&rig.skeleton, sp, cfg));
+            }
+            all_frames.extend(sframes);
+            skins.push(HtmlSkinTrack {
+                name: sname,
+                frame_offset: off,
+                frame_count: n_frames,
+            });
+        }
+    }
+
+    // 2.5D ParamRig sliders / 2D parameter grid
+    let mut panel = HtmlParamPanel {
+        anim_frame_count: n_frames,
+        grid_2d: None,
+        sliders_1d: Vec::new(),
+        overlays,
+        skins,
+        events: extract_html_anim_events(clip, n_frames),
+    };
+
+    if !rig.skeleton.param_rig.is_empty() {
+        let mut sample_poses = Vec::new();
+        for grid in &rig.skeleton.param_rig.grids {
+            if let Some(py) = &grid.param_y
+                && panel.grid_2d.is_none()
+            {
+                let sx = 3usize;
+                let sy = 3usize;
+                let off = all_frames.len() + sample_poses.len();
+                for iy in 0..sy {
+                    let vy = py.min + (py.max - py.min) * (iy as f32 / (sy - 1) as f32);
+                    for ix in 0..sx {
+                        let vx = grid.param_x.min
+                            + (grid.param_x.max - grid.param_x.min)
+                                * (ix as f32 / (sx - 1) as f32);
+                        let mut p = SkeletonPose::from_data(&rig.skeleton);
+                        let vals = HashMap::from([
+                            (grid.param_x.name.clone(), vx),
+                            (py.name.clone(), vy),
+                        ]);
+                        rig.evaluate_params(&mut p, &vals);
+                        sample_poses.push(p);
+                    }
+                }
+                panel.grid_2d = Some(HtmlParamGrid2D {
+                    name_x: grid.param_x.name.clone(),
+                    min_x: grid.param_x.min,
+                    max_x: grid.param_x.max,
+                    default_x: grid.param_x.default,
+                    steps_x: sx,
+                    name_y: py.name.clone(),
+                    min_y: py.min,
+                    max_y: py.max,
+                    default_y: py.default,
+                    steps_y: sy,
+                    frame_offset: off,
+                });
+            } else if grid.param_y.is_none() {
+                let steps = 5usize;
+                let off = all_frames.len() + sample_poses.len();
+                for i in 0..steps {
+                    let vx = grid.param_x.min
+                        + (grid.param_x.max - grid.param_x.min) * (i as f32 / (steps - 1) as f32);
+                    let mut p = SkeletonPose::from_data(&rig.skeleton);
+                    let vals = HashMap::from([(grid.param_x.name.clone(), vx)]);
+                    rig.evaluate_params(&mut p, &vals);
+                    sample_poses.push(p);
+                }
+                panel.sliders_1d.push(HtmlParamSlider1D {
+                    name: grid.param_x.name.clone(),
+                    min: grid.param_x.min,
+                    max: grid.param_x.max,
+                    default: grid.param_x.default,
+                    frame_offset: off,
+                    steps,
+                });
+            }
+        }
+        if !sample_poses.is_empty() {
+            let pframes = render_sequence_parallel(
+                &rig.skeleton,
+                &sample_poses,
+                atlas,
+                cfg,
+                Some(&rig.constraints),
+                None,
+                None,
+            );
+            for sp in &sample_poses {
+                panel
+                    .overlays
+                    .push(extract_html_frame_overlay(&rig.skeleton, sp, cfg));
+            }
+            all_frames.extend(pframes);
+        }
+    }
+
+    Ok((all_frames, panel))
 }
 
 /// Generate a self-contained single-file HTML5 Canvas animation preview embedding the packed
@@ -175,7 +537,8 @@ pub fn generate_html_preview(
 }
 
 /// Generate a self-contained single-file HTML5 Canvas preview with optional interactive
-/// Live2D-style 2.5D parameter sliders (`ParamAngleX`, `ParamAngleY`, `ParamBreath`, etc.).
+/// Live2D-style 2.5D parameter sliders, Skeleton Bone + CDT Mesh + WarpDeformer Cage overlays,
+/// Named Skin selector, and Animation Event firing toast & log (100% zero-CDN offline HTML5).
 pub fn generate_html_preview_with_params(
     frames: &[RgbaImage],
     cols: usize,
@@ -216,10 +579,18 @@ pub fn generate_html_preview_with_params(
     }
 
     let anim_count = params
-        .map(|p| p.anim_frame_count.clamp(1, frames.len()))
+        .map(|p| {
+            if p.anim_frame_count == 0 {
+                frames.len()
+            } else {
+                p.anim_frame_count.clamp(1, frames.len())
+            }
+        })
         .unwrap_or(frames.len());
 
-    let params_json = if let Some(panel) = params {
+    let params_json = if let Some(panel) = params
+        && (panel.grid_2d.is_some() || !panel.sliders_1d.is_empty())
+    {
         let g2 = match &panel.grid_2d {
             Some(g) => JsonValue::obj(vec![
                 ("nx", JsonValue::String(g.name_x.clone())),
@@ -255,6 +626,95 @@ pub fn generate_html_preview_with_params(
         JsonValue::Null
     };
 
+    let overlays_json = if let Some(panel) = params
+        && !panel.overlays.is_empty()
+    {
+        let arr: Vec<JsonValue> = panel
+            .overlays
+            .iter()
+            .map(|ov| {
+                let mut bflat = Vec::with_capacity(ov.bones.len() * 4);
+                for seg in &ov.bones {
+                    for &v in seg {
+                        bflat.push(JsonValue::num(v));
+                    }
+                }
+                let mut mflat = Vec::with_capacity(ov.mesh_edges.len() * 4);
+                for seg in &ov.mesh_edges {
+                    for &v in seg {
+                        mflat.push(JsonValue::num(v));
+                    }
+                }
+                let cages: Vec<JsonValue> = ov
+                    .warp_cages
+                    .iter()
+                    .map(|w| {
+                        let mut pflat = Vec::with_capacity(w.pts.len() * 2);
+                        for pt in &w.pts {
+                            pflat.push(JsonValue::num(pt[0]));
+                            pflat.push(JsonValue::num(pt[1]));
+                        }
+                        JsonValue::obj(vec![
+                            ("n", JsonValue::String(w.name.clone())),
+                            ("c", JsonValue::int(w.cols as i64)),
+                            ("r", JsonValue::int(w.rows as i64)),
+                            ("p", JsonValue::Array(pflat)),
+                        ])
+                    })
+                    .collect();
+                JsonValue::obj(vec![
+                    ("b", JsonValue::Array(bflat)),
+                    ("m", JsonValue::Array(mflat)),
+                    ("w", JsonValue::Array(cages)),
+                ])
+            })
+            .collect();
+        JsonValue::Array(arr)
+    } else {
+        JsonValue::Null
+    };
+
+    let skins_json = if let Some(panel) = params
+        && !panel.skins.is_empty()
+    {
+        JsonValue::Array(
+            panel
+                .skins
+                .iter()
+                .map(|sk| {
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::String(sk.name.clone())),
+                        ("off", JsonValue::int(sk.frame_offset as i64)),
+                        ("cnt", JsonValue::int(sk.frame_count as i64)),
+                    ])
+                })
+                .collect(),
+        )
+    } else {
+        JsonValue::Null
+    };
+
+    let events_json = if let Some(panel) = params
+        && !panel.events.is_empty()
+    {
+        JsonValue::Array(
+            panel
+                .events
+                .iter()
+                .map(|ev| {
+                    JsonValue::obj(vec![
+                        ("f", JsonValue::int(ev.frame as i64)),
+                        ("t", JsonValue::num(ev.time)),
+                        ("name", JsonValue::String(ev.name.clone())),
+                        ("detail", JsonValue::String(ev.detail.clone())),
+                    ])
+                })
+                .collect(),
+        )
+    } else {
+        JsonValue::Null
+    };
+
     let png_b64 = base64_encode(&sheet.encode_png());
     let meta_json = JsonValue::obj(vec![
         ("title", JsonValue::String(title.to_string())),
@@ -266,6 +726,9 @@ pub fn generate_html_preview_with_params(
         ("sheetHeight", JsonValue::int(sh as i64)),
         ("frames", JsonValue::Array(meta_frames)),
         ("params", params_json),
+        ("overlays", overlays_json),
+        ("skins", skins_json),
+        ("events", events_json),
     ])
     .to_json_string(false);
 
@@ -284,19 +747,27 @@ pub fn generate_html_preview_with_params(
 body{{background:#0f1219;color:#e4ebf7;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;min-height:100vh}}
 header{{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:#171c28;border-bottom:1px solid #283146;gap:12px;flex-wrap:wrap}}
 header h1{{font-size:15px;font-weight:600;letter-spacing:.3px}}
+.hdr-right{{display:flex;align-items:center;gap:12px;flex-wrap:wrap}}
 .badge{{font-size:12px;color:#8fa6cc;font-family:ui-monospace,SFMono-Regular,monospace}}
+select{{background:#232b3e;color:#e4ebf7;border:1px solid #35425e;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer}}
 main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:24px;gap:20px;flex-wrap:wrap}}
 .stage{{position:relative;border-radius:10px;overflow:hidden;box-shadow:0 14px 40px rgba(0,0,0,.45);border:1px solid #2a344a}}
 .stage.bg-checker{{background-color:#262c3a;background-image:linear-gradient(45deg,#333b4e 25%,transparent 25%),linear-gradient(-45deg,#333b4e 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#333b4e 75%),linear-gradient(-45deg,transparent 75%,#333b4e 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}}
 .stage.bg-dark{{background:#121620}}
 .stage.bg-light{{background:#f0f3f8}}
 canvas{{display:block;image-rendering:auto}}
-.param-panel{{display:none;flex-direction:column;gap:10px;background:#171c28;border:1px solid #283146;border-radius:10px;padding:14px 16px;min-width:240px}}
-.param-panel.visible{{display:flex}}
-.param-panel h2{{font-size:12px;color:#9bb3d9;text-transform:uppercase;letter-spacing:.7px;display:flex;justify-content:space-between;align-items:center}}
+.evt-toast{{position:absolute;top:10px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(20,27,42,.92);color:#ffd479;border:1px solid #f59e0b;border-radius:999px;padding:4px 12px;font-size:12px;font-family:ui-monospace,SFMono-Regular,monospace;pointer-events:none;opacity:0;transition:opacity .18s,transform .18s;white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,.4)}}
+.evt-toast.show{{opacity:1;transform:translateX(-50%) translateY(0)}}
+.inspector-col{{display:flex;flex-direction:column;gap:14px}}
+.param-panel,.evt-panel{{display:none;flex-direction:column;gap:10px;background:#171c28;border:1px solid #283146;border-radius:10px;padding:14px 16px;min-width:250px;max-width:300px}}
+.param-panel.visible,.evt-panel.visible{{display:flex}}
+.param-panel h2,.evt-panel h2{{font-size:12px;color:#9bb3d9;text-transform:uppercase;letter-spacing:.7px;display:flex;justify-content:space-between;align-items:center}}
 .param-row{{display:flex;flex-direction:column;gap:4px}}
 .param-row label{{font-size:12px;display:flex;justify-content:space-between;font-family:ui-monospace,SFMono-Regular,monospace;color:#cddcf5}}
 .param-row input{{width:100%;accent-color:#58a6ff;cursor:pointer}}
+.evt-log{{max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;font-family:ui-monospace,SFMono-Regular,monospace;font-size:11px}}
+.evt-row{{background:#1f2738;border-left:2px solid #f59e0b;padding:4px 7px;border-radius:4px;color:#dbe7fa;cursor:pointer}}
+.evt-row .t{{color:#8fa6cc;margin-right:6px}}
 footer{{background:#171c28;border-top:1px solid #283146;padding:12px 18px;display:flex;flex-direction:column;gap:10px}}
 .row{{display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
 .scrubber{{flex:1;min-width:180px;accent-color:#58a6ff;cursor:pointer}}
@@ -311,14 +782,29 @@ button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}
 <body>
 <header>
   <h1>{safe_title}</h1>
-  <span class="badge" id="meta-info"></span>
+  <div class="hdr-right">
+    <div class="grp" id="skin-grp" style="display:none">
+      <span class="lbl">Skin</span>
+      <select id="skin-select"></select>
+    </div>
+    <span class="badge" id="meta-info"></span>
+  </div>
 </header>
 <main>
-  <div class="stage bg-checker" id="stage"><canvas id="cv"></canvas></div>
-  <aside class="param-panel" id="param-panel">
-    <h2><span>2.5D Parameters</span><button id="btn-param-reset">Reset</button></h2>
-    <div id="param-sliders"></div>
-  </aside>
+  <div class="stage bg-checker" id="stage">
+    <canvas id="cv"></canvas>
+    <div class="evt-toast" id="evt-toast"></div>
+  </div>
+  <div class="inspector-col">
+    <aside class="param-panel" id="param-panel">
+      <h2><span>2.5D Parameters</span><button id="btn-param-reset">Reset</button></h2>
+      <div id="param-sliders"></div>
+    </aside>
+    <aside class="evt-panel" id="evt-panel">
+      <h2><span id="evt-title">Events</span><button id="btn-evt-clear">Clear</button></h2>
+      <div class="evt-log" id="evt-log"></div>
+    </aside>
+  </div>
 </main>
 <footer>
   <div class="row">
@@ -331,6 +817,12 @@ button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}
     <span id="status">F01 / 01 &middot; 0.00s</span>
   </div>
   <div class="row" style="justify-content:space-between">
+    <div class="grp" id="ov-grp" style="display:none">
+      <span class="lbl">Overlay</span>
+      <button id="ov-bones">Bones</button>
+      <button id="ov-mesh">Mesh</button>
+      <button id="ov-warp">Warp</button>
+    </div>
     <div class="grp" id="fps-grp"><span class="lbl">FPS</span></div>
     <div class="grp" id="bg-grp">
       <span class="lbl">BG</span>
@@ -353,10 +845,11 @@ const META={meta_json};
 const ATLAS_URI="data:image/png;base64,{png_b64}";
 const cv=document.getElementById("cv"),ctx=cv.getContext("2d"),stage=document.getElementById("stage");
 const scrub=document.getElementById("scrub"),statusEl=document.getElementById("status"),btnPlay=document.getElementById("btn-play");
-const metaInfo=document.getElementById("meta-info");
+const metaInfo=document.getElementById("meta-info"),evtToast=document.getElementById("evt-toast"),evtLog=document.getElementById("evt-log");
 const img=new Image();
-const animN=META.animCount||META.frames.length;
-let playing=true,curFrame=0,paramFrame=null,curFps=META.fps||60,zoom=1,accum=0,lastTs=0;
+let animN=META.animCount||META.frames.length,skinOff=0;
+let playing=true,curFrame=0,lastEvtFrame=-1,paramFrame=null,curFps=META.fps||60,zoom=1,accum=0,lastTs=0,toastTimer=0;
+let showBones=false,showMesh=false,showWarp=false;
 scrub.max=Math.max(0,animN-1);
 metaInfo.textContent=META.frameWidth+"x"+META.frameHeight+" | "+animN+" anim frames | Atlas "+META.sheetWidth+"x"+META.sheetHeight;
 const fpsPresets=[...new Set([12,24,30,60,{default_fps}])].sort((a,b)=>a-b);
@@ -374,6 +867,88 @@ document.querySelectorAll("#bg-grp button").forEach(b=>{{
     document.querySelectorAll("#bg-grp button").forEach(x=>x.classList.toggle("active",x===b));
   }};
 }});
+if(META.skins&&META.skins.length){{
+  const sg=document.getElementById("skin-grp"),sel=document.getElementById("skin-select");
+  sg.style.display="flex";
+  META.skins.forEach((sk,i)=>{{
+    const opt=document.createElement("option");
+    opt.value=i;opt.textContent=sk.name;sel.appendChild(opt);
+  }});
+  sel.onchange=()=>{{
+    const sk=META.skins[parseInt(sel.value,10)||0];
+    skinOff=sk.off||0;animN=sk.cnt||animN;
+    scrub.max=Math.max(0,animN-1);curFrame=curFrame%animN;paramFrame=null;draw();
+  }};
+}}
+if(META.overlays&&META.overlays.length){{
+  const og=document.getElementById("ov-grp");
+  og.style.display="flex";
+  const bindOv=(id,get,set)=>{{
+    const b=document.getElementById(id);
+    b.onclick=()=>{{set(!get());b.classList.toggle("active",get());draw();}};
+  }};
+  bindOv("ov-bones",()=>showBones,v=>showBones=v);
+  bindOv("ov-mesh",()=>showMesh,v=>showMesh=v);
+  bindOv("ov-warp",()=>showWarp,v=>showWarp=v);
+}}
+const evtsByFrame=new Map();
+if(META.events&&META.events.length){{
+  document.getElementById("evt-panel").classList.add("visible");
+  document.getElementById("evt-title").textContent="Events ("+META.events.length+")";
+  META.events.forEach(ev=>{{
+    if(!evtsByFrame.has(ev.f))evtsByFrame.set(ev.f,[]);
+    evtsByFrame.get(ev.f).push(ev);
+  }});
+  document.getElementById("btn-evt-clear").onclick=()=>{{evtLog.innerHTML="";}};
+}}
+function fireEventsForFrame(fi){{
+  if(!evtsByFrame.has(fi)||fi===lastEvtFrame)return;
+  lastEvtFrame=fi;
+  const list=evtsByFrame.get(fi);
+  const label=list.map(e=>e.detail?e.name+" ("+e.detail+")":e.name).join(" | ");
+  evtToast.textContent="\u26a1 "+label;
+  evtToast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>evtToast.classList.remove("show"),950);
+  list.forEach(e=>{{
+    const row=document.createElement("div");row.className="evt-row";
+    row.innerHTML="<span class='t'>F"+String(e.f+1).padStart(2,"0")+" "+e.t.toFixed(2)+"s</span><b>"+e.name+"</b>"+(e.detail?" "+e.detail:"");
+    row.onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=e.f;lastEvtFrame=-1;draw();}};
+    evtLog.prepend(row);
+    while(evtLog.children.length>24)evtLog.lastChild.remove();
+  }});
+}}
+function drawOverlay(idx){{
+  if(!META.overlays||(!showBones&&!showMesh&&!showWarp))return;
+  const ov=META.overlays[idx];if(!ov)return;
+  ctx.save();ctx.scale(zoom,zoom);
+  if(showMesh&&ov.m&&ov.m.length){{
+    ctx.strokeStyle="rgba(56,232,180,0.58)";ctx.lineWidth=0.9/zoom;ctx.beginPath();
+    for(let i=0;i+3<ov.m.length;i+=4){{ctx.moveTo(ov.m[i],ov.m[i+1]);ctx.lineTo(ov.m[i+2],ov.m[i+3]);}}
+    ctx.stroke();
+  }}
+  if(showWarp&&ov.w&&ov.w.length){{
+    ctx.strokeStyle="rgba(220,120,255,0.88)";ctx.fillStyle="#f0a8ff";ctx.lineWidth=1.2/zoom;
+    ov.w.forEach(w=>{{
+      const c=w.c,r=w.r,p=w.p;
+      const pt=(ci,ri)=>[p[(ri*c+ci)*2],p[(ri*c+ci)*2+1]];
+      ctx.beginPath();
+      for(let ri=0;ri<r;ri++)for(let ci=0;ci<c-1;ci++){{const a=pt(ci,ri),b=pt(ci+1,ri);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}}
+      for(let ci=0;ci<c;ci++)for(let ri=0;ri<r-1;ri++){{const a=pt(ci,ri),b=pt(ci,ri+1);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}}
+      ctx.stroke();
+      for(let i=0;i+1<p.length;i+=2){{ctx.beginPath();ctx.arc(p[i],p[i+1],2.4/zoom,0,6.2832);ctx.fill();}}
+    }});
+  }}
+  if(showBones&&ov.b&&ov.b.length){{
+    ctx.strokeStyle="rgba(255,208,86,0.92)";ctx.fillStyle="#60d5ff";ctx.lineWidth=1.6/zoom;
+    for(let i=0;i+3<ov.b.length;i+=4){{
+      const x0=ov.b[i],y0=ov.b[i+1],x1=ov.b[i+2],y1=ov.b[i+3];
+      ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(x1,y1);ctx.stroke();
+      ctx.beginPath();ctx.arc(x0,y0,2.5/zoom,0,6.2832);ctx.fill();
+    }}
+  }}
+  ctx.restore();
+}}
 function applyZoom(z){{
   zoom=Math.max(0.25,Math.min(6,z));
   cv.width=Math.round(META.frameWidth*zoom);
@@ -385,20 +960,23 @@ document.querySelectorAll("#zoom-grp button").forEach(b=>{{b.onclick=()=>applyZo
 stage.addEventListener("wheel",e=>{{e.preventDefault();applyZoom(zoom+(e.deltaY<0?0.25:-0.25));}},{{passive:false}});
 function draw(){{
   if(!img.complete||!META.frames.length)return;
-  const idx=paramFrame!==null?paramFrame:curFrame;
-  const f=META.frames[Math.max(0,Math.min(META.frames.length-1,idx))];
+  const idx=paramFrame!==null?paramFrame:(skinOff+curFrame);
+  const safeIdx=Math.max(0,Math.min(META.frames.length-1,idx));
+  const f=META.frames[safeIdx];
   ctx.clearRect(0,0,cv.width,cv.height);
   ctx.imageSmoothingEnabled=zoom<2;
   ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);
+  drawOverlay(safeIdx);
+  if(paramFrame===null)fireEventsForFrame(curFrame);
   scrub.value=curFrame;
   const pad=n=>String(n).padStart(2,"0");
   statusEl.textContent=paramFrame!==null?"PARAM POSE #"+(paramFrame-animN+1):"F"+pad(curFrame+1)+" / "+pad(animN)+" \u00b7 "+(curFrame/curFps).toFixed(2)+"s";
 }}
 function setPlaying(p){{playing=p;if(p)paramFrame=null;btnPlay.textContent=p?"Pause":"Play";btnPlay.classList.toggle("active",p);draw();}}
 btnPlay.onclick=()=>setPlaying(!playing);
-document.getElementById("btn-prev").onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame-1+animN)%animN;draw();}};
-document.getElementById("btn-next").onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame+1)%animN;draw();}};
-scrub.oninput=()=>{{paramFrame=null;setPlaying(false);curFrame=parseInt(scrub.value,10)||0;draw();}};
+document.getElementById("btn-prev").onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame-1+animN)%animN;lastEvtFrame=-1;draw();}};
+document.getElementById("btn-next").onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame+1)%animN;lastEvtFrame=-1;draw();}};
+scrub.oninput=()=>{{paramFrame=null;setPlaying(false);curFrame=parseInt(scrub.value,10)||0;lastEvtFrame=-1;draw();}};
 if(META.params){{
   const panel=document.getElementById("param-panel"),wrap=document.getElementById("param-sliders");
   const inputs=[];
@@ -442,8 +1020,8 @@ if(META.params){{
 }}
 window.addEventListener("keydown",e=>{{
   if(e.code==="Space"){{e.preventDefault();setPlaying(!playing);}}
-  else if(e.code==="ArrowLeft"){{paramFrame=null;setPlaying(false);curFrame=(curFrame-1+animN)%animN;draw();}}
-  else if(e.code==="ArrowRight"){{paramFrame=null;setPlaying(false);curFrame=(curFrame+1)%animN;draw();}}
+  else if(e.code==="ArrowLeft"){{paramFrame=null;setPlaying(false);curFrame=(curFrame-1+animN)%animN;lastEvtFrame=-1;draw();}}
+  else if(e.code==="ArrowRight"){{paramFrame=null;setPlaying(false);curFrame=(curFrame+1)%animN;lastEvtFrame=-1;draw();}}
 }});
 function tick(ts){{
   if(lastTs&&playing){{
@@ -453,7 +1031,9 @@ function tick(ts){{
     if(accum>=step){{
       const adv=Math.floor(accum/step);
       accum-=adv*step;
-      curFrame=(curFrame+adv)%animN;
+      const next=(curFrame+adv)%animN;
+      if(next<curFrame)lastEvtFrame=-1;
+      curFrame=next;
       draw();
     }}
   }}
@@ -949,6 +1529,34 @@ mod html_tests {
                 frame_offset: 4,
             }),
             sliders_1d: vec![],
+            overlays: vec![HtmlFrameOverlay {
+                bones: vec![[8.0, 12.0, 8.0, 4.0]],
+                mesh_edges: vec![[2.0, 2.0, 14.0, 2.0], [14.0, 2.0, 8.0, 14.0]],
+                warp_cages: vec![HtmlWarpCageOverlay {
+                    name: "face_cage".into(),
+                    cols: 2,
+                    rows: 2,
+                    pts: vec![[2.0, 2.0], [14.0, 2.0], [2.0, 14.0], [14.0, 14.0]],
+                }],
+            }],
+            skins: vec![
+                HtmlSkinTrack {
+                    name: "default".into(),
+                    frame_offset: 0,
+                    frame_count: 4,
+                },
+                HtmlSkinTrack {
+                    name: "cyber_gold".into(),
+                    frame_offset: 0,
+                    frame_count: 4,
+                },
+            ],
+            events: vec![HtmlAnimEvent {
+                frame: 2,
+                time: 0.35,
+                name: "slash_hit".into(),
+                detail: "sfx_katana · int=1".into(),
+            }],
         };
         let html =
             generate_html_preview_with_params(&frames, 4, 60.0, "Lumina 2.5D", Some(&panel))
@@ -957,6 +1565,125 @@ mod html_tests {
         assert!(html.contains("ParamAngleY"));
         assert!(html.contains("param-panel"));
         assert!(html.contains("btn-param-reset"));
+        assert!(html.contains("ov-bones"));
+        assert!(html.contains("ov-mesh"));
+        assert!(html.contains("ov-warp"));
+        assert!(html.contains("face_cage"));
+        assert!(html.contains("skin-select"));
+        assert!(html.contains("cyber_gold"));
+        assert!(html.contains("evt-toast"));
+        assert!(html.contains("evt-log"));
+        assert!(html.contains("slash_hit"));
+        assert!(!html.contains("http://") && !html.contains("https://"));
+    }
+
+    #[test]
+    fn build_html_inspector_bundle_extracts_overlays_skins_and_events() {
+        use crate::animation::{AnimationClip, EventKeyframe};
+        use crate::atlas::pack_atlas;
+        use crate::deformer::WarpDeformer;
+        use crate::image::LayerImage;
+        use crate::math::Color;
+        use crate::skeleton::{BoneData, MeshAttachment, Skin, SkinningMode, SlotData};
+
+        let mut tex_a = RgbaImage::new(24, 24);
+        tex_a.fill([220, 80, 60, 255]);
+        let mut tex_b = RgbaImage::new(24, 24);
+        tex_b.fill([80, 200, 255, 255]);
+        let layers = vec![
+            LayerImage {
+                name: "body".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: tex_a,
+            },
+            LayerImage {
+                name: "body_alt".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: tex_b,
+            },
+        ];
+        let atlas = pack_atlas("test.png", &layers, 2, false, false).expect("pack");
+
+        let mut skel = SkeletonData::new("inspector_rig");
+        skel.width = 48.0;
+        skel.height = 48.0;
+        let root = skel.add_bone(BoneData::new("root", None).with_length(20.0));
+        skel.add_slot(SlotData::new("body", root));
+        let mk_mesh = |region: &str| {
+            Attachment::Mesh(MeshAttachment {
+                name: "body".into(),
+                region_name: region.into(),
+                width: 24.0,
+                height: 24.0,
+                vertices: vec![
+                    Vec2::new(-12.0, -12.0),
+                    Vec2::new(12.0, -12.0),
+                    Vec2::new(12.0, 12.0),
+                    Vec2::new(-12.0, 12.0),
+                ],
+                uvs: vec![
+                    Vec2::new(0.0, 1.0),
+                    Vec2::new(1.0, 1.0),
+                    Vec2::new(1.0, 0.0),
+                    Vec2::new(0.0, 0.0),
+                ],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                hull_len: 4,
+                weights: Vec::new(),
+                skinning: SkinningMode::Dqs,
+                blendshapes: Vec::new(),
+                color: Color::WHITE,
+            })
+        };
+        skel.default_skin.insert("body", mk_mesh("body"));
+        let mut alt = Skin::new("neon_blue");
+        alt.insert("body", mk_mesh("body_alt"));
+        skel.add_skin(alt);
+        skel.add_warp_deformer(WarpDeformer::new(
+            "body_cage",
+            3,
+            3,
+            Vec2::new(-14.0, -14.0),
+            Vec2::new(14.0, 14.0),
+            vec!["body".into()],
+        ));
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("attack", 0.5, true);
+        clip.events
+            .push(EventKeyframe::new(0.25, "impact").with_string("hit_fx").with_int(42));
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: crate::constraints::ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+        let cfg = RenderConfig {
+            width: 48,
+            height: 48,
+            ssaa: 1,
+            ..Default::default()
+        };
+        let (frames, panel) =
+            build_html_inspector_bundle(&rig, &atlas, 0, &cfg, 12.0, 1).expect("bundle");
+        assert_eq!(panel.skins.len(), 2);
+        assert_eq!(panel.events.len(), 1);
+        assert_eq!(panel.overlays.len(), frames.len());
+        assert!(!panel.overlays[0].bones.is_empty());
+        assert_eq!(panel.overlays[0].mesh_edges.len(), 5);
+        assert_eq!(panel.overlays[0].warp_cages.len(), 1);
+
+        let html = generate_html_preview_with_params(&frames, 4, 12.0, "Inspector", Some(&panel))
+            .expect("html");
+        assert!(html.contains("neon_blue"));
+        assert!(html.contains("body_cage"));
+        assert!(html.contains("impact"));
         assert!(!html.contains("http://") && !html.contains("https://"));
     }
 }

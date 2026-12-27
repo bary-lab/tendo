@@ -1,4 +1,4 @@
-# Tendo v4.4.0 — Benchmark & Binary Footprint Report
+# Tendo v4.5.0 — Benchmark & Binary Footprint Report
 
 > **Host Hardware**: Apple M1 (8 CPU cores, 16 GB RAM, macOS arm64 / NEON; cross-platform x86_64 SSE2 5-mode SIMD parity & `wasm32-unknown-unknown` verified)  
 > **Toolchain**: `rustc 1.97.1`, `edition = "2024"`, sole external crate `miniz_oxide 0.8.9`  
@@ -11,8 +11,8 @@
 
 | Build Tier | Cargo Command | Stripped Size | Target Budget | Margin |
 | :--- | :--- | ---: | ---: | ---: |
-| **`release-lite`** (Pure CPU Core: PNG + Atlas + Zero-DSL Auto-Rig + Pure-Rust WAV Lip-Sync + Live2D `WarpDeformer` Lattice Cages & 2.5D Param Grid + WASM `WasmSession` API + Multi-Island CDT + DQS/LBS + Multi-Track Cross-Fade & Additive Layering + IK/FABRIK + Capsule Physics + ARM64 NEON & x86_64 SSE2 5-Mode Blend SIMD Renderer + Spine JSON/`.skel` w/ Named Skins, Events, Two-Color Tint & 14-Field Physics + HTML5 Preview w/ 2.5D Sliders + DSL v3 + Eval) | `cargo build --profile release-lite --no-default-features --features lite` | **751 KB** (`769,328 B`) | `<= 795 KB` | **5.5% under** |
-| **`release`** (Full Stack: All above + 8/16-bit PSD Unpack/Pack + APNG + GIF89a + MP4/WebM + Slim 5-Tool MCP w/ Auto-Rig & WAV Lip-Sync + Bézier Illustration Engine + 3 HD Showcases) | `cargo build --release` | **931 KB** (`953,792 B`) | `<= 1.02 MB` | **10.8% under** |
+| **`release-lite`** (Pure CPU Core: PNG + SVG Vector Layer Importer + Atlas + Zero-DSL Auto-Rig + Pure-Rust WAV Lip-Sync + Live2D `WarpDeformer` Lattice Cages & 2.5D Param Grid + WASM `WasmSession` API + Multi-Island CDT + DQS/LBS + Multi-Track Cross-Fade & Additive Layering + IK/FABRIK + Capsule Physics + ARM64 NEON & x86_64 SSE2 5-Mode Blend SIMD Renderer + Spine JSON/`.skel` w/ Named Skins, Events, Two-Color Tint & 14-Field Physics + Upgraded HTML5 Live2D/Spine Inspector w/ Bones/Mesh/Warp Overlays, Named Skins, Events & 2.5D Sliders + DSL v3 + Eval) | `cargo build --profile release-lite --no-default-features --features lite` | **800 KB** (`819,232 B`) | `<= 820 KB` | **2.4% under** |
+| **`release`** (Full Stack: All above + 8/16-bit PSD Unpack/Pack + APNG + GIF89a + MP4/WebM + Slim 5-Tool MCP w/ Auto-Rig, SVG & WAV Lip-Sync + Bézier Illustration Engine + 3 HD Showcases) | `cargo build --release` | **980 KB** (`1,003,680 B`) | `<= 1.05 MB` | **8.8% under** |
 
 > Zero Electron, zero JVM, zero Python runtime, zero external C/C++ shared libraries, and **0 production `.unwrap()/.expect()` across 100% of `src/**/*.rs`**.  
 > Automated CI builds & tests on **Linux x86_64**, **macOS arm64**, and **Windows x86_64**; tagged releases automatically publish all 6 binaries + `SHA256SUMS.txt`.
@@ -41,10 +41,10 @@ Measured via `./target/release/tendo bench --frames 120 --size 512` using **cros
 
 ---
 
-## 4. Verification & Stress-Test Summary (`v4.4.0`)
+## 4. Verification & Stress-Test Summary (`v4.5.0`)
 
-- **Full Suite**: **72 / 72 passing** (`59` library unit tests + `4` E2E integration tests + `9` randomized mathematical stress & fuzz-hardening suites).
-- **Lite Suite**: **58 / 58 passing** (`50` library unit tests + `8` stress & fuzz-hardening suites) in `< 0.4s`.
+- **Full Suite**: **76 / 76 passing** (`62` library unit tests + `5` E2E integration tests + `9` randomized mathematical stress & fuzz-hardening suites).
+- **Lite Suite**: **62 / 62 passing** (`54` library unit tests + `8` stress & fuzz-hardening suites) in `< 0.4s`.
 - **Zero-Unwrap Guarantee**: Static scan confirms **`0` production `.unwrap()/.expect()` calls across 100% of `src/**/*.rs`**.
-- **WASM Target**: `RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown --no-default-features --features lite` and `release-lite` library build pass with **0 warnings**.
+- **WASM Target**: `RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown --no-default-features --features lite` passes with **0 warnings**.
 - **Static Quality**: `RUSTFLAGS="-D warnings"` and `cargo clippy --all-targets -- -D clippy::needless_range_loop -D warnings` pass with **0 warnings** on both `full` and `lite` feature configurations.

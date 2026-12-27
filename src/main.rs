@@ -14,8 +14,8 @@ use tendo::export::export_gif_file;
 #[cfg(feature = "mp4")]
 use tendo::export::export_video_ffmpeg;
 use tendo::export::{
-    HtmlParamGrid2D, HtmlParamPanel, HtmlParamSlider1D, export_html_preview,
-    export_html_preview_with_params, export_png_sequence, export_sprite_sheet,
+    build_html_inspector_bundle, export_html_preview_with_params, export_png_sequence,
+    export_sprite_sheet,
 };
 use tendo::lipsync::{
     LipSyncConfig, generate_lipsync_clip, lipsync_to_json, lipsync_to_tendo_dsl,
@@ -28,6 +28,7 @@ use tendo::renderer::{
 };
 use tendo::spine_io::export_spine_bundle;
 use tendo::spine_skel::{export_spine_skel_bundle, import_spine_skel};
+use tendo::svg_io::{SvgImportConfig, export_svg_layers_to_dir, import_svg_file};
 
 fn print_help() {
     println!(
@@ -37,6 +38,7 @@ USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
                      [--fps 60] [--ssaa 2] [--motion-blur 1] [--formats spine,skel,sheet,html,apng,gif,mp4,contact,wireframe] [--autofix]
   tendo auto-rig     <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]
+  tendo import-svg   <character.svg> --out <layers_dir> [--size 512] [--auto-rig] [--rig-out <rig.tendo>] [--fps 60]
   tendo lipsync      <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
   tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
                      [--formats contact,wireframe,sheet,html,apng,gif,mp4] [--autofix]
@@ -194,105 +196,22 @@ fn run_build(args: &[String]) -> Result<(), String> {
             }
             if want("html") {
                 let hpath = out_p.join(format!("{}_{}_preview.html", rig.skeleton.name, clip.name));
-                let sz = if rig.skeleton.param_rig.is_empty() {
-                    export_html_preview(
-                        &frames,
-                        8,
-                        fps as f32,
-                        &format!("{} | {}", rig.skeleton.name, clip.name),
-                        &hpath,
-                    )?
-                } else {
-                    let mut all_frames = frames.clone();
-                    let mut panel = HtmlParamPanel {
-                        anim_frame_count: frames.len(),
-                        grid_2d: None,
-                        sliders_1d: Vec::new(),
-                    };
-                    let mut sample_poses = Vec::new();
-                    for grid in &rig.skeleton.param_rig.grids {
-                        if let Some(py) = &grid.param_y
-                            && panel.grid_2d.is_none()
-                        {
-                            let sx = 3usize;
-                            let sy = 3usize;
-                            let off = all_frames.len() + sample_poses.len();
-                            for iy in 0..sy {
-                                let vy = grid.param_y.as_ref().map_or(0.0, |p| {
-                                    p.min + (p.max - p.min) * (iy as f32 / (sy - 1) as f32)
-                                });
-                                for ix in 0..sx {
-                                    let vx = grid.param_x.min
-                                        + (grid.param_x.max - grid.param_x.min)
-                                            * (ix as f32 / (sx - 1) as f32);
-                                    let mut p = tendo::skeleton::SkeletonPose::from_data(&rig.skeleton);
-                                    let vals = std::collections::HashMap::from([
-                                        (grid.param_x.name.clone(), vx),
-                                        (py.name.clone(), vy),
-                                    ]);
-                                    rig.evaluate_params(&mut p, &vals);
-                                    sample_poses.push(p);
-                                }
-                            }
-                            panel.grid_2d = Some(HtmlParamGrid2D {
-                                name_x: grid.param_x.name.clone(),
-                                min_x: grid.param_x.min,
-                                max_x: grid.param_x.max,
-                                default_x: grid.param_x.default,
-                                steps_x: sx,
-                                name_y: py.name.clone(),
-                                min_y: py.min,
-                                max_y: py.max,
-                                default_y: py.default,
-                                steps_y: sy,
-                                frame_offset: off,
-                            });
-                        } else if grid.param_y.is_none() {
-                            let steps = 5usize;
-                            let off = all_frames.len() + sample_poses.len();
-                            for i in 0..steps {
-                                let vx = grid.param_x.min
-                                    + (grid.param_x.max - grid.param_x.min)
-                                        * (i as f32 / (steps - 1) as f32);
-                                let mut p = tendo::skeleton::SkeletonPose::from_data(&rig.skeleton);
-                                let vals = std::collections::HashMap::from([(
-                                    grid.param_x.name.clone(),
-                                    vx,
-                                )]);
-                                rig.evaluate_params(&mut p, &vals);
-                                sample_poses.push(p);
-                            }
-                            panel.sliders_1d.push(HtmlParamSlider1D {
-                                name: grid.param_x.name.clone(),
-                                min: grid.param_x.min,
-                                max: grid.param_x.max,
-                                default: grid.param_x.default,
-                                frame_offset: off,
-                                steps,
-                            });
-                        }
-                    }
-                    if !sample_poses.is_empty() {
-                        let pframes = render_sequence_parallel(
-                            &rig.skeleton,
-                            &sample_poses,
-                            &atlas,
-                            &cfg,
-                            Some(&rig.constraints),
-                            None,
-                            None,
-                        );
-                        all_frames.extend(pframes);
-                    }
-                    export_html_preview_with_params(
-                        &all_frames,
-                        8,
-                        fps as f32,
-                        &format!("{} | {}", rig.skeleton.name, clip.name),
-                        Some(&panel),
-                        &hpath,
-                    )?
-                };
+                let (all_frames, panel) = build_html_inspector_bundle(
+                    &rig,
+                    &atlas,
+                    anim_idx,
+                    &cfg,
+                    fps as f32,
+                    motion_blur,
+                )?;
+                let sz = export_html_preview_with_params(
+                    &all_frames,
+                    8,
+                    fps as f32,
+                    &format!("{} | {}", rig.skeleton.name, clip.name),
+                    Some(&panel),
+                    &hpath,
+                )?;
                 println!(
                     "  exported HTML5 Preview -> {} ({:.1} KB)",
                     hpath.display(),
@@ -446,11 +365,14 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         }
         if want("html") {
             let hpath = out_p.join(format!("{stem}_{}_preview.html", clip.name));
-            export_html_preview(
-                &frames,
+            let (all_frames, panel) =
+                build_html_inspector_bundle(&rig, &atlas, anim_idx, &cfg, fps as f32, 1)?;
+            export_html_preview_with_params(
+                &all_frames,
                 8,
                 fps as f32,
                 &format!("{stem} | {}", clip.name),
+                Some(&panel),
                 &hpath,
             )?;
         }
@@ -485,6 +407,56 @@ fn run_auto_rig(args: &[String]) -> Result<(), String> {
         "auto-rig -> {} ({}x{}, {} bones, {} slots, {} physics chains)",
         out_dsl, report.width, report.height, report.bone_count, report.slot_count, report.physics_chains
     );
+    Ok(())
+}
+
+fn run_import_svg(args: &[String]) -> Result<(), String> {
+    let svg_path = args
+        .first()
+        .ok_or("usage: tendo import-svg <character.svg> --out <layers_dir> [--size 512] [--auto-rig]")?;
+    let out_dir = flag_value(args, "--out").unwrap_or("./svg_layers");
+    let size: u32 = flag_value(args, "--size")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let do_auto_rig = has_flag(args, "--auto-rig");
+    let fps: f32 = flag_value(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60.0);
+
+    let cfg = SvgImportConfig {
+        max_size: size,
+        ..Default::default()
+    };
+    let doc = import_svg_file(svg_path, &cfg)?;
+    let out_p = Path::new(out_dir);
+    let written = export_svg_layers_to_dir(&doc, out_p)?;
+    println!(
+        "import-svg -> {} ({}x{}, {} PNG layers)",
+        out_dir,
+        doc.width,
+        doc.height,
+        written.len()
+    );
+
+    if do_auto_rig {
+        let stem = Path::new(svg_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("svg_rig");
+        let default_rig = out_p.join(format!("{stem}.tendo"));
+        let rig_out = flag_value(args, "--rig-out")
+            .map(Path::new)
+            .unwrap_or(default_rig.as_path());
+        let name_opt = flag_value(args, "--name").or(Some(stem));
+        let report = infer_auto_rig_from_path(out_p, Some(rig_out), name_opt, fps)?;
+        println!(
+            "  auto-rig -> {} ({} bones, {} slots, {} physics chains)",
+            rig_out.display(),
+            report.bone_count,
+            report.slot_count,
+            report.physics_chains
+        );
+    }
     Ok(())
 }
 
@@ -977,6 +949,7 @@ fn main() -> ExitCode {
         }
         "build" => run_build(&args[1..]),
         "auto-rig" => run_auto_rig(&args[1..]),
+        "import-svg" => run_import_svg(&args[1..]),
         "lipsync" => run_lipsync(&args[1..]),
         "render-spine" => run_render_spine(&args[1..]),
         "eval" => run_eval(&args[1..]),

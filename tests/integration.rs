@@ -329,3 +329,82 @@ fn auto_rig_end_to_end_on_png_folder_psd_and_mcp() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn svg_import_auto_rig_and_upgraded_html5_inspector_end_to_end() {
+    let dir = temp_test_dir("svg_e2e");
+    let svg_path = dir.join("hero.svg");
+    let svg_src = r##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 220">
+  <g id="cape">
+    <path d="M 65 90 L 135 90 Q 152 150 140 200 H 60 Q 48 150 65 90 Z" fill="#992244" stroke="#220810" stroke-width="2"/>
+  </g>
+  <g id="torso" transform="translate(100,120)">
+    <rect x="-24" y="-30" width="48" height="66" rx="8" fill="#3a6ea5" stroke="#182a44" stroke-width="2"/>
+  </g>
+  <g id="head">
+    <circle cx="100" cy="60" r="24" fill="rgb(245,212,188)" stroke="#4c2e1f" stroke-width="2"/>
+  </g>
+  <g id="hair">
+    <path d="M 74 56 C 78 28 122 28 126 56 Q 100 44 74 56 Z" fill="#2e3b7a"/>
+  </g>
+</svg>"##;
+    fs::write(&svg_path, svg_src).unwrap();
+
+    // 1. Import SVG -> export numbered PNG layers -> auto-rig -> compile DSL
+    let layers_dir = dir.join("layers");
+    let doc = tendo::svg_io::import_svg_file(
+        &svg_path,
+        &tendo::svg_io::SvgImportConfig {
+            max_size: 220,
+            curve_steps: 10,
+        },
+    )
+    .expect("import svg file");
+    assert_eq!(doc.layers.len(), 4);
+    let written = tendo::svg_io::export_svg_layers_to_dir(&doc, &layers_dir).expect("export pngs");
+    assert_eq!(written.len(), 4);
+
+    let rig_dsl = dir.join("hero.tendo");
+    let report =
+        infer_auto_rig_from_path(&layers_dir, Some(&rig_dsl), Some("svg_hero"), 30.0).expect("auto-rig");
+    assert!(rig_dsl.exists());
+    assert_eq!(report.slot_count, 4);
+    assert!(report.physics_chains >= 2);
+
+    let spec = parse_dsl(&report.dsl).expect("parse svg auto-rig DSL");
+    let disk_layers = load_layers_from_source(&layers_dir).expect("reload exported PNGs");
+    let (mut rig, atlas) = compile_dsl(&spec, &disk_layers).expect("compile svg rig");
+    rig.animations[0]
+        .events
+        .push(tendo::animation::EventKeyframe::new(0.4, "breath_peak").with_string("inhale"));
+
+    // 2. Build upgraded HTML5 inspector with Bones/Mesh/Warp overlay + Events
+    let cfg = RenderConfig {
+        width: 128,
+        height: 128,
+        ssaa: 1,
+        zoom: 128.0 / 220.0,
+        ..Default::default()
+    };
+    let (frames, panel) =
+        tendo::export::build_html_inspector_bundle(&rig, &atlas, 0, &cfg, 12.0, 1).expect("html bundle");
+    let html_path = dir.join("hero_preview.html");
+    tendo::export::export_html_preview_with_params(
+        &frames,
+        4,
+        12.0,
+        "SVG Hero Inspector",
+        Some(&panel),
+        &html_path,
+    )
+    .expect("write html");
+    let html = fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("ov-bones"));
+    assert!(html.contains("ov-mesh"));
+    assert!(html.contains("ov-warp"));
+    assert!(html.contains("breath_peak"));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
