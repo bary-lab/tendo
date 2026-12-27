@@ -651,7 +651,9 @@ pub fn apply_path_constraint(
     let Some(att_name) = pose.slots[slot_idx].attachment.clone() else {
         return;
     };
-    let Some(Attachment::Path(path)) = skel.default_skin.get(&c.target_slot, &att_name) else {
+    let Some(Attachment::Path(path)) =
+        skel.get_attachment(pose.active_skin.as_deref(), &c.target_slot, &att_name)
+    else {
         return;
     };
 

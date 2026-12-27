@@ -1,5 +1,6 @@
 //! Production animation exporters:
 //! - Transparent Sprite Sheet PNG + frame metadata JSON
+//! - Interactive zero-dependency single-file HTML5 Canvas Preview (`--formats html`)
 //! - 60fps PNG image sequence
 //! - Native Animated PNG (APNG)
 //! - Pure-Rust transparent animated GIF89a (median-cut 255-color quantizer + LZW)
@@ -81,6 +82,264 @@ pub fn export_sprite_sheet(
     fs::write(out_json.as_ref(), meta.to_json_string(true))
         .map_err(|e| format!("write spritesheet json: {e}"))?;
     Ok((sw, sh))
+}
+
+/// Encode arbitrary bytes into standard RFC 4648 Base64 (zero external dependencies).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Generate a self-contained single-file HTML5 Canvas animation preview embedding the packed
+/// atlas PNG as base64 + frame metadata, with Play/Pause, timeline scrubber, FPS toggle,
+/// checkerboard/dark/light background switcher, and zoom controls (zero external CDN deps).
+pub fn generate_html_preview(
+    frames: &[RgbaImage],
+    cols: usize,
+    fps: f32,
+    title: &str,
+) -> Result<String, String> {
+    if frames.is_empty() {
+        return Err("generate_html_preview requires >= 1 frame".into());
+    }
+    let cols = cols.max(1).min(frames.len());
+    let rows = frames.len().div_ceil(cols);
+    let fw = frames[0].width;
+    let fh = frames[0].height;
+    let sw = cols as u32 * fw;
+    let sh = rows as u32 * fh;
+    let mut sheet = RgbaImage::new(sw, sh);
+
+    let mut meta_frames = Vec::with_capacity(frames.len());
+    for (idx, frame) in frames.iter().enumerate() {
+        let c = (idx % cols) as u32;
+        let r = (idx / cols) as u32;
+        let ox = c * fw;
+        let oy = r * fh;
+        for y in 0..fh {
+            let src_row = (y as usize) * (fw as usize) * 4;
+            let dst_row = (((oy + y) as usize) * (sw as usize) + (ox as usize)) * 4;
+            sheet.data[dst_row..dst_row + (fw as usize) * 4]
+                .copy_from_slice(&frame.data[src_row..src_row + (fw as usize) * 4]);
+        }
+        meta_frames.push(JsonValue::obj(vec![
+            ("i", JsonValue::int(idx as i64)),
+            ("x", JsonValue::int(ox as i64)),
+            ("y", JsonValue::int(oy as i64)),
+            ("w", JsonValue::int(fw as i64)),
+            ("h", JsonValue::int(fh as i64)),
+        ]));
+    }
+
+    let png_b64 = base64_encode(&sheet.encode_png());
+    let meta_json = JsonValue::obj(vec![
+        ("title", JsonValue::String(title.to_string())),
+        ("fps", JsonValue::num(fps.max(1.0))),
+        ("frameWidth", JsonValue::int(fw as i64)),
+        ("frameHeight", JsonValue::int(fh as i64)),
+        ("sheetWidth", JsonValue::int(sw as i64)),
+        ("sheetHeight", JsonValue::int(sh as i64)),
+        ("frames", JsonValue::Array(meta_frames)),
+    ])
+    .to_json_string(false);
+
+    let safe_title = html_escape(title);
+    let default_fps = fps.max(1.0).round() as u32;
+
+    Ok(format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{safe_title} — Tendo HTML5 Preview</title>
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{background:#0f1219;color:#e4ebf7;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;min-height:100vh}}
+header{{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:#171c28;border-bottom:1px solid #283146;gap:12px;flex-wrap:wrap}}
+header h1{{font-size:15px;font-weight:600;letter-spacing:.3px}}
+.badge{{font-size:12px;color:#8fa6cc;font-family:ui-monospace,SFMono-Regular,monospace}}
+main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:24px}}
+.stage{{position:relative;border-radius:10px;overflow:hidden;box-shadow:0 14px 40px rgba(0,0,0,.45);border:1px solid #2a344a}}
+.stage.bg-checker{{background-color:#262c3a;background-image:linear-gradient(45deg,#333b4e 25%,transparent 25%),linear-gradient(-45deg,#333b4e 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#333b4e 75%),linear-gradient(-45deg,transparent 75%,#333b4e 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}}
+.stage.bg-dark{{background:#121620}}
+.stage.bg-light{{background:#f0f3f8}}
+canvas{{display:block;image-rendering:auto}}
+footer{{background:#171c28;border-top:1px solid #283146;padding:12px 18px;display:flex;flex-direction:column;gap:10px}}
+.row{{display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
+.scrubber{{flex:1;min-width:180px;accent-color:#58a6ff;cursor:pointer}}
+button{{background:#232b3e;color:#e4ebf7;border:1px solid #35425e;border-radius:6px;padding:5px 11px;font-size:12px;cursor:pointer;transition:background .12s}}
+button:hover{{background:#2e3952}}
+button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}
+.grp{{display:flex;align-items:center;gap:4px}}
+.lbl{{font-size:11px;color:#8fa6cc;text-transform:uppercase;letter-spacing:.6px;margin-right:4px}}
+#status{{font-family:ui-monospace,SFMono-Regular,monospace;font-size:12px;color:#b8cae6;min-width:155px;text-align:right}}
+</style>
+</head>
+<body>
+<header>
+  <h1>{safe_title}</h1>
+  <span class="badge" id="meta-info"></span>
+</header>
+<main>
+  <div class="stage bg-checker" id="stage"><canvas id="cv"></canvas></div>
+</main>
+<footer>
+  <div class="row">
+    <div class="grp">
+      <button id="btn-play" class="active">Pause</button>
+      <button id="btn-prev" title="Previous frame">&lsaquo;</button>
+      <button id="btn-next" title="Next frame">&rsaquo;</button>
+    </div>
+    <input class="scrubber" id="scrub" type="range" min="0" max="0" value="0" step="1">
+    <span id="status">F01 / 01 &middot; 0.00s</span>
+  </div>
+  <div class="row" style="justify-content:space-between">
+    <div class="grp" id="fps-grp"><span class="lbl">FPS</span></div>
+    <div class="grp" id="bg-grp">
+      <span class="lbl">BG</span>
+      <button data-bg="bg-checker" class="active">Checker</button>
+      <button data-bg="bg-dark">Dark</button>
+      <button data-bg="bg-light">Light</button>
+    </div>
+    <div class="grp" id="zoom-grp">
+      <span class="lbl">Zoom</span>
+      <button data-zoom="0.5">0.5&times;</button>
+      <button data-zoom="1" class="active">1&times;</button>
+      <button data-zoom="1.5">1.5&times;</button>
+      <button data-zoom="2">2&times;</button>
+      <button data-zoom="3">3&times;</button>
+    </div>
+  </div>
+</footer>
+<script>
+const META={meta_json};
+const ATLAS_URI="data:image/png;base64,{png_b64}";
+const cv=document.getElementById("cv"),ctx=cv.getContext("2d"),stage=document.getElementById("stage");
+const scrub=document.getElementById("scrub"),statusEl=document.getElementById("status"),btnPlay=document.getElementById("btn-play");
+const metaInfo=document.getElementById("meta-info");
+const img=new Image();
+let playing=true,curFrame=0,curFps=META.fps||60,zoom=1,accum=0,lastTs=0;
+scrub.max=Math.max(0,META.frames.length-1);
+metaInfo.textContent=META.frameWidth+"x"+META.frameHeight+" | "+META.frames.length+" frames | Atlas "+META.sheetWidth+"x"+META.sheetHeight;
+const fpsPresets=[...new Set([12,24,30,60,{default_fps}])].sort((a,b)=>a-b);
+const fpsGrp=document.getElementById("fps-grp");
+fpsPresets.forEach(f=>{{
+  const b=document.createElement("button");
+  b.textContent=f+"fps";
+  if(Math.abs(f-curFps)<0.5)b.classList.add("active");
+  b.onclick=()=>{{curFps=f;fpsGrp.querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));}};
+  fpsGrp.appendChild(b);
+}});
+document.querySelectorAll("#bg-grp button").forEach(b=>{{
+  b.onclick=()=>{{
+    stage.className="stage "+b.dataset.bg;
+    document.querySelectorAll("#bg-grp button").forEach(x=>x.classList.toggle("active",x===b));
+  }};
+}});
+function applyZoom(z){{
+  zoom=Math.max(0.25,Math.min(6,z));
+  cv.width=Math.round(META.frameWidth*zoom);
+  cv.height=Math.round(META.frameHeight*zoom);
+  document.querySelectorAll("#zoom-grp button").forEach(x=>x.classList.toggle("active",Math.abs(parseFloat(x.dataset.zoom)-zoom)<0.05));
+  draw();
+}}
+document.querySelectorAll("#zoom-grp button").forEach(b=>{{b.onclick=()=>applyZoom(parseFloat(b.dataset.zoom));}});
+stage.addEventListener("wheel",e=>{{e.preventDefault();applyZoom(zoom+(e.deltaY<0?0.25:-0.25));}},{{passive:false}});
+function draw(){{
+  if(!img.complete||!META.frames.length)return;
+  const f=META.frames[curFrame];
+  ctx.clearRect(0,0,cv.width,cv.height);
+  ctx.imageSmoothingEnabled=zoom<2;
+  ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);
+  scrub.value=curFrame;
+  const pad=n=>String(n).padStart(2,"0");
+  statusEl.textContent="F"+pad(curFrame+1)+" / "+pad(META.frames.length)+" \u00b7 "+(curFrame/curFps).toFixed(2)+"s";
+}}
+function setPlaying(p){{playing=p;btnPlay.textContent=p?"Pause":"Play";btnPlay.classList.toggle("active",p);}}
+btnPlay.onclick=()=>setPlaying(!playing);
+document.getElementById("btn-prev").onclick=()=>{{setPlaying(false);curFrame=(curFrame-1+META.frames.length)%META.frames.length;draw();}};
+document.getElementById("btn-next").onclick=()=>{{setPlaying(false);curFrame=(curFrame+1)%META.frames.length;draw();}};
+scrub.oninput=()=>{{setPlaying(false);curFrame=parseInt(scrub.value,10)||0;draw();}};
+window.addEventListener("keydown",e=>{{
+  if(e.code==="Space"){{e.preventDefault();setPlaying(!playing);}}
+  else if(e.code==="ArrowLeft"){{setPlaying(false);curFrame=(curFrame-1+META.frames.length)%META.frames.length;draw();}}
+  else if(e.code==="ArrowRight"){{setPlaying(false);curFrame=(curFrame+1)%META.frames.length;draw();}}
+}});
+function tick(ts){{
+  if(lastTs&&playing){{
+    const dt=(ts-lastTs)/1000;
+    accum+=dt;
+    const step=1/Math.max(1,curFps);
+    if(accum>=step){{
+      const adv=Math.floor(accum/step);
+      accum-=adv*step;
+      curFrame=(curFrame+adv)%META.frames.length;
+      draw();
+    }}
+  }}
+  lastTs=ts;
+  requestAnimationFrame(tick);
+}}
+img.onload=()=>{{applyZoom(1);requestAnimationFrame(tick);}};
+img.src=ATLAS_URI;
+</script>
+</body>
+</html>
+"##
+    ))
+}
+
+/// Export a self-contained single-file HTML5 Canvas animation inspector to `out_html`.
+pub fn export_html_preview(
+    frames: &[RgbaImage],
+    cols: usize,
+    fps: f32,
+    title: &str,
+    out_html: impl AsRef<Path>,
+) -> Result<usize, String> {
+    let html = generate_html_preview(frames, cols, fps, title)?;
+    if let Some(parent) = out_html.as_ref().parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create html dir: {e}"))?;
+    }
+    fs::write(out_html.as_ref(), html.as_bytes()).map_err(|e| format!("write html preview: {e}"))?;
+    Ok(html.len())
 }
 
 /// Export a numbered PNG sequence (`frame_0000.png`, `frame_0001.png`, ...).
@@ -480,6 +739,33 @@ pub fn export_video_ffmpeg(
         return Err(format!("ffmpeg exited with error: {stderr}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::*;
+
+    #[test]
+    fn html_preview_embeds_base64_png_and_interactive_controls() {
+        let mut f0 = RgbaImage::new(24, 24);
+        f0.fill([220, 80, 60, 255]);
+        let mut f1 = RgbaImage::new(24, 24);
+        f1.fill([60, 180, 240, 255]);
+
+        let html = generate_html_preview(&[f0, f1], 2, 30.0, "Ronin <Slash>").expect("gen html");
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("Ronin &lt;Slash&gt;"));
+        assert!(html.contains("data:image/png;base64,iVBOR"));
+        assert!(html.contains("btn-play"));
+        assert!(html.contains("bg-checker"));
+        assert!(html.contains("bg-dark"));
+        assert!(html.contains("bg-light"));
+        assert!(html.contains("fps-grp"));
+        assert!(html.contains("zoom-grp"));
+        assert!(html.contains("scrub"));
+        // Strict zero-CDN check: no external http(s) script/stylesheet links
+        assert!(!html.contains("http://") && !html.contains("https://"));
+    }
 }
 
 #[cfg(all(test, feature = "gif"))]

@@ -12,8 +12,8 @@ use tendo::animation::{AnimationState, TrackEntry};
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use tendo::eval::evaluate_rig;
 use tendo::export::{
-    export_apng_file, export_gif_file, export_png_sequence, export_sprite_sheet,
-    export_video_ffmpeg,
+    export_apng_file, export_gif_file, export_html_preview, export_png_sequence,
+    export_sprite_sheet, export_video_ffmpeg,
 };
 use tendo::image::RgbaImage;
 use tendo::json::parse_json;
@@ -121,6 +121,12 @@ anim idle duration=0.4 loop=true
     export_png_sequence(&frames, &seq_dir).unwrap();
     assert!(seq_dir.join("frame_0007.png").exists());
 
+    let html_path = dir.join("preview.html");
+    let html_sz = export_html_preview(&frames, 4, 30.0, "PSD Ronin Idle", &html_path).unwrap();
+    assert!(html_sz > 2000);
+    let html_text = fs::read_to_string(&html_path).unwrap();
+    assert!(html_text.contains("data:image/png;base64,"));
+
     let apng_path = dir.join("anim.apng");
     assert!(export_apng_file(&frames, 30, &apng_path).unwrap() > 1000);
 
@@ -187,11 +193,12 @@ anim idle duration=0.4 loop=true
         5,
         "tendo_export_assets",
         &format!(
-            r#"{{"rig_id":"bot","out_dir":"{}","formats":"spine,apng,gif","fps":24}}"#,
+            r#"{{"rig_id":"bot","out_dir":"{}","formats":"spine,html,apng,gif","fps":24}}"#,
             mcp_export_dir.display()
         ),
     );
     assert!(mcp_export_dir.join("psd_ronin.json").exists());
+    assert!(mcp_export_dir.join("psd_ronin_idle_preview.html").exists());
     assert!(mcp_export_dir.join("psd_ronin_idle.apng").exists());
     assert!(mcp_export_dir.join("psd_ronin_idle.gif").exists());
 

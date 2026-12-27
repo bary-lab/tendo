@@ -12,7 +12,7 @@ use tendo::export::export_apng_file;
 use tendo::export::export_gif_file;
 #[cfg(feature = "mp4")]
 use tendo::export::export_video_ffmpeg;
-use tendo::export::{export_png_sequence, export_sprite_sheet};
+use tendo::export::{export_html_preview, export_png_sequence, export_sprite_sheet};
 #[cfg(feature = "mcp")]
 use tendo::mcp::McpServer;
 use tendo::renderer::{
@@ -28,9 +28,9 @@ fn print_help() {
 
 USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--formats spine,skel,sheet,apng,gif,mp4,contact,wireframe] [--autofix]
+                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--formats spine,skel,sheet,html,apng,gif,mp4,contact,wireframe] [--autofix]
   tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
-                     [--formats contact,wireframe,sheet,apng,gif,mp4] [--autofix]
+                     [--formats contact,wireframe,sheet,html,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
   tendo psd-unpack   <in.psd> --out <dir>
   tendo psd-pack     <png_dir> --out <out.psd>
@@ -164,7 +164,7 @@ fn run_build(args: &[String]) -> Result<(), String> {
             }
         }
 
-        if want("sheet") || want("seq") || want("apng") || want("gif") || want("mp4") {
+        if want("sheet") || want("html") || want("seq") || want("apng") || want("gif") || want("mp4") {
             let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(4, 300);
             let mut st = AnimationState::default();
             st.set_track(TrackEntry::new(0, anim_idx));
@@ -182,6 +182,21 @@ fn run_build(args: &[String]) -> Result<(), String> {
                 let sjson = out_p.join(format!("{}_{}_spritesheet.json", rig.skeleton.name, clip.name));
                 export_sprite_sheet(&frames, 8, fps as f32, &spng, &sjson)?;
                 println!("  exported Sprite Sheet -> {}", spng.display());
+            }
+            if want("html") {
+                let hpath = out_p.join(format!("{}_{}_preview.html", rig.skeleton.name, clip.name));
+                let sz = export_html_preview(
+                    &frames,
+                    8,
+                    fps as f32,
+                    &format!("{} | {}", rig.skeleton.name, clip.name),
+                    &hpath,
+                )?;
+                println!(
+                    "  exported HTML5 Preview -> {} ({:.1} KB)",
+                    hpath.display(),
+                    sz as f64 / 1024.0
+                );
             }
             if want("seq") {
                 let dir = out_p.join(format!("{}_{}_frames", rig.skeleton.name, clip.name));
@@ -305,7 +320,7 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if want("sheet") || want("apng") || want("gif") || want("mp4") {
+    if want("sheet") || want("html") || want("apng") || want("gif") || want("mp4") {
         let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(8, 240);
         let mut st = AnimationState::default();
         st.set_track(TrackEntry::new(0, anim_idx));
@@ -326,6 +341,16 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
                 fps as f32,
                 out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
                 out_p.join(format!("{stem}_{}_spritesheet.json", clip.name)),
+            )?;
+        }
+        if want("html") {
+            let hpath = out_p.join(format!("{stem}_{}_preview.html", clip.name));
+            export_html_preview(
+                &frames,
+                8,
+                fps as f32,
+                &format!("{stem} | {}", clip.name),
+                &hpath,
             )?;
         }
         #[cfg(feature = "apng")]

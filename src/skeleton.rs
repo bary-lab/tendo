@@ -213,6 +213,8 @@ pub struct SlotData {
     pub name: String,
     pub bone_index: usize,
     pub color: Color,
+    /// Optional Spine 4.2 Two-Color Tint (`dark` / TintBlack) RGB color.
+    pub dark_color: Option<Color>,
     pub blend: BlendMode,
     pub attachment: Option<String>,
 }
@@ -225,15 +227,22 @@ impl SlotData {
             name,
             bone_index,
             color: Color::WHITE,
+            dark_color: None,
             blend: BlendMode::Normal,
             attachment,
         }
+    }
+
+    pub fn with_dark_color(mut self, dark: Color) -> Self {
+        self.dark_color = Some(dark);
+        self
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct SlotPose {
     pub color: Color,
+    pub dark_color: Option<Color>,
     pub attachment: Option<String>,
 }
 
@@ -241,6 +250,7 @@ impl SlotPose {
     pub fn from_data(data: &SlotData) -> Self {
         Self {
             color: data.color,
+            dark_color: data.dark_color,
             attachment: data.attachment.clone(),
         }
     }
@@ -384,6 +394,32 @@ impl Skin {
     }
 }
 
+/// Setup-pose definition of a Spine 4.2 animation event (SFX, VFX trigger, hit-frame).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventData {
+    pub name: String,
+    pub int_value: i32,
+    pub float_value: f32,
+    pub string_value: String,
+    pub audio_path: Option<String>,
+    pub volume: f32,
+    pub balance: f32,
+}
+
+impl EventData {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            int_value: 0,
+            float_value: 0.0,
+            string_value: String::new(),
+            audio_path: None,
+            volume: 1.0,
+            balance: 0.0,
+        }
+    }
+}
+
 /// Complete static skeleton data (immutable rig asset).
 #[derive(Debug, Clone)]
 pub struct SkeletonData {
@@ -394,6 +430,10 @@ pub struct SkeletonData {
     pub bones: Vec<BoneData>,
     pub slots: Vec<SlotData>,
     pub default_skin: Skin,
+    /// Additional named skins beyond `"default"` (Spine 4.2 multi-skin support).
+    pub skins: Vec<Skin>,
+    /// Named animation event definitions (Spine 4.2 `events`).
+    pub events: Vec<EventData>,
     /// Cached bind-pose world matrices per bone.
     pub bind_world: Vec<Affine2D>,
     /// Cached inverse bind-pose world matrices per bone.
@@ -412,6 +452,8 @@ impl SkeletonData {
             bones: Vec::new(),
             slots: Vec::new(),
             default_skin: Skin::new("default"),
+            skins: Vec::new(),
+            events: Vec::new(),
             bind_world: Vec::new(),
             inv_bind_world: Vec::new(),
             inv_bind_dq: Vec::new(),
@@ -428,6 +470,63 @@ impl SkeletonData {
         let idx = self.slots.len();
         self.slots.push(slot);
         idx
+    }
+
+    pub fn add_skin(&mut self, skin: Skin) {
+        if skin.name == "default" {
+            self.default_skin = skin;
+        } else if let Some(existing) = self.skins.iter_mut().find(|s| s.name == skin.name) {
+            *existing = skin;
+        } else {
+            self.skins.push(skin);
+        }
+    }
+
+    pub fn find_skin(&self, name: &str) -> Option<&Skin> {
+        if name == "default" {
+            Some(&self.default_skin)
+        } else {
+            self.skins.iter().find(|s| s.name == name)
+        }
+    }
+
+    pub fn find_skin_mut(&mut self, name: &str) -> Option<&mut Skin> {
+        if name == "default" {
+            Some(&mut self.default_skin)
+        } else {
+            self.skins.iter_mut().find(|s| s.name == name)
+        }
+    }
+
+    /// Resolve an attachment using Spine 4.2 precedence: active named skin first, then `default_skin`.
+    pub fn get_attachment(
+        &self,
+        skin_name: Option<&str>,
+        slot: &str,
+        att_name: &str,
+    ) -> Option<&Attachment> {
+        if let Some(sname) = skin_name
+            && sname != "default"
+            && let Some(skin) = self.skins.iter().find(|s| s.name == sname)
+            && let Some(att) = skin.get(slot, att_name)
+        {
+            return Some(att);
+        }
+        self.default_skin.get(slot, att_name)
+    }
+
+    pub fn add_event(&mut self, event: EventData) -> usize {
+        if let Some(idx) = self.find_event(&event.name) {
+            self.events[idx] = event;
+            return idx;
+        }
+        let idx = self.events.len();
+        self.events.push(event);
+        idx
+    }
+
+    pub fn find_event(&self, name: &str) -> Option<usize> {
+        self.events.iter().position(|e| e.name == name)
     }
 
     pub fn find_bone(&self, name: &str) -> Option<usize> {
@@ -464,6 +563,8 @@ pub struct SkeletonPose {
     pub y: f32,
     pub scale_x: f32,
     pub scale_y: f32,
+    /// Optional active named skin (`None` uses `"default"`).
+    pub active_skin: Option<String>,
     pub bones: Vec<BonePose>,
     pub slots: Vec<SlotPose>,
     /// Runtime draw order (indices into `SkeletonData::slots`).
@@ -484,6 +585,7 @@ impl SkeletonPose {
             y: 0.0,
             scale_x: 1.0,
             scale_y: 1.0,
+            active_skin: None,
             bones,
             slots,
             draw_order,
@@ -492,12 +594,17 @@ impl SkeletonPose {
         }
     }
 
+    pub fn set_skin(&mut self, skin_name: Option<impl Into<String>>) {
+        self.active_skin = skin_name.map(Into::into);
+    }
+
     pub fn set_to_setup_pose(&mut self, data: &SkeletonData) {
         for (bp, bd) in self.bones.iter_mut().zip(data.bones.iter()) {
             bp.reset_to(bd);
         }
         for (sp, sd) in self.slots.iter_mut().zip(data.slots.iter()) {
             sp.color = sd.color;
+            sp.dark_color = sd.dark_color;
             sp.attachment = sd.attachment.clone();
         }
         self.draw_order.clear();

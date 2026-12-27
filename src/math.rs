@@ -535,6 +535,14 @@ impl Color {
     }
 
     #[inline]
+    pub fn from_rgb_hex(hex: u32) -> Self {
+        let r = ((hex >> 16) & 0xff) as u8;
+        let g = ((hex >> 8) & 0xff) as u8;
+        let b = (hex & 0xff) as u8;
+        Self::from_rgba8(r, g, b, 255)
+    }
+
+    #[inline]
     pub fn to_rgba8(self) -> [u8; 4] {
         [
             (self.r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
@@ -547,6 +555,11 @@ impl Color {
     pub fn to_hex_string(self) -> String {
         let [r, g, b, a] = self.to_rgba8();
         format!("{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+
+    pub fn to_rgb_hex_string(self) -> String {
+        let [r, g, b, _] = self.to_rgba8();
+        format!("{r:02x}{g:02x}{b:02x}")
     }
 
     #[inline]

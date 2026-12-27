@@ -15,7 +15,10 @@ use crate::animation::{AnimationState, RigAsset, TrackEntry};
 use crate::atlas::TextureAtlas;
 use crate::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use crate::eval::{evaluate_and_autofix, evaluate_rig};
-use crate::export::{export_apng_file, export_gif_file, export_sprite_sheet, export_video_ffmpeg};
+use crate::export::{
+    export_apng_file, export_gif_file, export_html_preview, export_sprite_sheet,
+    export_video_ffmpeg,
+};
 use crate::json::{JsonValue, parse_json};
 use crate::renderer::{
     DebugOverlayConfig, RenderConfig, compose_contact_sheet, render_sequence_parallel,
@@ -311,7 +314,7 @@ impl McpServer {
             written.push(format!("{}/{}", out_dir, atlas.page_name));
         }
 
-        if (want("spritesheet") || want("apng") || want("gif") || want("mp4"))
+        if (want("spritesheet") || want("html") || want("apng") || want("gif") || want("mp4"))
             && !rig.animations.is_empty()
         {
             let anim_idx = anim_name
@@ -344,6 +347,17 @@ impl McpServer {
                 export_sprite_sheet(&frames, 8, fps as f32, &spng, &sjson)?;
                 written.push(spng.display().to_string());
                 written.push(sjson.display().to_string());
+            }
+            if want("html") {
+                let p = out_p.join(format!("{}_{}_preview.html", rig.skeleton.name, clip.name));
+                export_html_preview(
+                    &frames,
+                    8,
+                    fps as f32,
+                    &format!("{} | {}", rig.skeleton.name, clip.name),
+                    &p,
+                )?;
+                written.push(p.display().to_string());
             }
             if want("apng") {
                 let p = out_p.join(format!("{}_{}.apng", rig.skeleton.name, clip.name));
@@ -574,11 +588,11 @@ fn slim_5_tool_schemas() -> JsonValue {
         ),
         tool_schema(
             "tendo_export_assets",
-            "Export production runtime assets: Spine 4.2 JSON+.atlas+.png, SpriteSheet, APNG, GIF, and MP4.",
+            "Export production runtime assets: Spine 4.2 JSON+.atlas+.png, SpriteSheet, interactive HTML5 preview, APNG, GIF, and MP4.",
             vec![
                 ("rig_id", "Compiled rig identifier"),
                 ("out_dir", "Destination output directory"),
-                ("formats", "Comma-separated: spine,spritesheet,apng,gif,mp4"),
+                ("formats", "Comma-separated: spine,spritesheet,html,apng,gif,mp4"),
                 ("fps", "Playback frame rate (default 60)"),
             ],
             &["rig_id", "out_dir"],

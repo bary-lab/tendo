@@ -68,6 +68,56 @@ pub struct ColorKeyframe {
     pub curve: Curve,
 }
 
+/// Spine 4.2 Two-Color Tint (`rgba2`) keyframe pairing light RGBA with dark RGB tint.
+#[derive(Debug, Clone)]
+pub struct TwoColorKeyframe {
+    pub time: f32,
+    pub light: Color,
+    pub dark: Color,
+    pub curve: Curve,
+}
+
+/// Spine 4.2 timed animation event keyframe (SFX, VFX, gameplay cue).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventKeyframe {
+    pub time: f32,
+    pub name: String,
+    pub int_value: i32,
+    pub float_value: f32,
+    pub string_value: String,
+    pub volume: f32,
+    pub balance: f32,
+}
+
+impl EventKeyframe {
+    pub fn new(time: f32, name: impl Into<String>) -> Self {
+        Self {
+            time,
+            name: name.into(),
+            int_value: 0,
+            float_value: 0.0,
+            string_value: String::new(),
+            volume: 1.0,
+            balance: 0.0,
+        }
+    }
+
+    pub fn with_int(mut self, v: i32) -> Self {
+        self.int_value = v;
+        self
+    }
+
+    pub fn with_float(mut self, v: f32) -> Self {
+        self.float_value = v;
+        self
+    }
+
+    pub fn with_string(mut self, s: impl Into<String>) -> Self {
+        self.string_value = s.into();
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AttachmentKeyframe {
     pub time: f32,
@@ -112,6 +162,12 @@ pub struct SlotColorTimeline {
 }
 
 #[derive(Debug, Clone)]
+pub struct SlotTwoColorTimeline {
+    pub slot_index: usize,
+    pub frames: Vec<TwoColorKeyframe>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SlotAttachmentTimeline {
     pub slot_index: usize,
     pub frames: Vec<AttachmentKeyframe>,
@@ -138,7 +194,7 @@ pub struct IkMixTimeline {
     pub frames: Vec<ScalarKeyframe>,
 }
 
-/// Complete animation clip containing bone, slot, blendshape, FFD deform, and IK timelines.
+/// Complete animation clip containing bone, slot, blendshape, FFD deform, IK, and event timelines.
 #[derive(Debug, Clone)]
 pub struct AnimationClip {
     pub name: String,
@@ -149,10 +205,12 @@ pub struct AnimationClip {
     pub bone_scale: Vec<BoneScaleTimeline>,
     pub bone_shear: Vec<BoneShearTimeline>,
     pub slot_color: Vec<SlotColorTimeline>,
+    pub slot_two_color: Vec<SlotTwoColorTimeline>,
     pub slot_attachment: Vec<SlotAttachmentTimeline>,
     pub blendshapes: Vec<BlendShapeTimeline>,
     pub deforms: Vec<DeformTimeline>,
     pub ik_mix: Vec<IkMixTimeline>,
+    pub events: Vec<EventKeyframe>,
 }
 
 /// Parameters controlling how an `AnimationClip` is sampled onto a `SkeletonPose`.
@@ -175,10 +233,80 @@ impl AnimationClip {
             bone_scale: Vec::new(),
             bone_shear: Vec::new(),
             slot_color: Vec::new(),
+            slot_two_color: Vec::new(),
             slot_attachment: Vec::new(),
             blendshapes: Vec::new(),
             deforms: Vec::new(),
             ik_mix: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    pub fn add_slot_two_color(&mut self, slot_index: usize, frames: Vec<TwoColorKeyframe>) {
+        self.slot_two_color
+            .push(SlotTwoColorTimeline { slot_index, frames });
+    }
+
+    pub fn add_event(&mut self, ev: EventKeyframe) {
+        self.events.push(ev);
+        self.events.sort_by(|a, b| a.time.total_cmp(&b.time));
+    }
+
+    /// Collect animation events firing between `(prev_time, cur_time]` (handles loop wrap-around
+    /// and `prev_time < 0.0` so events at `t == 0.0` fire cleanly on the first frame).
+    pub fn collect_events(&self, prev_time: f32, cur_time: f32, out: &mut Vec<EventKeyframe>) {
+        if self.events.is_empty() || cur_time < prev_time {
+            return;
+        }
+        let eps = 1e-6;
+        if self.looped && self.duration > 1e-5 {
+            if prev_time < 0.0 {
+                let c = cur_time.rem_euclid(self.duration);
+                for ev in &self.events {
+                    if ev.time <= c + eps {
+                        out.push(ev.clone());
+                    }
+                }
+                return;
+            }
+            let span = cur_time - prev_time;
+            if span >= self.duration - eps {
+                for ev in &self.events {
+                    out.push(ev.clone());
+                }
+                return;
+            }
+            let p = prev_time.rem_euclid(self.duration);
+            let c = cur_time.rem_euclid(self.duration);
+            if c >= p {
+                for ev in &self.events {
+                    if ev.time > p + eps && ev.time <= c + eps {
+                        out.push(ev.clone());
+                    }
+                }
+            } else {
+                for ev in &self.events {
+                    if ev.time > p + eps && ev.time <= self.duration + eps {
+                        out.push(ev.clone());
+                    }
+                }
+                for ev in &self.events {
+                    if ev.time <= c + eps {
+                        out.push(ev.clone());
+                    }
+                }
+            }
+        } else {
+            for ev in &self.events {
+                let after_prev = if prev_time < 0.0 {
+                    ev.time >= -eps
+                } else {
+                    ev.time > prev_time + eps
+                };
+                if after_prev && ev.time <= cur_time + eps {
+                    out.push(ev.clone());
+                }
+            }
         }
     }
 
@@ -331,6 +459,19 @@ impl AnimationClip {
             }
         }
 
+        // Slot two-color tint (light RGBA + dark RGB)
+        for tl in &self.slot_two_color {
+            if tl.slot_index >= pose.slots.len() {
+                continue;
+            }
+            if let Some((light, dark)) = sample_two_color(&tl.frames, t) {
+                let sp = &mut pose.slots[tl.slot_index];
+                sp.color = sp.color.lerp(light, a);
+                let cur_dark = sp.dark_color.unwrap_or(Color::BLACK);
+                sp.dark_color = Some(cur_dark.lerp(dark, a));
+            }
+        }
+
         // Slot attachment switching
         for tl in &self.slot_attachment {
             if tl.slot_index >= pose.slots.len() || tl.frames.is_empty() {
@@ -457,6 +598,26 @@ fn sample_color(frames: &[ColorKeyframe], t: f32) -> Option<Color> {
     Some(k0.color.lerp(k1.color, f))
 }
 
+fn sample_two_color(frames: &[TwoColorKeyframe], t: f32) -> Option<(Color, Color)> {
+    if frames.is_empty() {
+        return None;
+    }
+    if frames.len() == 1 || t <= frames[0].time {
+        return Some((frames[0].light, frames[0].dark));
+    }
+    let last = frames.len() - 1;
+    if t >= frames[last].time {
+        return Some((frames[last].light, frames[last].dark));
+    }
+    let idx = frames.partition_point(|k| k.time <= t).saturating_sub(1);
+    let k0 = &frames[idx];
+    let k1 = &frames[(idx + 1).min(last)];
+    let span = (k1.time - k0.time).max(1e-6);
+    let p = ((t - k0.time) / span).clamp(0.0, 1.0);
+    let f = k0.curve.evaluate(p);
+    Some((k0.light.lerp(k1.light, f), k0.dark.lerp(k1.dark, f)))
+}
+
 fn sample_deform(frames: &[DeformKeyframe], t: f32) -> Option<Vec<Vec2>> {
     if frames.is_empty() {
         return None;
@@ -497,6 +658,8 @@ pub struct TrackEntry {
     pub track_index: usize,
     pub clip_index: usize,
     pub time: f32,
+    /// Last track time evaluated for animation events (`< 0.0` before first step).
+    pub last_event_time: f32,
     pub time_scale: f32,
     pub alpha: f32,
     pub mix_blend: MixBlend,
@@ -513,6 +676,7 @@ impl TrackEntry {
             track_index,
             clip_index,
             time: 0.0,
+            last_event_time: -1.0,
             time_scale: 1.0,
             alpha: 1.0,
             mix_blend: MixBlend::Replace,
@@ -561,6 +725,31 @@ impl AnimationState {
         for tr in &mut self.tracks {
             let scaled_dt = dt * tr.time_scale;
             tr.time += scaled_dt;
+            if let Some((_, ref mut prev_t)) = tr.prev_clip {
+                *prev_t += scaled_dt;
+                tr.mix_time += dt;
+                if tr.mix_time >= tr.mix_duration {
+                    tr.prev_clip = None;
+                }
+            }
+        }
+    }
+
+    /// Advance all tracks by `dt` and emit any timed `EventKeyframe`s triggered during this step.
+    pub fn update_with_events(
+        &mut self,
+        clips: &[AnimationClip],
+        dt: f32,
+        out_events: &mut Vec<EventKeyframe>,
+    ) {
+        for tr in &mut self.tracks {
+            let prev_ev_t = tr.last_event_time;
+            let scaled_dt = dt * tr.time_scale;
+            tr.time += scaled_dt;
+            if let Some(clip) = clips.get(tr.clip_index) {
+                clip.collect_events(prev_ev_t, tr.time, out_events);
+            }
+            tr.last_event_time = tr.time;
             if let Some((_, ref mut prev_t)) = tr.prev_clip {
                 *prev_t += scaled_dt;
                 tr.mix_time += dt;

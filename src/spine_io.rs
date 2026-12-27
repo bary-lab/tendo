@@ -12,7 +12,7 @@ use crate::atlas::TextureAtlas;
 use crate::constraints::{PositionMode, RotateMode, SpacingMode};
 use crate::json::{JsonValue, parse_json};
 use crate::math::{Aabb, Color, Vec2};
-use crate::skeleton::{Attachment, BlendMode, InheritMode, MeshAttachment};
+use crate::skeleton::{Attachment, BlendMode, EventData, InheritMode, MeshAttachment, SkeletonData, Skin};
 
 const SPINE_VERSION: &str = "4.2.36";
 
@@ -106,6 +106,9 @@ pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
             ];
             if s.color != Color::WHITE {
                 e.push(("color", JsonValue::String(s.color.to_hex_string())));
+            }
+            if let Some(dark) = s.dark_color {
+                e.push(("dark", JsonValue::String(dark.to_rgb_hex_string())));
             }
             if let Some(att) = &s.attachment {
                 e.push(("attachment", JsonValue::String(att.clone())));
@@ -271,12 +274,64 @@ pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
         root_entries.push(("physics".into(), JsonValue::Array(phys_arr)));
     }
 
-    // Skins
+    // Skins (default + all named skins)
+    let mut skins_arr = vec![serialize_skin(skel, &skel.default_skin)];
+    for skin in &skel.skins {
+        skins_arr.push(serialize_skin(skel, skin));
+    }
+    root_entries.push(("skins".into(), JsonValue::Array(skins_arr)));
+
+    // Events (setup-pose event definitions + auto-registered animation event names)
+    let mut all_events: Vec<EventData> = skel.events.clone();
+    for clip in &rig.animations {
+        for ev in &clip.events {
+            if !all_events.iter().any(|e| e.name == ev.name) {
+                all_events.push(EventData::new(&ev.name));
+            }
+        }
+    }
+    if !all_events.is_empty() {
+        let mut ev_entries = Vec::with_capacity(all_events.len());
+        for ev in &all_events {
+            let mut fields: Vec<(&str, JsonValue)> = Vec::new();
+            if ev.int_value != 0 {
+                fields.push(("int", JsonValue::int(ev.int_value as i64)));
+            }
+            if ev.float_value.abs() > 1e-6 {
+                fields.push(("float", JsonValue::num(ev.float_value)));
+            }
+            if !ev.string_value.is_empty() {
+                fields.push(("string", JsonValue::String(ev.string_value.clone())));
+            }
+            if let Some(audio) = &ev.audio_path {
+                fields.push(("audio", JsonValue::String(audio.clone())));
+                if (ev.volume - 1.0).abs() > 1e-5 {
+                    fields.push(("volume", JsonValue::num(ev.volume)));
+                }
+                if ev.balance.abs() > 1e-5 {
+                    fields.push(("balance", JsonValue::num(ev.balance)));
+                }
+            }
+            ev_entries.push((ev.name.clone(), JsonValue::obj(fields)));
+        }
+        root_entries.push(("events".into(), JsonValue::Object(ev_entries)));
+    }
+
+    // Animations
+    let mut anim_entries = Vec::new();
+    for clip in &rig.animations {
+        anim_entries.push((clip.name.clone(), serialize_animation(rig, clip)));
+    }
+    root_entries.push(("animations".into(), JsonValue::Object(anim_entries)));
+
+    JsonValue::Object(root_entries)
+}
+
+fn serialize_skin(skel: &SkeletonData, skin: &Skin) -> JsonValue {
     let mut slot_map: Vec<(String, Vec<(String, JsonValue)>)> = Vec::new();
     for sd in &skel.slots {
         let mut att_entries = Vec::new();
-        let mut matching: Vec<(&String, &Attachment)> = skel
-            .default_skin
+        let mut matching: Vec<(&String, &Attachment)> = skin
             .attachments
             .iter()
             .filter(|((sname, _), _)| sname == &sd.name)
@@ -352,20 +407,10 @@ pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
             .map(|(slot, atts)| (slot, JsonValue::Object(atts)))
             .collect(),
     );
-    let skins_json = JsonValue::Array(vec![JsonValue::obj(vec![
-        ("name", JsonValue::String("default".into())),
+    JsonValue::obj(vec![
+        ("name", JsonValue::String(skin.name.clone())),
         ("attachments", skin_attachments),
-    ])]);
-    root_entries.push(("skins".into(), skins_json));
-
-    // Animations
-    let mut anim_entries = Vec::new();
-    for clip in &rig.animations {
-        anim_entries.push((clip.name.clone(), serialize_animation(rig, clip)));
-    }
-    root_entries.push(("animations".into(), JsonValue::Object(anim_entries)));
-
-    JsonValue::Object(root_entries)
+    ])
 }
 
 fn serialize_mesh_attachment(m: &MeshAttachment) -> JsonValue {
@@ -565,7 +610,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
         anim_obj.push(("bones".into(), JsonValue::Object(entries)));
     }
 
-    // 2. Slots (color / attachment)
+    // 2. Slots (color / two-color rgba2 / attachment)
     let mut slot_timelines: HashMap<usize, Vec<(String, JsonValue)>> = HashMap::new();
     for tl in &clip.slot_color {
         let keys: Vec<JsonValue> = tl
@@ -582,6 +627,27 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
             .entry(tl.slot_index)
             .or_default()
             .push(("rgba".into(), JsonValue::Array(keys)));
+    }
+    for tl in &clip.slot_two_color {
+        let keys: Vec<JsonValue> = tl
+            .frames
+            .iter()
+            .map(|k| {
+                let mut e = vec![
+                    ("time", JsonValue::num(k.time)),
+                    ("light", JsonValue::String(k.light.to_hex_string())),
+                    ("dark", JsonValue::String(k.dark.to_rgb_hex_string())),
+                ];
+                if matches!(k.curve, Curve::Stepped) {
+                    e.push(("curve", JsonValue::String("stepped".into())));
+                }
+                JsonValue::obj(e)
+            })
+            .collect();
+        slot_timelines
+            .entry(tl.slot_index)
+            .or_default()
+            .push(("rgba2".into(), JsonValue::Array(keys)));
     }
     for tl in &clip.slot_attachment {
         let keys: Vec<JsonValue> = tl
@@ -722,6 +788,37 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
             }
         }
         anim_obj.push(("ik".into(), JsonValue::Object(ik_entries)));
+    }
+
+    // 5. Event keyframes
+    if !clip.events.is_empty() {
+        let ev_keys: Vec<JsonValue> = clip
+            .events
+            .iter()
+            .map(|ev| {
+                let mut e = vec![
+                    ("time", JsonValue::num(ev.time)),
+                    ("name", JsonValue::String(ev.name.clone())),
+                ];
+                if ev.int_value != 0 {
+                    e.push(("int", JsonValue::int(ev.int_value as i64)));
+                }
+                if ev.float_value.abs() > 1e-6 {
+                    e.push(("float", JsonValue::num(ev.float_value)));
+                }
+                if !ev.string_value.is_empty() {
+                    e.push(("string", JsonValue::String(ev.string_value.clone())));
+                }
+                if (ev.volume - 1.0).abs() > 1e-5 {
+                    e.push(("volume", JsonValue::num(ev.volume)));
+                }
+                if ev.balance.abs() > 1e-5 {
+                    e.push(("balance", JsonValue::num(ev.balance)));
+                }
+                JsonValue::obj(e)
+            })
+            .collect();
+        anim_obj.push(("events".into(), JsonValue::Array(ev_keys)));
     }
 
     JsonValue::Object(anim_obj)
@@ -953,8 +1050,9 @@ pub struct SpineValidationReport {
 /// constraints, plus bone/slot/IK/deform animation timelines with Bézier curves!
 pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigAsset, String> {
     use crate::animation::{
-        AttachmentKeyframe, ColorKeyframe, DeformKeyframe, DeformTimeline, IkMixTimeline,
-        ScalarKeyframe, SlotAttachmentTimeline, SlotColorTimeline, Vec2Keyframe,
+        AttachmentKeyframe, ColorKeyframe, DeformKeyframe, DeformTimeline, EventKeyframe,
+        IkMixTimeline, ScalarKeyframe, SlotAttachmentTimeline, SlotColorTimeline,
+        SlotTwoColorTimeline, TwoColorKeyframe, Vec2Keyframe,
     };
     use crate::constraints::{
         ConstraintRig, FabrikConstraintData, IkConstraintData, PathConstraintData,
@@ -962,8 +1060,8 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
     };
     use crate::physics::{PhysicsChainData, PhysicsSolver};
     use crate::skeleton::{
-        BoneData, BoneWeight, ClippingAttachment, PathAttachment, RegionAttachment, SkeletonData,
-        SkinningMode, SlotData,
+        BoneData, BoneWeight, ClippingAttachment, PathAttachment, RegionAttachment, SkinningMode,
+        SlotData,
     };
 
     let root = parse_json(json_str)?;
@@ -1026,6 +1124,11 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
             {
                 sd.color = Color::from_hex(val);
             }
+            if let Some(hex) = s.get("dark").and_then(|v| v.as_str())
+                && let Ok(val) = u32::from_str_radix(hex, 16)
+            {
+                sd.dark_color = Some(Color::from_rgb_hex(val));
+            }
             if let Some(bl) = s.get("blend").and_then(|v| v.as_str()) {
                 sd.blend = BlendMode::from_str_loose(bl);
             }
@@ -1033,10 +1136,18 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
         }
     }
 
-    // 3. Skins (default skin)
+    // 3. Skins (default + named skins)
     if let Some(skins_arr) = root.get("skins").and_then(|v| v.as_array()) {
         for skin in skins_arr {
+            let skin_name = skin
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let mut parsed_skin = Skin::new(skin_name);
             let Some(atts_obj) = skin.get("attachments").and_then(|v| v.as_object()) else {
+                if skin_name != "default" {
+                    skel.add_skin(parsed_skin);
+                }
                 continue;
             };
             for (sname, slot_atts) in atts_obj {
@@ -1112,7 +1223,7 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                                 .unwrap_or(aname)
                                 .to_string();
                             let hull_len = att.get("hull").and_then(|v| v.as_i64()).unwrap_or(0) as usize;
-                            skel.default_skin.insert(
+                            parsed_skin.insert(
                                 sname.clone(),
                                 Attachment::Mesh(MeshAttachment {
                                     name: aname.clone(),
@@ -1183,7 +1294,7 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                                     }
                                 }
                             }
-                            skel.default_skin.insert(
+                            parsed_skin.insert(
                                 sname.clone(),
                                 Attachment::Clipping(ClippingAttachment {
                                     name: aname.clone(),
@@ -1210,7 +1321,7 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                                 .and_then(|v| v.as_array())
                                 .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect())
                                 .unwrap_or_default();
-                            skel.default_skin.insert(
+                            parsed_skin.insert(
                                 sname.clone(),
                                 Attachment::Path(PathAttachment {
                                     name: aname.clone(),
@@ -1227,7 +1338,7 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                                 .and_then(|v| v.as_str())
                                 .unwrap_or(aname)
                                 .to_string();
-                            skel.default_skin.insert(
+                            parsed_skin.insert(
                                 sname.clone(),
                                 Attachment::Region(RegionAttachment {
                                     name: aname.clone(),
@@ -1246,6 +1357,29 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                     }
                 }
             }
+            if skin_name == "default" {
+                skel.default_skin = parsed_skin;
+            } else {
+                skel.add_skin(parsed_skin);
+            }
+        }
+    }
+
+    // 3b. Events definitions
+    if let Some(ev_obj) = root.get("events").and_then(|v| v.as_object()) {
+        for (ename, eval) in ev_obj {
+            let mut ev = EventData::new(ename);
+            ev.int_value = eval.get("int").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            ev.float_value = eval.get("float").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            ev.string_value = eval
+                .get("string")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            ev.audio_path = eval.get("audio").and_then(|v| v.as_str()).map(String::from);
+            ev.volume = eval.get("volume").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            ev.balance = eval.get("balance").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            skel.add_event(ev);
         }
     }
 
@@ -1446,6 +1580,40 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                             frames,
                         });
                     }
+                    if let Some(rgba2_arr) = stl.get("rgba2").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::new();
+                        for k in rgba2_arr {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            duration = duration.max(t);
+                            let light = k
+                                .get("light")
+                                .and_then(|v| v.as_str())
+                                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                .map(Color::from_hex)
+                                .unwrap_or(Color::WHITE);
+                            let dark = k
+                                .get("dark")
+                                .and_then(|v| v.as_str())
+                                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                .map(Color::from_rgb_hex)
+                                .unwrap_or(Color::BLACK);
+                            let curve = if k.get("curve").and_then(|v| v.as_str()) == Some("stepped") {
+                                Curve::Stepped
+                            } else {
+                                Curve::Linear
+                            };
+                            frames.push(TwoColorKeyframe {
+                                time: t,
+                                light,
+                                dark,
+                                curve,
+                            });
+                        }
+                        clip.slot_two_color.push(SlotTwoColorTimeline {
+                            slot_index: si,
+                            frames,
+                        });
+                    }
                     if let Some(att_arr) = stl.get("attachment").and_then(|v| v.as_array()) {
                         let mut frames = Vec::new();
                         for k in att_arr {
@@ -1532,6 +1700,45 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                             frames,
                         });
                     }
+                }
+            }
+
+            // Event keyframes
+            if let Some(ev_arr) = aval.get("events").and_then(|v| v.as_array()) {
+                for k in ev_arr {
+                    let Some(ename) = k.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    duration = duration.max(t);
+                    let def = skel.find_event(ename).map(|i| &skel.events[i]);
+                    let mut ev = EventKeyframe::new(t, ename);
+                    ev.int_value = k
+                        .get("int")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32)
+                        .unwrap_or_else(|| def.map_or(0, |d| d.int_value));
+                    ev.float_value = k
+                        .get("float")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32)
+                        .unwrap_or_else(|| def.map_or(0.0, |d| d.float_value));
+                    ev.string_value = k
+                        .get("string")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| def.map_or_else(String::new, |d| d.string_value.clone()));
+                    ev.volume = k
+                        .get("volume")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32)
+                        .unwrap_or_else(|| def.map_or(1.0, |d| d.volume));
+                    ev.balance = k
+                        .get("balance")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32)
+                        .unwrap_or_else(|| def.map_or(0.0, |d| d.balance));
+                    clip.add_event(ev);
                 }
             }
 
@@ -1718,5 +1925,143 @@ mod tests {
         } else {
             panic!("missing body mesh after import");
         }
+    }
+
+    #[test]
+    fn spine_4_2_named_skins_events_and_two_color_tint_json_roundtrip() {
+        use crate::animation::{
+            AnimationState, EventKeyframe, TrackEntry, TwoColorKeyframe,
+        };
+        use crate::skeleton::RegionAttachment;
+
+        let mut skel = SkeletonData::new("hero_v41");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let mut slot = SlotData::new("weapon", root);
+        slot.color = Color::from_rgba8(240, 220, 180, 255);
+        slot.dark_color = Some(Color::from_rgba8(64, 16, 128, 255));
+        skel.add_slot(slot);
+        skel.compute_bind_poses();
+
+        skel.default_skin.insert(
+            "weapon",
+            Attachment::Region(RegionAttachment {
+                name: "weapon".into(),
+                region_name: "steel_blade".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 40.0,
+                height: 12.0,
+                color: Color::WHITE,
+            }),
+        );
+        let mut gold_skin = Skin::new("gold_blade");
+        gold_skin.insert(
+            "weapon",
+            Attachment::Region(RegionAttachment {
+                name: "weapon".into(),
+                region_name: "gold_blade_tex".into(),
+                x: 2.0,
+                y: 1.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 44.0,
+                height: 14.0,
+                color: Color::WHITE,
+            }),
+        );
+        skel.add_skin(gold_skin);
+
+        let mut hit_def = EventData::new("hit_frame");
+        hit_def.int_value = 1;
+        hit_def.float_value = 0.75;
+        hit_def.string_value = "slash_sfx".into();
+        hit_def.audio_path = Some("sfx/slash.wav".into());
+        skel.add_event(hit_def);
+
+        let mut clip = AnimationClip::new("attack", 1.0, true);
+        clip.add_slot_two_color(
+            0,
+            vec![
+                TwoColorKeyframe {
+                    time: 0.0,
+                    light: Color::WHITE,
+                    dark: Color::from_rgba8(0, 0, 0, 255),
+                    curve: Curve::Linear,
+                },
+                TwoColorKeyframe {
+                    time: 0.5,
+                    light: Color::from_rgba8(255, 200, 120, 255),
+                    dark: Color::from_rgba8(200, 32, 16, 255),
+                    curve: Curve::Linear,
+                },
+                TwoColorKeyframe {
+                    time: 1.0,
+                    light: Color::WHITE,
+                    dark: Color::from_rgba8(0, 0, 0, 255),
+                    curve: Curve::Linear,
+                },
+            ],
+        );
+        clip.add_event(
+            EventKeyframe::new(0.0, "hit_frame")
+                .with_int(10)
+                .with_string("start"),
+        );
+        clip.add_event(
+            EventKeyframe::new(0.45, "hit_frame")
+                .with_int(42)
+                .with_float(1.5)
+                .with_string("impact"),
+        );
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: Default::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let json_str = export_spine_json_value(&rig).to_json_string(true);
+        validate_spine_json(&json_str).expect("valid Spine 4.2 JSON with skins/events/rgba2");
+        assert!(json_str.contains("\"gold_blade\""));
+        assert!(json_str.contains("\"events\""));
+        assert!(json_str.contains("\"rgba2\""));
+        assert!(json_str.contains("\"dark\""));
+
+        let rt = import_spine_json(&json_str, "hero_v41_rt").expect("reimport json");
+        assert_eq!(rt.skeleton.skins.len(), 1);
+        assert_eq!(rt.skeleton.skins[0].name, "gold_blade");
+        match rt.skeleton.get_attachment(Some("gold_blade"), "weapon", "weapon") {
+            Some(Attachment::Region(r)) => assert_eq!(r.region_name, "gold_blade_tex"),
+            other => panic!("expected gold_blade region, got {other:?}"),
+        }
+        assert!(rt.skeleton.slots[0].dark_color.is_some());
+        let dc = rt.skeleton.slots[0].dark_color.unwrap().to_rgba8();
+        assert_eq!([dc[0], dc[1], dc[2]], [64, 16, 128]);
+        assert_eq!(rt.skeleton.events.len(), 1);
+        assert_eq!(rt.skeleton.events[0].audio_path.as_deref(), Some("sfx/slash.wav"));
+        assert_eq!(rt.animations[0].slot_two_color.len(), 1);
+        assert_eq!(rt.animations[0].events.len(), 2);
+
+        // Runtime event evaluation across loop wrap-around!
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, 0));
+        let mut fired = Vec::new();
+        st.update_with_events(&rt.animations, 0.2, &mut fired);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].string_value, "start");
+        fired.clear();
+        st.update_with_events(&rt.animations, 0.3, &mut fired); // t = 0.5
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].int_value, 42);
+        assert_eq!(fired[0].string_value, "impact");
+        fired.clear();
+        st.update_with_events(&rt.animations, 0.6, &mut fired); // wraps 0.5 -> 1.1 (0.1)
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].string_value, "start");
     }
 }

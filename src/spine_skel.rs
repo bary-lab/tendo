@@ -16,8 +16,8 @@ use std::path::Path;
 
 use crate::animation::{
     AnimationClip, AttachmentKeyframe, ColorKeyframe, Curve, DeformKeyframe, DeformTimeline,
-    IkMixTimeline, RigAsset, ScalarKeyframe, SlotAttachmentTimeline, SlotColorTimeline,
-    Vec2Keyframe, sample_scalar,
+    EventKeyframe, IkMixTimeline, RigAsset, ScalarKeyframe, SlotAttachmentTimeline,
+    SlotColorTimeline, SlotTwoColorTimeline, TwoColorKeyframe, Vec2Keyframe, sample_scalar,
 };
 use crate::atlas::TextureAtlas;
 use crate::constraints::{
@@ -27,8 +27,8 @@ use crate::constraints::{
 use crate::math::{Aabb, Color, Vec2};
 use crate::physics::{PhysicsChainData, PhysicsSolver};
 use crate::skeleton::{
-    Attachment, BlendMode, BoneData, BoneWeight, ClippingAttachment, InheritMode, MeshAttachment,
-    PathAttachment, RegionAttachment, SkeletonData, SkinningMode, SlotData,
+    Attachment, BlendMode, BoneData, BoneWeight, ClippingAttachment, EventData, InheritMode,
+    MeshAttachment, PathAttachment, RegionAttachment, SkeletonData, Skin, SkinningMode, SlotData,
 };
 
 const SPINE_VERSION: &str = "4.2.36";
@@ -42,6 +42,7 @@ const ATT_CLIPPING: u8 = 6;
 // Timeline type tags
 const SLOT_ATTACHMENT: u8 = 0;
 const SLOT_RGBA: u8 = 1;
+const SLOT_RGBA2: u8 = 3;
 
 const BONE_ROTATE: u8 = 0;
 const BONE_TRANSLATE: u8 = 1;
@@ -293,6 +294,11 @@ fn color_to_rgba_u32(c: Color) -> u32 {
     ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32)
 }
 
+fn color_to_rgb_u32(c: Color) -> u32 {
+    let [r, g, b, _] = c.to_rgba8();
+    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
 fn rgba_u32_to_color(v: u32) -> Color {
     Color::from_hex(v)
 }
@@ -355,7 +361,7 @@ pub fn export_spine_skel(rig: &RigAsset) -> Vec<u8> {
         body.write_string(Some(&s.name));
         body.write_varint(s.bone_index as i32, true);
         body.write_u32(color_to_rgba_u32(s.color));
-        body.write_u32(0xFFFF_FFFF); // dark color (unused)
+        body.write_u32(s.dark_color.map(color_to_rgb_u32).unwrap_or(0xFFFF_FFFF));
         body.write_string_ref(s.attachment.as_deref());
         body.write_varint(blend_to_i32(s.blend), true);
     }
@@ -490,40 +496,45 @@ pub fn export_spine_skel(rig: &RigAsset) -> Vec<u8> {
         }
     }
 
-    // 7. Default skin
-    let mut slot_groups: Vec<(usize, Vec<(&String, &Attachment)>)> = Vec::new();
-    for (si, sd) in skel.slots.iter().enumerate() {
-        let mut matching: Vec<(&String, &Attachment)> = skel
-            .default_skin
-            .attachments
-            .iter()
-            .filter(|((sname, _), _)| sname == &sd.name)
-            .map(|((_, aname), att)| (aname, att))
-            .collect();
-        if !matching.is_empty() {
-            matching.sort_by(|a, b| a.0.cmp(b.0));
-            slot_groups.push((si, matching));
-        }
+    // 7. Default skin + named skins
+    write_skin_slots(&mut body, skel, &skel.default_skin);
+    body.write_varint(skel.skins.len() as i32, true);
+    for skin in &skel.skins {
+        body.write_string(Some(&skin.name));
+        body.write_varint(0, true); // skin-required bones
+        body.write_varint(0, true); // skin-required ik
+        body.write_varint(0, true); // skin-required transform
+        body.write_varint(0, true); // skin-required path
+        body.write_varint(0, true); // skin-required physics
+        write_skin_slots(&mut body, skel, skin);
     }
 
-    body.write_varint(slot_groups.len() as i32, true);
-    for (si, atts) in &slot_groups {
-        body.write_varint(*si as i32, true);
-        body.write_varint(atts.len() as i32, true);
-        for (aname, att) in atts {
-            body.write_string_ref(Some(aname));
-            write_attachment(&mut body, aname, att);
+    // 8. Events (setup definitions + auto-registered animation event names)
+    let mut all_events: Vec<EventData> = skel.events.clone();
+    for clip in &rig.animations {
+        for ev in &clip.events {
+            if !all_events.iter().any(|e| e.name == ev.name) {
+                all_events.push(EventData::new(&ev.name));
+            }
         }
     }
-    body.write_varint(0, true); // extra non-default skins count = 0
-
-    // 8. Events (0)
-    body.write_varint(0, true);
+    body.write_varint(all_events.len() as i32, true);
+    for ev in &all_events {
+        body.write_string(Some(&ev.name));
+        body.write_varint(ev.int_value, false);
+        body.write_f32(ev.float_value);
+        body.write_string(Some(&ev.string_value));
+        body.write_string(ev.audio_path.as_deref());
+        if ev.audio_path.is_some() {
+            body.write_f32(ev.volume);
+            body.write_f32(ev.balance);
+        }
+    }
 
     // 9. Animations
     body.write_varint(rig.animations.len() as i32, true);
     for clip in &rig.animations {
-        write_animation(&mut body, rig, clip);
+        write_animation(&mut body, rig, clip, &all_events);
     }
 
     // Assemble final buffer: Header + String Table + Body
@@ -564,6 +575,32 @@ pub fn export_spine_skel(rig: &RigAsset) -> Vec<u8> {
 
     out.buf.extend_from_slice(&body.buf);
     out.buf
+}
+
+fn write_skin_slots(w: &mut SkelWriter, skel: &SkeletonData, skin: &Skin) {
+    let mut slot_groups: Vec<(usize, Vec<(&String, &Attachment)>)> = Vec::new();
+    for (si, sd) in skel.slots.iter().enumerate() {
+        let mut matching: Vec<(&String, &Attachment)> = skin
+            .attachments
+            .iter()
+            .filter(|((sname, _), _)| sname == &sd.name)
+            .map(|((_, aname), att)| (aname, att))
+            .collect();
+        if !matching.is_empty() {
+            matching.sort_by(|a, b| a.0.cmp(b.0));
+            slot_groups.push((si, matching));
+        }
+    }
+
+    w.write_varint(slot_groups.len() as i32, true);
+    for (si, atts) in &slot_groups {
+        w.write_varint(*si as i32, true);
+        w.write_varint(atts.len() as i32, true);
+        for (aname, att) in atts {
+            w.write_string_ref(Some(aname));
+            write_attachment(w, aname, att);
+        }
+    }
 }
 
 fn write_attachment(w: &mut SkelWriter, key_name: &str, att: &Attachment) {
@@ -707,25 +744,39 @@ fn write_curve_2d(w: &mut SkelWriter, curve: Curve, t0: f32, t1: f32, p0: Vec2, 
     }
 }
 
-fn write_animation(w: &mut SkelWriter, rig: &RigAsset, clip: &AnimationClip) {
+fn write_animation(
+    w: &mut SkelWriter,
+    rig: &RigAsset,
+    clip: &AnimationClip,
+    all_events: &[EventData],
+) {
     let skel = &rig.skeleton;
     w.write_string(Some(&clip.name));
 
     // 1. Slot timelines grouped by slot_index
-    let mut slot_groups: HashMap<usize, (Option<&SlotAttachmentTimeline>, Option<&SlotColorTimeline>)> =
-        HashMap::new();
+    type SlotGroup<'a> = (
+        Option<&'a SlotAttachmentTimeline>,
+        Option<&'a SlotColorTimeline>,
+        Option<&'a SlotTwoColorTimeline>,
+    );
+    let mut slot_groups: HashMap<usize, SlotGroup<'_>> = HashMap::new();
     for tl in &clip.slot_attachment {
         slot_groups.entry(tl.slot_index).or_default().0 = Some(tl);
     }
     for tl in &clip.slot_color {
         slot_groups.entry(tl.slot_index).or_default().1 = Some(tl);
     }
+    for tl in &clip.slot_two_color {
+        slot_groups.entry(tl.slot_index).or_default().2 = Some(tl);
+    }
     let mut s_idxs: Vec<usize> = slot_groups.keys().copied().collect();
     s_idxs.sort_unstable();
     w.write_varint(s_idxs.len() as i32, true);
     for si in s_idxs {
-        let (att_tl, col_tl) = slot_groups[&si];
-        let tl_cnt = usize::from(att_tl.is_some()) + usize::from(col_tl.is_some());
+        let (att_tl, col_tl, col2_tl) = slot_groups[&si];
+        let tl_cnt = usize::from(att_tl.is_some())
+            + usize::from(col_tl.is_some())
+            + usize::from(col2_tl.is_some());
         w.write_varint(si as i32, true);
         w.write_varint(tl_cnt as i32, true);
         if let Some(tl) = att_tl {
@@ -742,6 +793,15 @@ fn write_animation(w: &mut SkelWriter, rig: &RigAsset, clip: &AnimationClip) {
             for k in &tl.frames {
                 w.write_f32(k.time);
                 w.write_u32(color_to_rgba_u32(k.color));
+            }
+        }
+        if let Some(tl) = col2_tl {
+            w.write_u8(SLOT_RGBA2);
+            w.write_varint(tl.frames.len() as i32, true);
+            for k in &tl.frames {
+                w.write_f32(k.time);
+                w.write_u32(color_to_rgba_u32(k.light));
+                w.write_u32(color_to_rgb_u32(k.dark));
             }
         }
     }
@@ -948,6 +1008,27 @@ fn write_animation(w: &mut SkelWriter, rig: &RigAsset, clip: &AnimationClip) {
             }
         }
     }
+
+    // 5. Event timeline
+    w.write_varint(clip.events.len() as i32, true);
+    for ev in &clip.events {
+        let ev_idx = all_events
+            .iter()
+            .position(|e| e.name == ev.name)
+            .unwrap_or(0);
+        w.write_f32(ev.time);
+        w.write_varint(ev_idx as i32, true);
+        w.write_varint(ev.int_value, false);
+        w.write_f32(ev.float_value);
+        w.write_string(Some(&ev.string_value));
+        if all_events
+            .get(ev_idx)
+            .is_some_and(|e| e.audio_path.is_some())
+        {
+            w.write_f32(ev.volume);
+            w.write_f32(ev.balance);
+        }
+    }
 }
 
 // ============================================================================
@@ -1026,11 +1107,14 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
         let sname = r.read_string()?.ok_or("slot missing name in .skel")?;
         let bidx = r.read_varint(true)? as usize;
         let rgba = r.read_u32()?;
-        let _dark = r.read_u32()?;
+        let dark_raw = r.read_u32()?;
         let att = r.read_string_ref()?;
         let blend = i32_to_blend(r.read_varint(true)?);
         let mut sd = SlotData::new(sname, bidx);
         sd.color = rgba_u32_to_color(rgba);
+        if dark_raw != 0xFFFF_FFFF {
+            sd.dark_color = Some(Color::from_rgb_hex(dark_raw));
+        }
         sd.attachment = att;
         sd.blend = blend;
         skel.add_slot(sd);
@@ -1173,29 +1257,41 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
         physics_chains.push(ch);
     }
 
-    // 7. Default skin
-    let skin_slots = r.read_varint(true)? as usize;
-    for _ in 0..skin_slots {
-        let si = r.read_varint(true)? as usize;
-        let sname = skel
-            .slots
-            .get(si)
-            .ok_or_else(|| format!("skin references invalid slot index {si}"))?
-            .name
-            .clone();
-        let att_count = r.read_varint(true)? as usize;
-        for _ in 0..att_count {
-            let aname = r
-                .read_string_ref()?
-                .ok_or("skin attachment missing key name")?;
-            let att = read_attachment(&mut r, &aname, &skel, nonessential)?;
-            skel.default_skin.insert(sname.clone(), att);
+    // 7. Default skin + named skins
+    let mut def_skin = Skin::new("default");
+    read_skin_slots(&mut r, &skel, &mut def_skin, nonessential)?;
+    skel.default_skin = def_skin;
+
+    let extra_skins = r.read_varint(true)? as usize;
+    for _ in 0..extra_skins {
+        let skin_name = r.read_string()?.unwrap_or_else(|| "skin".into());
+        // Skip optional skin-required bones/ik/transform/path/physics index lists
+        for _ in 0..5 {
+            let skip_cnt = r.read_varint(true)? as usize;
+            for _ in 0..skip_cnt {
+                let _ = r.read_varint(true)?;
+            }
         }
+        let mut skin = Skin::new(skin_name);
+        read_skin_slots(&mut r, &skel, &mut skin, nonessential)?;
+        skel.add_skin(skin);
     }
-    let _extra_skins = r.read_varint(true)?;
 
     // 8. Events
-    let _events = r.read_varint(true)?;
+    let event_count = r.read_varint(true)? as usize;
+    for _ in 0..event_count {
+        let ename = r.read_string()?.ok_or("event missing name in .skel")?;
+        let mut ev = EventData::new(ename);
+        ev.int_value = r.read_varint(false)?;
+        ev.float_value = r.read_f32()?;
+        ev.string_value = r.read_string()?.unwrap_or_default();
+        ev.audio_path = r.read_string()?;
+        if ev.audio_path.is_some() {
+            ev.volume = r.read_f32()?;
+            ev.balance = r.read_f32()?;
+        }
+        skel.add_event(ev);
+    }
 
     // 9. Animations
     let anim_count = r.read_varint(true)? as usize;
@@ -1210,6 +1306,33 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
         physics_chains,
         animations,
     })
+}
+
+fn read_skin_slots(
+    r: &mut SkelReader<'_>,
+    skel: &SkeletonData,
+    skin: &mut Skin,
+    nonessential: bool,
+) -> Result<(), String> {
+    let skin_slots = r.read_varint(true)? as usize;
+    for _ in 0..skin_slots {
+        let si = r.read_varint(true)? as usize;
+        let sname = skel
+            .slots
+            .get(si)
+            .ok_or_else(|| format!("skin references invalid slot index {si}"))?
+            .name
+            .clone();
+        let att_count = r.read_varint(true)? as usize;
+        for _ in 0..att_count {
+            let aname = r
+                .read_string_ref()?
+                .ok_or("skin attachment missing key name")?;
+            let att = read_attachment(r, &aname, skel, nonessential)?;
+            skin.insert(sname.clone(), att);
+        }
+    }
+    Ok(())
 }
 
 fn read_attachment(
@@ -1430,6 +1553,25 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
                         frames,
                     });
                 }
+                SLOT_RGBA2 => {
+                    let mut frames = Vec::with_capacity(frame_cnt);
+                    for _ in 0..frame_cnt {
+                        let t = r.read_f32()?;
+                        let light = rgba_u32_to_color(r.read_u32()?);
+                        let dark = Color::from_rgb_hex(r.read_u32()?);
+                        duration = duration.max(t);
+                        frames.push(TwoColorKeyframe {
+                            time: t,
+                            light,
+                            dark,
+                            curve: Curve::Linear,
+                        });
+                    }
+                    clip.slot_two_color.push(SlotTwoColorTimeline {
+                        slot_index: si,
+                        frames,
+                    });
+                }
                 other => return Err(format!("unknown slot timeline tag {other} in .skel")),
             }
         }
@@ -1613,8 +1755,8 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
                 if start_v + count_v > offsets.len() {
                     offsets.resize(start_v + count_v, Vec2::ZERO);
                 }
-                for i in 0..count_v {
-                    offsets[start_v + i] = Vec2::new(r.read_f32()?, r.read_f32()?);
+                for dst in &mut offsets[start_v..start_v + count_v] {
+                    *dst = Vec2::new(r.read_f32()?, r.read_f32()?);
                 }
             }
             frames.push(DeformKeyframe {
@@ -1627,6 +1769,35 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
             slot_name: sname,
             attachment_name: aname,
             frames,
+        });
+    }
+
+    // 5. Event timeline
+    let ev_cnt = r.read_varint(true)? as usize;
+    for _ in 0..ev_cnt {
+        let t = r.read_f32()?;
+        let ev_idx = r.read_varint(true)? as usize;
+        let int_val = r.read_varint(false)?;
+        let float_val = r.read_f32()?;
+        let str_val = r.read_string()?.unwrap_or_default();
+        let def = skel
+            .events
+            .get(ev_idx)
+            .ok_or_else(|| format!("event timeline references invalid event index {ev_idx}"))?;
+        let (volume, balance) = if def.audio_path.is_some() {
+            (r.read_f32()?, r.read_f32()?)
+        } else {
+            (def.volume, def.balance)
+        };
+        duration = duration.max(t);
+        clip.add_event(EventKeyframe {
+            time: t,
+            name: def.name.clone(),
+            int_value: int_val,
+            float_value: float_val,
+            string_value: str_val,
+            volume,
+            balance,
         });
     }
 
@@ -1864,5 +2035,126 @@ mod tests {
             (def_v1 - Vec2::new(0.0, 6.0)).length() < 1e-4,
             "baked blendshape deform lost in .skel: {def_v1:?}"
         );
+    }
+
+    #[test]
+    fn test_spine_skel_named_skins_events_and_two_color_tint_roundtrip() {
+        let mut skel = SkeletonData::new("skel_v41");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let mut slot = SlotData::new("cape", root);
+        slot.color = Color::from_rgba8(255, 240, 200, 255);
+        slot.dark_color = Some(Color::from_rgba8(180, 40, 220, 255));
+        skel.add_slot(slot);
+        skel.compute_bind_poses();
+
+        skel.default_skin.insert(
+            "cape",
+            Attachment::Region(RegionAttachment {
+                name: "cape".into(),
+                region_name: "cape_default".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 30.0,
+                height: 50.0,
+                color: Color::WHITE,
+            }),
+        );
+        let mut alt = Skin::new("crimson_edition");
+        alt.insert(
+            "cape",
+            Attachment::Region(RegionAttachment {
+                name: "cape".into(),
+                region_name: "cape_crimson".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 32.0,
+                height: 54.0,
+                color: Color::WHITE,
+            }),
+        );
+        skel.add_skin(alt);
+
+        let mut ev_def = EventData::new("footstep");
+        ev_def.int_value = 2;
+        ev_def.float_value = 0.5;
+        ev_def.string_value = "stone".into();
+        ev_def.audio_path = Some("sfx/step.ogg".into());
+        ev_def.volume = 0.85;
+        ev_def.balance = -0.15;
+        skel.add_event(ev_def);
+
+        let mut clip = AnimationClip::new("run", 0.8, true);
+        clip.add_slot_two_color(
+            0,
+            vec![
+                TwoColorKeyframe {
+                    time: 0.0,
+                    light: Color::WHITE,
+                    dark: Color::from_rgba8(20, 10, 30, 255),
+                    curve: Curve::Linear,
+                },
+                TwoColorKeyframe {
+                    time: 0.4,
+                    light: Color::from_rgba8(255, 180, 180, 255),
+                    dark: Color::from_rgba8(255, 60, 0, 255),
+                    curve: Curve::Linear,
+                },
+            ],
+        );
+        let mut kf = EventKeyframe::new(0.25, "footstep")
+            .with_int(7)
+            .with_float(0.9)
+            .with_string("left_boot");
+        kf.volume = 0.7;
+        kf.balance = -0.3;
+        clip.add_event(kf);
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let bytes = export_spine_skel(&rig);
+        let rt = import_spine_skel(&bytes, "skel_v41_rt").expect("import .skel");
+
+        // Named skin roundtrip
+        assert_eq!(rt.skeleton.skins.len(), 1);
+        assert_eq!(rt.skeleton.skins[0].name, "crimson_edition");
+        match rt
+            .skeleton
+            .get_attachment(Some("crimson_edition"), "cape", "cape")
+        {
+            Some(Attachment::Region(r)) => assert_eq!(r.region_name, "cape_crimson"),
+            other => panic!("expected crimson_edition region, got {other:?}"),
+        }
+
+        // Two-color tint slot + rgba2 timeline roundtrip
+        let dc = rt.skeleton.slots[0].dark_color.expect("dark_color").to_rgba8();
+        assert_eq!([dc[0], dc[1], dc[2]], [180, 40, 220]);
+        assert_eq!(rt.animations[0].slot_two_color.len(), 1);
+        let k1 = &rt.animations[0].slot_two_color[0].frames[1];
+        let d1 = k1.dark.to_rgba8();
+        assert_eq!([d1[0], d1[1], d1[2]], [255, 60, 0]);
+
+        // Event definitions + event timeline roundtrip
+        assert_eq!(rt.skeleton.events.len(), 1);
+        assert_eq!(rt.skeleton.events[0].name, "footstep");
+        assert_eq!(rt.skeleton.events[0].audio_path.as_deref(), Some("sfx/step.ogg"));
+        assert!((rt.skeleton.events[0].volume - 0.85).abs() < 1e-4);
+        assert_eq!(rt.animations[0].events.len(), 1);
+        let rev = &rt.animations[0].events[0];
+        assert!((rev.time - 0.25).abs() < 1e-5);
+        assert_eq!(rev.int_value, 7);
+        assert_eq!(rev.string_value, "left_boot");
+        assert!((rev.volume - 0.7).abs() < 1e-4);
+        assert!((rev.balance + 0.3).abs() < 1e-4);
     }
 }

@@ -272,3 +272,22 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - Lumina Portrait (2,052 tris + 2 animated `Clipping` masks + 16 HD Bézier layers): **690.1 fps** (1×) / **199.2 fps** (2× SSAA), **82.1%** atlas fill (**121.0×** compression), `.skel` 74.4 KB (`2.6×` smaller than JSON), eval **100/100**.
 - Exported full media bundles (Spine 4.2 `.json` + `.skel` + `.atlas` + `.png`, `.psd`, 60fps SpriteSheets, APNG, GIF89a, MP4, Contact Sheets & Wireframes) and refreshed all 11 curated previews in `docs/previews/`.
 - Verified **49/49 full tests**, **38/38 lite tests**, zero-warning clippy across both profiles, clean working tree, and 100% local-only Git history (zero remotes).
+
+## v4.1.0 — Cross-Platform x86_64 SSE2 SIMD, 16-Bit PSD Fidelity, Spine 4.2 Named Skins / Events / Two-Color Tint & Single-File HTML5 Preview
+- **Manifest & Rust 1.101 Lint Hygiene**: Removed redundant `homepage` key from `Cargo.toml` (eliminating `cargo::redundant_homepage` on Rust 1.101) and replaced manual slice fill loops with slice `.fill()` / iterator slices for zero-warning clippy hygiene.
+- **Cross-Platform x86_64 SSE2 SIMD Renderer (`src/renderer.rs`)**:
+  - Added baseline `#[cfg(target_arch = "x86_64")]` SSE2 fast-paths (`_mm_loadu_ps`/`_mm_storeu_ps`/`_mm_mul_ps`/`_mm_add_ps`/`_mm_sub_ps`/`_mm_min_ps`/`_mm_max_ps`) matching ARM64 NEON for `bilinear_blend4`, `blend_normal_simd`, `avg4_simd`, and `tint_two_color_simd`, plus portable scalar fallback verified via `wasm32-unknown-unknown`.
+  - Added `simd_kernels_match_scalar_reference_within_1e5` proving `< 1e-5` parity against scalar reference across 64 randomized test vectors.
+- **Production 8/16-Bit PSD Fidelity (`src/psd.rs`)**:
+  - Added 16-bit per channel PSD decoding (both Raw `0` and PackBits RLE `1`) with exact 16->8-bit channel rounding.
+  - Parsed and exposed `PsdLayerMeta` (`opacity`, `visible`, `PsdBlendMode`: `Normal`/`Multiply`/`Screen`/`Overlay`/`Additive`, Unicode `luni` layer names, and reconstructed `group_path`) and cleanly skipped/preserved `lsct`/`lsdk` group dividers in `PsdDocument::group_dividers` without corrupting drawable layers.
+  - Added unit tests covering 16-bit Raw & PackBits RLE, opacity, visibility, all 5 blend modes, and `lsct`/`lsdk` divider metadata round-trip.
+- **Spine 4.2 Named Skins, Animation Events & Two-Color Tint (`src/skeleton.rs`, `src/animation.rs`, `src/spine_io.rs`, `src/spine_skel.rs`, `src/renderer.rs`, `src/constraints.rs`)**:
+  - **Named Skins**: `SkeletonData::skins`, `SkeletonData::get_attachment`, `SkeletonPose::set_skin`, full Spine 4.2 JSON & binary `.skel` round-trip, and renderer + path constraint lookup.
+  - **Animation Events**: `EventData`, `EventKeyframe`, `AnimationClip::collect_events` & `AnimationState::update_with_events` (including loop wrap-around firing), and JSON + `.skel` round-trip.
+  - **Two-Color Tint (`dark` / `rgba2`)**: `SlotData::dark_color`, `SlotPose::dark_color`, `SlotTwoColorTimeline`, SIMD premultiplied two-color tint rendering (`tint_two_color_simd`), and JSON + `.skel` round-trip.
+- **Interactive Zero-Dep Single-File HTML5 Preview (`src/export.rs`, `src/main.rs`, `src/mcp.rs`)**:
+  - Added `base64_encode`, `generate_html_preview`, `export_html_preview`, CLI `--formats html` (on `tendo build` and `tendo render-spine`), and MCP `tendo_export_assets` `"html"` support — emitting a zero-CDN single-file HTML5 Canvas inspector with embedded base64 atlas PNG, play/pause, timeline scrubber, FPS toggle, Checker/Dark/Light background switcher, and zoom controls.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **703 KB** (`719,392 B`, `<= 750 KB`), `release` (full): **850 KB** (`870,784 B`, `<= 980 KB`).
+  - **56/56 full tests** (45 unit + 3 E2E integration + 8 stress) & **43/43 lite tests**, 0 clippy warnings across `full` & `lite`.

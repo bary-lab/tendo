@@ -82,8 +82,25 @@ impl DebugOverlayConfig {
 }
 
 // ============================================================================
-// ARM64 NEON SIMD 4-Lane Pixel Helpers (with portable scalar fallback)
+// Cross-Platform 4-Lane SIMD Pixel Helpers (ARM64 NEON + x86_64 SSE2 + Scalar)
 // ============================================================================
+
+#[inline(always)]
+#[allow(dead_code)]
+fn bilinear_blend4_scalar(
+    p00: [f32; 4],
+    p10: [f32; 4],
+    p01: [f32; 4],
+    p11: [f32; 4],
+    w: [f32; 4],
+) -> [f32; 4] {
+    [
+        p00[0] * w[0] + p10[0] * w[1] + p01[0] * w[2] + p11[0] * w[3],
+        p00[1] * w[0] + p10[1] * w[1] + p01[1] * w[2] + p11[1] * w[3],
+        p00[2] * w[0] + p10[2] * w[1] + p01[2] * w[2] + p11[2] * w[3],
+        p00[3] * w[0] + p10[3] * w[1] + p01[3] * w[2] + p11[3] * w[3],
+    ]
+}
 
 #[inline(always)]
 fn bilinear_blend4(
@@ -104,15 +121,32 @@ fn bilinear_blend4(
         vst1q_f32(out.as_mut_ptr(), acc);
         out
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        [
-            p00[0] * w[0] + p10[0] * w[1] + p01[0] * w[2] + p11[0] * w[3],
-            p00[1] * w[0] + p10[1] * w[1] + p01[1] * w[2] + p11[1] * w[3],
-            p00[2] * w[0] + p10[2] * w[1] + p01[2] * w[2] + p11[2] * w[3],
-            p00[3] * w[0] + p10[3] * w[1] + p01[3] * w[2] + p11[3] * w[3],
-        ]
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps};
+        let a0 = _mm_mul_ps(_mm_loadu_ps(p00.as_ptr()), _mm_set1_ps(w[0]));
+        let a1 = _mm_mul_ps(_mm_loadu_ps(p10.as_ptr()), _mm_set1_ps(w[1]));
+        let a2 = _mm_mul_ps(_mm_loadu_ps(p01.as_ptr()), _mm_set1_ps(w[2]));
+        let a3 = _mm_mul_ps(_mm_loadu_ps(p11.as_ptr()), _mm_set1_ps(w[3]));
+        let sum = _mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3));
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), sum);
+        out
     }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        bilinear_blend4_scalar(p00, p10, p01, p11, w)
+    }
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+fn blend_normal_scalar(dst: &mut [f32; 4], src: [f32; 4]) {
+    let inv = 1.0 - src[3].clamp(0.0, 1.0);
+    dst[0] = src[0] + dst[0] * inv;
+    dst[1] = src[1] + dst[1] * inv;
+    dst[2] = src[2] + dst[2] * inv;
+    dst[3] = src[3] + dst[3] * inv;
 }
 
 #[inline(always)]
@@ -124,13 +158,30 @@ fn blend_normal_simd(dst: &mut [f32; 4], src: [f32; 4]) {
         let res = vfmaq_n_f32(vld1q_f32(src.as_ptr()), vld1q_f32(dst.as_ptr()), inv);
         vst1q_f32(dst.as_mut_ptr(), res);
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        dst[0] = src[0] + dst[0] * inv;
-        dst[1] = src[1] + dst[1] * inv;
-        dst[2] = src[2] + dst[2] * inv;
-        dst[3] = src[3] + dst[3] * inv;
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps};
+        let s = _mm_loadu_ps(src.as_ptr());
+        let d = _mm_loadu_ps(dst.as_ptr());
+        let res = _mm_add_ps(s, _mm_mul_ps(d, _mm_set1_ps(inv)));
+        _mm_storeu_ps(dst.as_mut_ptr(), res);
     }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = inv;
+        blend_normal_scalar(dst, src);
+    }
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+fn avg4_scalar(a: [f32; 4], b: [f32; 4], c: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+    [
+        (a[0] + b[0] + c[0] + d[0]) * 0.25,
+        (a[1] + b[1] + c[1] + d[1]) * 0.25,
+        (a[2] + b[2] + c[2] + d[2]) * 0.25,
+        (a[3] + b[3] + c[3] + d[3]) * 0.25,
+    ]
 }
 
 #[inline(always)]
@@ -145,14 +196,73 @@ fn avg4_simd(a: [f32; 4], b: [f32; 4], c: [f32; 4], d: [f32; 4]) -> [f32; 4] {
         vst1q_f32(out.as_mut_ptr(), avg);
         out
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps};
+        let s0 = _mm_add_ps(_mm_loadu_ps(a.as_ptr()), _mm_loadu_ps(b.as_ptr()));
+        let s1 = _mm_add_ps(_mm_loadu_ps(c.as_ptr()), _mm_loadu_ps(d.as_ptr()));
+        let avg = _mm_mul_ps(_mm_add_ps(s0, s1), _mm_set1_ps(0.25));
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), avg);
+        out
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        [
-            (a[0] + b[0] + c[0] + d[0]) * 0.25,
-            (a[1] + b[1] + c[1] + d[1]) * 0.25,
-            (a[2] + b[2] + c[2] + d[2]) * 0.25,
-            (a[3] + b[3] + c[3] + d[3]) * 0.25,
-        ]
+        avg4_scalar(a, b, c, d)
+    }
+}
+
+/// Spine 4.2 Two-Color Tint (`TintBlack`) in premultiplied RGBA space (zero alpha division):
+/// `out_rgb = tex_rgb * light_rgb + (tex_a - tex_rgb) * dark_rgb`, `out_a = tex_a * light_a`.
+#[inline(always)]
+#[allow(dead_code)]
+fn tint_two_color_scalar(tex: [f32; 4], light: [f32; 4], dark: [f32; 4]) -> [f32; 4] {
+    let a = tex[3];
+    [
+        (tex[0] * light[0] + (a - tex[0]) * dark[0]).clamp(0.0, 1.0),
+        (tex[1] * light[1] + (a - tex[1]) * dark[1]).clamp(0.0, 1.0),
+        (tex[2] * light[2] + (a - tex[2]) * dark[2]).clamp(0.0, 1.0),
+        (a * light[3]).clamp(0.0, 1.0),
+    ]
+}
+
+#[inline(always)]
+fn tint_two_color_simd(tex: [f32; 4], light: [f32; 4], dark: [f32; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{
+            vdupq_n_f32, vfmaq_f32, vld1q_f32, vmaxq_f32, vminq_f32, vmulq_f32, vst1q_f32,
+            vsubq_f32,
+        };
+        let t = vld1q_f32(tex.as_ptr());
+        let l = vld1q_f32(light.as_ptr());
+        let d = vld1q_f32(dark.as_ptr());
+        let inv_t = vsubq_f32(vdupq_n_f32(tex[3]), t);
+        let raw = vfmaq_f32(vmulq_f32(t, l), inv_t, d);
+        let clamped = vminq_f32(vmaxq_f32(raw, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+        let mut out = [0.0f32; 4];
+        vst1q_f32(out.as_mut_ptr(), clamped);
+        out
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_add_ps, _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_mul_ps, _mm_set1_ps,
+            _mm_storeu_ps, _mm_sub_ps,
+        };
+        let t = _mm_loadu_ps(tex.as_ptr());
+        let l = _mm_loadu_ps(light.as_ptr());
+        let d = _mm_loadu_ps(dark.as_ptr());
+        let inv_t = _mm_sub_ps(_mm_set1_ps(tex[3]), t);
+        let raw = _mm_add_ps(_mm_mul_ps(t, l), _mm_mul_ps(inv_t, d));
+        let clamped = _mm_min_ps(_mm_max_ps(raw, _mm_set1_ps(0.0)), _mm_set1_ps(1.0));
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), clamped);
+        out
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        tint_two_color_scalar(tex, light, dark)
     }
 }
 
@@ -425,9 +535,7 @@ fn rasterize_clip_mask(poly: &[Vec2], w: usize, h: usize, mask: &mut Vec<u8>) {
         for pair in xs.chunks_exact(2) {
             let x_start = (pair[0].floor().max(0.0) as usize).min(w);
             let x_end = (pair[1].ceil().max(0.0) as usize).min(w);
-            for x in x_start..x_end {
-                mask[row + x] = 1;
-            }
+            mask[row + x_start..row + x_end].fill(1);
         }
     }
 }
@@ -446,6 +554,7 @@ fn rasterize_triangle(
     uv1: Vec2,
     uv2: Vec2,
     tint: Color,
+    dark_tint: Option<Color>,
     mode: BlendMode,
     stencil: Option<&[u8]>,
 ) {
@@ -496,8 +605,19 @@ fn rasterize_triangle(
     let tg = tint.g * tint.a;
     let tb_c = tint.b * tint.a;
     let ta_c = tint.a;
-    let is_white_tint =
-        (tr - 1.0).abs() < 1e-4 && (tg - 1.0).abs() < 1e-4 && (tb_c - 1.0).abs() < 1e-4 && (ta_c - 1.0).abs() < 1e-4;
+    let light_vec = [tr, tg, tb_c, ta_c];
+    let dark_vec = dark_tint.and_then(|dc| {
+        if dc.r > 1e-4 || dc.g > 1e-4 || dc.b > 1e-4 {
+            Some([dc.r * ta_c, dc.g * ta_c, dc.b * ta_c, 0.0])
+        } else {
+            None
+        }
+    });
+    let is_white_tint = dark_vec.is_none()
+        && (tr - 1.0).abs() < 1e-4
+        && (tg - 1.0).abs() < 1e-4
+        && (tb_c - 1.0).abs() < 1e-4
+        && (ta_c - 1.0).abs() < 1e-4;
 
     let start_p = Vec2::new(min_x as f32 + 0.5, min_y as f32 + 0.5);
     let mut row_w0 = edge_fn(b, c, start_p);
@@ -548,7 +668,9 @@ fn rasterize_triangle(
                         if mask[row_off + x] != 0 {
                             let mut tex = atlas_img.sample_bilinear(u, v);
                             if tex[3] > 1e-5 {
-                                if !is_white_tint {
+                                if let Some(dv) = dark_vec {
+                                    tex = tint_two_color_simd(tex, light_vec, dv);
+                                } else if !is_white_tint {
                                     tex[0] *= tr;
                                     tex[1] *= tg;
                                     tex[2] *= tb_c;
@@ -574,7 +696,9 @@ fn rasterize_triangle(
                     for x in x_start..=x_end {
                         let mut tex = atlas_img.sample_bilinear(u, v);
                         if tex[3] > 1e-5 {
-                            if !is_white_tint {
+                            if let Some(dv) = dark_vec {
+                                tex = tint_two_color_simd(tex, light_vec, dv);
+                            } else if !is_white_tint {
                                 tex[0] *= tr;
                                 tex[1] *= tg;
                                 tex[2] *= tb_c;
@@ -688,7 +812,7 @@ fn render_frame_cached(
 
         if sp.color.a > 1e-4
             && let Some(att_name) = sp.attachment.as_deref()
-            && let Some(att) = skel.default_skin.get(&sd.name, att_name)
+            && let Some(att) = skel.get_attachment(pose.active_skin.as_deref(), &sd.name, att_name)
         {
             let active_stencil = clip_end_slot.as_ref().map(|_| stencil_buf.as_slice());
             match att {
@@ -723,6 +847,7 @@ fn render_frame_cached(
                             uvs[1],
                             uvs[2],
                             tint,
+                            sp.dark_color,
                             sd.blend,
                             active_stencil,
                         );
@@ -736,6 +861,7 @@ fn render_frame_cached(
                             uvs[2],
                             uvs[3],
                             tint,
+                            sp.dark_color,
                             sd.blend,
                             active_stencil,
                         );
@@ -768,6 +894,7 @@ fn render_frame_cached(
                                 atlas_uvs[b],
                                 atlas_uvs[c],
                                 tint,
+                                sp.dark_color,
                                 sd.blend,
                                 active_stencil,
                             );
@@ -1475,5 +1602,150 @@ mod tests {
         assert_eq!(img.get_pixel(20, 40)[3], 0);
         // After end_slot at badge (world +25,0 -> screen 65,40): unclipped and visible!
         assert_eq!(img.get_pixel(65, 40)[3], 255);
+    }
+
+    #[test]
+    fn simd_kernels_match_scalar_reference_within_1e5() {
+        let mut seed = 0x1234_5678u64;
+        let mut next_f = || -> f32 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((seed >> 33) as f32) / ((1u64 << 31) as f32)
+        };
+
+        for _ in 0..64 {
+            let p00 = [next_f(), next_f(), next_f(), next_f()];
+            let p10 = [next_f(), next_f(), next_f(), next_f()];
+            let p01 = [next_f(), next_f(), next_f(), next_f()];
+            let p11 = [next_f(), next_f(), next_f(), next_f()];
+            let tx = next_f();
+            let ty = next_f();
+            let w = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+
+            let b_simd = bilinear_blend4(p00, p10, p01, p11, w);
+            let b_ref = bilinear_blend4_scalar(p00, p10, p01, p11, w);
+            for i in 0..4 {
+                assert!((b_simd[i] - b_ref[i]).abs() < 1e-5, "bilinear mismatch lane {i}");
+            }
+
+            let mut dst_simd = p00;
+            let mut dst_ref = p00;
+            blend_normal_simd(&mut dst_simd, p10);
+            blend_normal_scalar(&mut dst_ref, p10);
+            for i in 0..4 {
+                assert!((dst_simd[i] - dst_ref[i]).abs() < 1e-5, "blend_normal mismatch lane {i}");
+            }
+
+            let a_simd = avg4_simd(p00, p10, p01, p11);
+            let a_ref = avg4_scalar(p00, p10, p01, p11);
+            for i in 0..4 {
+                assert!((a_simd[i] - a_ref[i]).abs() < 1e-5, "avg4 mismatch lane {i}");
+            }
+
+            let tex_a = next_f();
+            let tex = [next_f() * tex_a, next_f() * tex_a, next_f() * tex_a, tex_a];
+            let light = [next_f(), next_f(), next_f(), next_f()];
+            let dark = [next_f(), next_f(), next_f(), 0.0];
+            let tc_simd = tint_two_color_simd(tex, light, dark);
+            let tc_ref = tint_two_color_scalar(tex, light, dark);
+            for i in 0..4 {
+                assert!((tc_simd[i] - tc_ref[i]).abs() < 1e-5, "two_color mismatch lane {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_color_tint_and_named_skin_rendering() {
+        use crate::skeleton::Skin;
+
+        let mut black_tex = RgbaImage::new(24, 24);
+        black_tex.fill([0, 0, 0, 255]);
+        let mut white_tex = RgbaImage::new(24, 24);
+        white_tex.fill([255, 255, 255, 255]);
+
+        let layers = vec![
+            LayerImage {
+                name: "dark_base".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: black_tex,
+            },
+            LayerImage {
+                name: "gold_alt".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: white_tex,
+            },
+        ];
+        let atlas = pack_atlas("tint_skin.png", &layers, 2, false, false).unwrap();
+
+        let mut skel = SkeletonData::new("tint_rig");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let mut slot = SlotData::new("armor", root);
+        slot.color = Color::from_rgba8(40, 120, 255, 255); // light tint = blue
+        slot.dark_color = Some(Color::from_rgba8(240, 50, 20, 255)); // dark tint = red-orange
+        skel.add_slot(slot);
+        skel.default_skin.insert(
+            "armor",
+            Attachment::Region(RegionAttachment {
+                name: "armor".into(),
+                region_name: "dark_base".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 24.0,
+                height: 24.0,
+                color: Color::WHITE,
+            }),
+        );
+        let mut alt_skin = Skin::new("gold_armor");
+        alt_skin.insert(
+            "armor",
+            Attachment::Region(RegionAttachment {
+                name: "armor".into(),
+                region_name: "gold_alt".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 24.0,
+                height: 24.0,
+                color: Color::WHITE,
+            }),
+        );
+        skel.add_skin(alt_skin);
+        skel.compute_bind_poses();
+
+        let cfg = RenderConfig {
+            width: 48,
+            height: 48,
+            ssaa: 1,
+            ..Default::default()
+        };
+
+        // 1. Default skin uses black texture -> dark_color (red-orange) dominates!
+        let mut pose = SkeletonPose::from_data(&skel);
+        pose.update_world_transforms(&skel);
+        let img_default = render_frame(&skel, &pose, &atlas, &cfg, None, None, None);
+        let px_def = img_default.get_pixel(24, 24);
+        assert!(
+            px_def[0] > 220 && px_def[2] < 40 && px_def[3] == 255,
+            "black texture with dark tint should map to red-orange, got {px_def:?}"
+        );
+
+        // 2. Named skin "gold_armor" swaps to white texture -> light color (blue) dominates!
+        pose.set_skin(Some("gold_armor"));
+        let img_alt = render_frame(&skel, &pose, &atlas, &cfg, None, None, None);
+        let px_alt = img_alt.get_pixel(24, 24);
+        assert!(
+            px_alt[2] > 220 && px_alt[0] < 60 && px_alt[3] == 255,
+            "white texture on named skin should map to light blue tint, got {px_alt:?}"
+        );
     }
 }
