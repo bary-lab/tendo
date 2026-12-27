@@ -501,21 +501,33 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut trns: Vec<u8> = Vec::new();
 
     while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]) as usize;
         let ctype = &bytes[pos + 4..pos + 8];
-        if pos + 12 + len > bytes.len() {
+        let chunk_end = pos
+            .checked_add(12)
+            .and_then(|v| v.checked_add(len))
+            .ok_or("PNG chunk length overflow")?;
+        if chunk_end > bytes.len() {
             return Err("truncated PNG chunk".into());
         }
         let payload = &bytes[pos + 8..pos + 8 + len];
-        pos += 12 + len;
+        pos = chunk_end;
 
         match ctype {
             b"IHDR" => {
                 if payload.len() != 13 {
                     return Err("invalid IHDR length".into());
                 }
-                width = u32::from_be_bytes(payload[0..4].try_into().unwrap());
-                height = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                if width > 16_384 || height > 16_384 {
+                    return Err(format!("PNG dimensions {width}x{height} exceed 16384 safety limit"));
+                }
                 bit_depth = payload[8];
                 color_type = payload[9];
                 interlace = payload[12];

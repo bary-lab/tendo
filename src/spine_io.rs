@@ -637,9 +637,11 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
         b_indices.sort_unstable();
         let entries: Vec<(String, JsonValue)> = b_indices
             .into_iter()
-            .map(|bi| {
+            .filter_map(|bi| {
                 let bname = skel.bones[bi].name.clone();
-                (bname, JsonValue::Object(bone_timelines.remove(&bi).unwrap()))
+                bone_timelines
+                    .remove(&bi)
+                    .map(|tl| (bname, JsonValue::Object(tl)))
             })
             .collect();
         anim_obj.push(("bones".into(), JsonValue::Object(entries)));
@@ -706,9 +708,11 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
         s_indices.sort_unstable();
         let entries: Vec<(String, JsonValue)> = s_indices
             .into_iter()
-            .map(|si| {
+            .filter_map(|si| {
                 let sname = skel.slots[si].name.clone();
-                (sname, JsonValue::Object(slot_timelines.remove(&si).unwrap()))
+                slot_timelines
+                    .remove(&si)
+                    .map(|tl| (sname, JsonValue::Object(tl)))
             })
             .collect();
         anim_obj.push(("slots".into(), JsonValue::Object(entries)));

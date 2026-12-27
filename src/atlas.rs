@@ -181,7 +181,9 @@ impl TextureAtlas {
                 if kv.is_empty() || !kv.contains(':') {
                     break;
                 }
-                let kv = lines.next().unwrap();
+                let Some(kv) = lines.next() else {
+                    break;
+                };
                 if let Some((k, v)) = kv.split_once(':') {
                     let k = k.trim();
                     let v = v.trim();

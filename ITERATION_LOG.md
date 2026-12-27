@@ -310,3 +310,18 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - **Verified Footprint & Tests**:
   - `release-lite`: **719 KB** (`736,064 B`, `<= 780 KB`), `release` (full): **899 KB** (`920,480 B`, `<= 990 KB`).
   - **62/62 full tests** (50 unit + 4 E2E integration + 8 stress) & **48/48 lite tests**, `wasm32` scalar check clean, 0 clippy warnings across `full` & `lite`.
+
+## v4.3.0 — Zero-Panic Binary Hardening, Pure-Rust WAV Lip-Sync & Live2D-Class 2.5D Parameter Grid Controller
+- **Zero-Panic Production Hardening (`src/psd.rs`, `src/spine_skel.rs`, `src/spine_io.rs`, `src/dsl.rs`, `src/image.rs`, `src/atlas.rs`, `src/mesh_gen.rs`, `src/renderer.rs`, `src/vector.rs`)**:
+  - Eliminated all production `.unwrap()/.expect()` across binary parsers, codecs, and core algorithms.
+  - Added checked offset arithmetic & safe allocation caps (`read_count` on `.skel` varints, `<= 16384×16384` PNG/PSD dimension guards, layer/channel count guards).
+  - Added `fuzz_hardening_corrupt_binaries_and_malformed_dsl_never_panic` verifying zero panics across truncated/mutated `.skel`, PSD, PNG (including 1M×1M IHDR bomb), WAV, and malformed DSL payloads.
+- **Pure-Rust WAV Audio Lip-Sync Keyframe Generator (`src/lipsync.rs`, `src/main.rs`, `src/mcp.rs`)**:
+  - Implemented zero-dep RIFF/WAVE PCM/Float decoder (`8-bit u8`, `16-bit i16 LE`, `32-bit f32 LE`, mono & multi-channel downmix) + Hann-windowed RMS envelope + ZCR + 7-band Goertzel formant spectral analyzer with Schmitt hysteresis and anti-jitter debouncing.
+  - Classifies frames into **A / I / U / E / O / Silence** visemes and generates ready-to-play `AnimationClip`s (`generate_lipsync_clip`), CLI `tendo lipsync <audio.wav> --out <lipsync.tendo|json>`, and MCP `lipsync_wav` integration.
+- **Live2D-Class 2.5D Parameter Grid Controller (`src/param_rig.rs`, `src/dsl.rs`, `src/skeleton.rs`, `src/export.rs`, `src/main.rs`, `src/showcase/lumina.rs`)**:
+  - Implemented `ParamRig` / `ParamGrid2D` 1D linear & 2D bilinear parameter space deformer (`ParamAngleX`, `ParamAngleY`, `ParamBodyAngleX`, `ParamEyeBallX/Y`, `ParamBreath`) driving bone transforms + FFD mesh vertex offsets.
+  - Added declarative DSL `param_grid ParamAngleX(-30..30) x ParamAngleY(-30..30) { ... }` block syntax, wired Live2D preset onto `Lumina Portrait`, and embedded interactive **2.5D Parameter Sliders** directly into `--formats html` single-file HTML5 Canvas previews (`generate_html_preview_with_params`).
+- **Verified Footprint & Tests**:
+  - `release-lite`: **751 KB** (`769,280 B`, `<= 780 KB`), `release` (full): **931 KB** (`953,712 B`, `<= 990 KB`).
+  - **68/68 full tests** (55 unit + 4 E2E integration + 9 stress/fuzz) & **54/54 lite tests**, `wasm32` scalar check clean, 0 clippy warnings across `full` & `lite`.

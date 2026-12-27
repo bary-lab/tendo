@@ -143,11 +143,15 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.buf.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| format!("PSD offset overflow at byte {}", self.pos))?;
+        if end > self.buf.len() {
             return Err(format!("PSD unexpected EOF at byte {}", self.pos));
         }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
 
@@ -156,19 +160,23 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_u16(&mut self) -> Result<u16, String> {
-        Ok(u16::from_be_bytes(self.read_bytes(2)?.try_into().unwrap()))
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
     fn read_i16(&mut self) -> Result<i16, String> {
-        Ok(i16::from_be_bytes(self.read_bytes(2)?.try_into().unwrap()))
+        let b = self.read_bytes(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
     }
 
     fn read_u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_be_bytes(self.read_bytes(4)?.try_into().unwrap()))
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     fn read_i32(&mut self) -> Result<i32, String> {
-        Ok(i32::from_be_bytes(self.read_bytes(4)?.try_into().unwrap()))
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     fn skip(&mut self, n: usize) -> Result<(), String> {
@@ -285,6 +293,9 @@ pub fn parse_psd(bytes: &[u8]) -> Result<PsdDocument, String> {
 
     let raw_count = c.read_i16()?;
     let layer_count = raw_count.unsigned_abs() as usize;
+    if layer_count > 4096 {
+        return Err(format!("PSD layer count {layer_count} exceeds safety limit (4096)"));
+    }
 
     struct RawLayerMeta {
         top: i32,
@@ -306,6 +317,9 @@ pub fn parse_psd(bytes: &[u8]) -> Result<PsdDocument, String> {
         let bottom = c.read_i32()?;
         let right = c.read_i32()?;
         let ch_count = c.read_u16()? as usize;
+        if ch_count > 64 {
+            return Err(format!("PSD layer {idx} channel count {ch_count} exceeds safety limit"));
+        }
         let mut channels = Vec::with_capacity(ch_count);
         for _ in 0..ch_count {
             let ch_id = c.read_i16()?;
@@ -326,7 +340,12 @@ pub fn parse_psd(bytes: &[u8]) -> Result<PsdDocument, String> {
 
         let extra_len = c.read_u32()? as usize;
         let extra_start = c.pos;
-        let extra_end = extra_start + extra_len;
+        let extra_end = extra_start
+            .checked_add(extra_len)
+            .ok_or("PSD extra_len overflow")?;
+        if extra_end > bytes.len() {
+            return Err("PSD layer extra data exceeds EOF".into());
+        }
         let mask_len = c.read_u32()? as usize;
         c.skip(mask_len)?;
         let ranges_len = c.read_u32()? as usize;
@@ -342,15 +361,20 @@ pub fn parse_psd(bytes: &[u8]) -> Result<PsdDocument, String> {
 
         // Scan Additional Layer Information tagged blocks (`luni`, `lsct`, `lsdk`, ...)
         let mut divider = PsdDividerType::Layer;
-        while c.pos + 12 <= extra_end {
+        while c.pos.checked_add(12).is_some_and(|e| e <= extra_end) {
             let sig = &bytes[c.pos..c.pos + 4];
             if sig != b"8BIM" && sig != b"8B64" {
                 break;
             }
             let key = &bytes[c.pos + 4..c.pos + 8];
-            let blk_len = u32::from_be_bytes(bytes[c.pos + 8..c.pos + 12].try_into().unwrap()) as usize;
+            let blk_len = u32::from_be_bytes([
+                bytes[c.pos + 8],
+                bytes[c.pos + 9],
+                bytes[c.pos + 10],
+                bytes[c.pos + 11],
+            ]) as usize;
             c.pos += 12;
-            if c.pos + blk_len > extra_end {
+            if c.pos.checked_add(blk_len).is_none_or(|e| e > extra_end) {
                 break;
             }
             let blk = &bytes[c.pos..c.pos + blk_len];
@@ -446,9 +470,14 @@ pub fn parse_psd(bytes: &[u8]) -> Result<PsdDocument, String> {
     let mut group_dividers = Vec::new();
 
     for (idx, meta) in metas.into_iter().enumerate() {
-        let lw = (meta.right - meta.left).max(0) as usize;
-        let lh = (meta.bottom - meta.top).max(0) as usize;
-        let px_count = lw * lh;
+        let lw = meta.right.saturating_sub(meta.left).max(0) as usize;
+        let lh = meta.bottom.saturating_sub(meta.top).max(0) as usize;
+        if lw > 16_384 || lh > 16_384 {
+            return Err(format!("PSD layer '{idx}' dimensions {lw}x{lh} exceed 16384 limit"));
+        }
+        let px_count = lw
+            .checked_mul(lh)
+            .ok_or("PSD layer pixel count overflow")?;
         let is_divider = meta.divider.is_group_divider();
 
         let mut ch_r = if is_divider { Vec::new() } else { vec![0u8; px_count] };

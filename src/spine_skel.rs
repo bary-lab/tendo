@@ -165,16 +165,32 @@ impl<'a> SkelReader<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| format!("offset overflow in .skel at {}", self.pos))?;
+        if end > self.data.len() {
             return Err(format!(
                 "unexpected EOF in .skel at offset {} (need {n} bytes, len {})",
                 self.pos,
                 self.data.len()
             ));
         }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.data[self.pos..end];
+        self.pos = end;
         Ok(s)
+    }
+
+    fn read_count(&mut self, max: usize, label: &str) -> Result<usize, String> {
+        let v = self.read_varint(true)?;
+        if v < 0 {
+            return Err(format!("negative count {v} for {label} in .skel"));
+        }
+        let n = v as usize;
+        if n > max {
+            return Err(format!("{label} count {n} exceeds safety limit ({max}) in .skel"));
+        }
+        Ok(n)
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
@@ -1090,8 +1106,8 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
     }
 
     // String pool
-    let str_count = r.read_varint(true)? as usize;
-    r.strings.reserve(str_count);
+    let str_count = r.read_count(65_536, "strings")?;
+    r.strings.reserve(str_count.min(4096));
     for _ in 0..str_count {
         let s = r.read_string()?.unwrap_or_default();
         r.strings.push(s);
@@ -1103,11 +1119,12 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
     skel.fps = fps.max(1.0);
 
     // 1. Bones
-    let bone_count = r.read_varint(true)? as usize;
+    let bone_count = r.read_count(4096, "bones")?;
     for i in 0..bone_count {
         let bname = r.read_string()?.ok_or("bone missing name in .skel")?;
         let parent = if i > 0 {
-            Some(r.read_varint(true)? as usize)
+            let pidx = r.read_count(i.saturating_sub(1), "bone parent")?;
+            Some(pidx)
         } else {
             None
         };
@@ -1130,10 +1147,10 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
     skel.compute_bind_poses();
 
     // 2. Slots
-    let slot_count = r.read_varint(true)? as usize;
+    let slot_count = r.read_count(4096, "slots")?;
     for _ in 0..slot_count {
         let sname = r.read_string()?.ok_or("slot missing name in .skel")?;
-        let bidx = r.read_varint(true)? as usize;
+        let bidx = r.read_count(skel.bones.len().saturating_sub(1), "slot bone")?;
         let rgba = r.read_u32()?;
         let dark_raw = r.read_u32()?;
         let att = r.read_string_ref()?;
@@ -1150,11 +1167,11 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
 
     // 3. IK constraints
     let mut constraints = ConstraintRig::default();
-    let ik_count = r.read_varint(true)? as usize;
+    let ik_count = r.read_count(1024, "ik")?;
     for _ in 0..ik_count {
         let cname = r.read_string()?.unwrap_or_else(|| "ik".into());
         let order = r.read_varint(true)?;
-        let b_cnt = r.read_varint(true)? as usize;
+        let b_cnt = r.read_count(64, "ik bones")?;
         let mut bones = Vec::with_capacity(b_cnt);
         for _ in 0..b_cnt {
             bones.push(r.read_varint(true)? as usize);
@@ -1195,11 +1212,11 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
     }
 
     // 4. Transform constraints
-    let tc_count = r.read_varint(true)? as usize;
+    let tc_count = r.read_count(1024, "transform")?;
     for _ in 0..tc_count {
         let cname = r.read_string()?.unwrap_or_else(|| "tc".into());
         let order = r.read_varint(true)?;
-        let b_cnt = r.read_varint(true)? as usize;
+        let b_cnt = r.read_count(64, "tc bones")?;
         let mut bones = Vec::with_capacity(b_cnt);
         for _ in 0..b_cnt {
             bones.push(r.read_varint(true)? as usize);
@@ -1223,11 +1240,11 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
     }
 
     // 5. Path constraints
-    let pc_count = r.read_varint(true)? as usize;
+    let pc_count = r.read_count(1024, "path")?;
     for _ in 0..pc_count {
         let cname = r.read_string()?.unwrap_or_else(|| "path".into());
         let order = r.read_varint(true)?;
-        let b_cnt = r.read_varint(true)? as usize;
+        let b_cnt = r.read_count(64, "path bones")?;
         let mut bones = Vec::with_capacity(b_cnt);
         for _ in 0..b_cnt {
             bones.push(r.read_varint(true)? as usize);
@@ -1266,7 +1283,7 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
     }
 
     // 6. Physics constraints (native Spine 4.2 all 14 parameters)
-    let phys_count = r.read_varint(true)? as usize;
+    let phys_count = r.read_count(1024, "physics")?;
     let mut physics_chains = Vec::with_capacity(phys_count);
     for _ in 0..phys_count {
         let pname = r.read_string()?.unwrap_or_else(|| "phys".into());
@@ -1297,12 +1314,12 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
     read_skin_slots(&mut r, &skel, &mut def_skin, nonessential)?;
     skel.default_skin = def_skin;
 
-    let extra_skins = r.read_varint(true)? as usize;
+    let extra_skins = r.read_count(256, "extra skins")?;
     for _ in 0..extra_skins {
         let skin_name = r.read_string()?.unwrap_or_else(|| "skin".into());
         // Skip optional skin-required bones/ik/transform/path/physics index lists
         for _ in 0..5 {
-            let skip_cnt = r.read_varint(true)? as usize;
+            let skip_cnt = r.read_count(4096, "skin required")?;
             for _ in 0..skip_cnt {
                 let _ = r.read_varint(true)?;
             }
@@ -1313,7 +1330,7 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
     }
 
     // 8. Events
-    let event_count = r.read_varint(true)? as usize;
+    let event_count = r.read_count(1024, "events")?;
     for _ in 0..event_count {
         let ename = r.read_string()?.ok_or("event missing name in .skel")?;
         let mut ev = EventData::new(ename);
@@ -1329,7 +1346,7 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
     }
 
     // 9. Animations
-    let anim_count = r.read_varint(true)? as usize;
+    let anim_count = r.read_count(1024, "animations")?;
     let mut animations = Vec::with_capacity(anim_count);
     for _ in 0..anim_count {
         animations.push(read_animation(&mut r, &skel)?);
@@ -1349,16 +1366,16 @@ fn read_skin_slots(
     skin: &mut Skin,
     nonessential: bool,
 ) -> Result<(), String> {
-    let skin_slots = r.read_varint(true)? as usize;
+    let skin_slots = r.read_count(4096, "skin slots")?;
     for _ in 0..skin_slots {
-        let si = r.read_varint(true)? as usize;
+        let si = r.read_count(4096, "skin slot index")?;
         let sname = skel
             .slots
             .get(si)
             .ok_or_else(|| format!("skin references invalid slot index {si}"))?
             .name
             .clone();
-        let att_count = r.read_varint(true)? as usize;
+        let att_count = r.read_count(4096, "skin attachments")?;
         for _ in 0..att_count {
             let aname = r
                 .read_string_ref()?
@@ -1408,27 +1425,30 @@ fn read_attachment(
                 .read_string_ref()?
                 .unwrap_or_else(|| key_name.to_string());
             let color = rgba_u32_to_color(r.read_u32()?);
-            let v_count = r.read_varint(true)? as usize;
-            let mut uvs = Vec::with_capacity(v_count);
+            let v_count = r.read_count(65_536, "mesh vertices")?;
+            let mut uvs = Vec::with_capacity(v_count.min(4096));
             for _ in 0..v_count {
                 uvs.push(Vec2::new(r.read_f32()?, r.read_f32()?));
             }
-            let tri_idx_count = r.read_varint(true)? as usize;
-            let mut triangles = Vec::with_capacity(tri_idx_count / 3);
+            let tri_idx_count = r.read_count(200_000, "mesh triangles")?;
+            let mut triangles = Vec::with_capacity((tri_idx_count / 3).min(4096));
             for _ in 0..(tri_idx_count / 3) {
                 let a = r.read_u16()? as u32;
                 let c = r.read_u16()? as u32;
                 let b = r.read_u16()? as u32;
+                if a as usize >= v_count || b as usize >= v_count || c as usize >= v_count {
+                    return Err("mesh triangle vertex index out of bounds in .skel".into());
+                }
                 // CW back to internal CCW
                 triangles.push([a, b, c]);
             }
             let weighted = r.read_bool()?;
-            let mut vertices = Vec::with_capacity(v_count);
+            let mut vertices = Vec::with_capacity(v_count.min(4096));
             let mut weights = Vec::new();
             if weighted {
-                weights.reserve(v_count);
+                weights.reserve(v_count.min(4096));
                 for _ in 0..v_count {
-                    let b_cnt = r.read_varint(true)? as usize;
+                    let b_cnt = r.read_count(64, "vertex bone weights")?;
                     let mut infs = Vec::with_capacity(b_cnt);
                     let mut bind_world_v = Vec2::ZERO;
                     for _ in 0..b_cnt {
@@ -1547,13 +1567,13 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
     let mut duration = 0.0f32;
 
     // 1. Slot timelines
-    let slot_cnt = r.read_varint(true)? as usize;
+    let slot_cnt = r.read_count(4096, "slot timelines")?;
     for _ in 0..slot_cnt {
-        let si = r.read_varint(true)? as usize;
-        let tl_cnt = r.read_varint(true)? as usize;
+        let si = r.read_count(4096, "slot timeline index")?;
+        let tl_cnt = r.read_count(16, "slot timeline tracks")?;
         for _ in 0..tl_cnt {
             let tag = r.read_u8()?;
-            let frame_cnt = r.read_varint(true)? as usize;
+            let frame_cnt = r.read_count(65_536, "slot frames")?;
             match tag {
                 SLOT_ATTACHMENT => {
                     let mut frames = Vec::with_capacity(frame_cnt);
@@ -1613,13 +1633,13 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
     }
 
     // 2. Bone timelines
-    let bone_cnt = r.read_varint(true)? as usize;
+    let bone_cnt = r.read_count(4096, "bone timelines")?;
     for _ in 0..bone_cnt {
-        let bi = r.read_varint(true)? as usize;
-        let tl_cnt = r.read_varint(true)? as usize;
+        let bi = r.read_count(4096, "bone timeline index")?;
+        let tl_cnt = r.read_count(16, "bone timeline tracks")?;
         for _ in 0..tl_cnt {
             let tag = r.read_u8()?;
-            let frame_cnt = r.read_varint(true)? as usize;
+            let frame_cnt = r.read_count(65_536, "bone frames")?;
             match tag {
                 BONE_ROTATE => {
                     let mut raw: Vec<(f32, f32, Option<[f32; 4]>, bool)> =
@@ -1746,10 +1766,10 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
     }
 
     // 3. IK timelines
-    let ik_cnt = r.read_varint(true)? as usize;
+    let ik_cnt = r.read_count(1024, "ik timelines")?;
     for _ in 0..ik_cnt {
-        let ik_index = r.read_varint(true)? as usize;
-        let frame_cnt = r.read_varint(true)? as usize;
+        let ik_index = r.read_count(1024, "ik timeline index")?;
+        let frame_cnt = r.read_count(65_536, "ik frames")?;
         let mut frames = Vec::with_capacity(frame_cnt);
         for _ in 0..frame_cnt {
             let t = r.read_f32()?;
@@ -1761,9 +1781,9 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
     }
 
     // 4. Deform timelines
-    let def_cnt = r.read_varint(true)? as usize;
+    let def_cnt = r.read_count(4096, "deform timelines")?;
     for _ in 0..def_cnt {
-        let si = r.read_varint(true)? as usize;
+        let si = r.read_count(4096, "deform slot")?;
         let sname = skel
             .slots
             .get(si)
@@ -1776,21 +1796,27 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
             Some(Attachment::Clipping(c)) => c.vertices.len(),
             _ => 0,
         };
-        let frame_cnt = r.read_varint(true)? as usize;
-        let mut frames = Vec::with_capacity(frame_cnt);
+        let frame_cnt = r.read_count(65_536, "deform frames")?;
+        let mut frames = Vec::with_capacity(frame_cnt.min(1024));
         for _ in 0..frame_cnt {
             let t = r.read_f32()?;
             duration = duration.max(t);
-            let float_cnt = r.read_varint(true)? as usize;
+            let float_cnt = r.read_count(131_072, "deform floats")?;
             let mut offsets = vec![Vec2::ZERO; v_count];
             if float_cnt > 0 {
-                let start_f = r.read_varint(true)? as usize;
+                let start_f = r.read_count(131_072, "deform start")?;
                 let start_v = start_f / 2;
                 let count_v = float_cnt / 2;
-                if start_v + count_v > offsets.len() {
-                    offsets.resize(start_v + count_v, Vec2::ZERO);
+                let end_v = start_v
+                    .checked_add(count_v)
+                    .ok_or("deform range overflow in .skel")?;
+                if end_v > 65_536 {
+                    return Err("deform vertex range exceeds safety limit".into());
                 }
-                for dst in &mut offsets[start_v..start_v + count_v] {
+                if end_v > offsets.len() {
+                    offsets.resize(end_v, Vec2::ZERO);
+                }
+                for dst in &mut offsets[start_v..end_v] {
                     *dst = Vec2::new(r.read_f32()?, r.read_f32()?);
                 }
             }
@@ -1808,10 +1834,10 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
     }
 
     // 5. Event timeline
-    let ev_cnt = r.read_varint(true)? as usize;
+    let ev_cnt = r.read_count(65_536, "event frames")?;
     for _ in 0..ev_cnt {
         let t = r.read_f32()?;
-        let ev_idx = r.read_varint(true)? as usize;
+        let ev_idx = r.read_count(1024, "event index")?;
         let int_val = r.read_varint(false)?;
         let float_val = r.read_f32()?;
         let str_val = r.read_string()?.unwrap_or_default();

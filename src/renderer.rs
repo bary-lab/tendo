@@ -1187,7 +1187,7 @@ pub fn render_sequence_parallel(
         }
     });
 
-    results.into_iter().map(|opt| opt.unwrap()).collect()
+    results.into_iter().flatten().collect()
 }
 
 /// Premultiplied temporal motion-blur accumulator blending multiple shutter sub-frames

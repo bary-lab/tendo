@@ -179,7 +179,10 @@ impl BezierPath {
     }
 
     pub fn close(mut self) -> Vec<Vec2> {
-        if self.pts.len() >= 2 && self.pts.first().unwrap().distance(*self.pts.last().unwrap()) < 0.25 {
+        if self.pts.len() >= 2
+            && let (Some(&first), Some(&last)) = (self.pts.first(), self.pts.last())
+            && first.distance(last) < 0.25
+        {
             self.pts.pop();
         }
         self.pts

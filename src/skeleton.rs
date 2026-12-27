@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::math::{Affine2D, Color, DEG_TO_RAD, DualQuat2D, RAD_TO_DEG, Vec2};
+use crate::param_rig::ParamRig;
 
 /// Spine 4.2 bone transform inheritance mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -437,6 +438,8 @@ pub struct SkeletonData {
     pub skins: Vec<Skin>,
     /// Named animation event definitions (Spine 4.2 `events`).
     pub events: Vec<EventData>,
+    /// Live2D-class 2.5D parameter space deformation rig (`ParamAngleX/Y`, `ParamBreath`, etc.).
+    pub param_rig: ParamRig,
     /// Cached bind-pose world matrices per bone.
     pub bind_world: Vec<Affine2D>,
     /// Cached inverse bind-pose world matrices per bone.
@@ -457,6 +460,7 @@ impl SkeletonData {
             default_skin: Skin::new("default"),
             skins: Vec::new(),
             events: Vec::new(),
+            param_rig: ParamRig::default(),
             bind_world: Vec::new(),
             inv_bind_world: Vec::new(),
             inv_bind_dq: Vec::new(),
@@ -538,6 +542,11 @@ impl SkeletonData {
 
     pub fn find_slot(&self, name: &str) -> Option<usize> {
         self.slots.iter().position(|s| s.name == name)
+    }
+
+    /// Evaluate Live2D-class 2.5D parameter grids onto `pose` for the supplied parameter values.
+    pub fn evaluate_params(&self, pose: &mut SkeletonPose, values: &HashMap<String, f32>) {
+        self.param_rig.evaluate_params(self, pose, values);
     }
 
     /// Recompute bind-pose world transforms and their inverses.

@@ -1904,6 +1904,13 @@ pub fn build_lumina_portrait() -> ShowcaseAsset {
         );
     }
 
+    skel.param_rig = crate::param_rig::ParamRig::standard_live2d_preset(
+        "head",
+        "body",
+        &["iris_l", "iris_r"],
+        Some("face"),
+    );
+
     let rig = RigAsset {
         skeleton: skel,
         constraints: ConstraintRig::default(),

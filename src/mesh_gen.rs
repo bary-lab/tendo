@@ -480,7 +480,10 @@ fn clean_polygon(poly: &[Vec2], min_dist: f32, drop_collinear: bool) -> Vec<Vec2
             out.push(p);
         }
     }
-    while out.len() > 2 && out.first().unwrap().distance(*out.last().unwrap()) < min_dist {
+    while out.len() > 2
+        && let (Some(&first), Some(&last)) = (out.first(), out.last())
+        && first.distance(last) < min_dist
+    {
         out.pop();
     }
     if !drop_collinear {

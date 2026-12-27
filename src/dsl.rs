@@ -15,6 +15,7 @@ use crate::constraints::{
 use crate::image::{LayerImage, load_png_folder};
 use crate::math::{Color, Vec2};
 use crate::mesh_gen::{MeshGenConfig, generate_mesh_from_image};
+use crate::param_rig::{BoneDelta, KeyformPose, MeshFfdDelta, ParamDef, ParamGrid2D};
 use crate::physics::{CollisionCapsule, PhysicsChainData, PhysicsSolver};
 #[cfg(feature = "psd")]
 use crate::psd::load_psd;
@@ -44,7 +45,15 @@ pub struct DslRigSpec {
     pub clippings: Vec<DslClipping>,
     pub capsules: Vec<DslCapsule>,
     pub physics: Vec<DslPhysics>,
+    pub param_grids: Vec<DslParamGrid>,
     pub anims: Vec<DslAnim>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslParamGrid {
+    pub param_x: ParamDef,
+    pub param_y: Option<ParamDef>,
+    pub entries: Vec<(f32, f32, KeyformPose)>,
 }
 
 #[derive(Debug, Clone)]
@@ -211,8 +220,11 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         clippings: Vec::new(),
         capsules: Vec::new(),
         physics: Vec::new(),
+        param_grids: Vec::new(),
         anims: Vec::new(),
     };
+
+    let mut active_grid: Option<DslParamGrid> = None;
 
     for (line_idx, raw_line) in src.lines().enumerate() {
         let line_no = line_idx + 1;
@@ -220,12 +232,51 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         if line.is_empty() {
             continue;
         }
+
+        // Inside a `param_grid ... { ... }` block
+        if let Some(grid) = active_grid.as_mut() {
+            if line == "}" {
+                if let Some(done) = active_grid.take() {
+                    spec.param_grids.push(done);
+                }
+                continue;
+            }
+            let (entry_line, closes_here) = if let Some(stripped) = line.strip_suffix('}') {
+                (stripped.trim(), true)
+            } else {
+                (line, false)
+            };
+            if !entry_line.is_empty() {
+                let (xk, yk, kf) =
+                    parse_param_grid_entry(entry_line, grid.param_y.is_some(), line_no)?;
+                grid.entries.push((xk, yk, kf));
+            }
+            if closes_here && let Some(done) = active_grid.take() {
+                spec.param_grids.push(done);
+            }
+            continue;
+        }
+
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
         }
 
         match tokens[0] {
+            "param_grid" => {
+                let header = line
+                    .strip_prefix("param_grid")
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('{')
+                    .trim();
+                let (px, py) = parse_param_grid_header(header, line_no)?;
+                active_grid = Some(DslParamGrid {
+                    param_x: px,
+                    param_y: py,
+                    entries: Vec::new(),
+                });
+            }
             "rig" => {
                 if tokens.len() < 2 {
                     return Err(format!("line {line_no}: expected rig name"));
@@ -655,7 +706,9 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 if prop == "rotate" {
                     let mut frames = Vec::new();
                     for tok in key_tokens {
-                        let (ts, vs) = tok.split_once('=').unwrap();
+                        let Some((ts, vs)) = tok.split_once('=') else {
+                            return Err(format!("line {line_no}: expected time=value keyframe, got '{tok}'"));
+                        };
                         frames.push(ScalarKeyframe::new(
                             parse_f32(ts, line_no)?,
                             parse_f32(vs, line_no)?,
@@ -669,7 +722,9 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 } else if prop == "translate" || prop == "scale" || prop == "shear" {
                     let mut frames = Vec::new();
                     for tok in key_tokens {
-                        let (ts, vs) = tok.split_once('=').unwrap();
+                        let Some((ts, vs)) = tok.split_once('=') else {
+                            return Err(format!("line {line_no}: expected time=(x,y) keyframe, got '{tok}'"));
+                        };
                         let clean = vs.trim_matches(|c| c == '(' || c == ')');
                         let (x, y) = parse_pair(clean, line_no)?;
                         frames.push(Vec2Keyframe::new(parse_f32(ts, line_no)?, x, y, curve));
@@ -692,7 +747,9 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 } else if let Some(shape) = prop.strip_prefix("blendshape:") {
                     let mut frames = Vec::new();
                     for tok in key_tokens {
-                        let (ts, vs) = tok.split_once('=').unwrap();
+                        let Some((ts, vs)) = tok.split_once('=') else {
+                            return Err(format!("line {line_no}: expected time=weight keyframe, got '{tok}'"));
+                        };
                         frames.push(ScalarKeyframe::new(
                             parse_f32(ts, line_no)?,
                             parse_f32(vs, line_no)?,
@@ -714,10 +771,116 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         }
     }
 
+    if let Some(done) = active_grid.take() {
+        spec.param_grids.push(done);
+    }
+
     if spec.bones.is_empty() {
         return Err("DSL rig must define at least one bone".into());
     }
     Ok(spec)
+}
+
+fn parse_param_def_token(tok: &str, line_no: usize) -> Result<ParamDef, String> {
+    let open = tok
+        .find('(')
+        .ok_or_else(|| format!("line {line_no}: expected ParamName(min..max), got '{tok}'"))?;
+    let close = tok
+        .rfind(')')
+        .ok_or_else(|| format!("line {line_no}: missing ')' in '{tok}'"))?;
+    let name = tok[..open].trim();
+    let range_str = tok[open + 1..close].trim();
+    let (lo_s, hi_s) = range_str
+        .split_once("..")
+        .ok_or_else(|| format!("line {line_no}: expected min..max range in '{tok}'"))?;
+    let lo = parse_f32(lo_s.trim(), line_no)?;
+    let hi = parse_f32(hi_s.trim(), line_no)?;
+    let def = if lo <= 0.0 && 0.0 <= hi { 0.0 } else { lo };
+    Ok(ParamDef::new(name, lo, hi, def))
+}
+
+fn parse_param_grid_header(
+    header: &str,
+    line_no: usize,
+) -> Result<(ParamDef, Option<ParamDef>), String> {
+    if let Some((left, right)) = header.split_once(" x ").or_else(|| header.split_once(" X ")) {
+        Ok((
+            parse_param_def_token(left.trim(), line_no)?,
+            Some(parse_param_def_token(right.trim(), line_no)?),
+        ))
+    } else {
+        Ok((parse_param_def_token(header.trim(), line_no)?, None))
+    }
+}
+
+fn parse_param_grid_entry(
+    line: &str,
+    is_2d: bool,
+    line_no: usize,
+) -> Result<(f32, f32, KeyformPose), String> {
+    let (coord_part, body) = line
+        .split_once(':')
+        .ok_or_else(|| format!("line {line_no}: param_grid entry missing ':'"))?;
+    let clean_coord = coord_part
+        .trim()
+        .trim_matches(|c| c == '(' || c == ')')
+        .trim();
+    let (xk, yk) = if is_2d {
+        let (xs, ys) = clean_coord
+            .split_once(',')
+            .ok_or_else(|| format!("line {line_no}: expected (x, y) in '{clean_coord}'"))?;
+        (parse_f32(xs.trim(), line_no)?, parse_f32(ys.trim(), line_no)?)
+    } else {
+        (parse_f32(clean_coord, line_no)?, 0.0)
+    };
+
+    let mut kf = KeyformPose::default();
+    let mut bone_map: HashMap<String, usize> = HashMap::new();
+    for tok in body.split_whitespace() {
+        let Some((lhs, rhs)) = tok.split_once('=') else {
+            continue;
+        };
+        let Some((target, prop)) = lhs.split_once('.') else {
+            continue;
+        };
+        let clean_v = rhs.trim_matches(|c| c == '(' || c == ')');
+        if prop == "ffd" {
+            let (dx, dy) = parse_pair(clean_v, line_no)?;
+            kf.ffd_deltas.push(MeshFfdDelta {
+                slot_name: target.to_string(),
+                attachment_name: target.to_string(),
+                offsets: Vec::new(),
+                uniform_shift: Some(Vec2::new(dx, dy)),
+            });
+            continue;
+        }
+        let idx = *bone_map.entry(target.to_string()).or_insert_with(|| {
+            let i = kf.bone_deltas.len();
+            kf.bone_deltas.push(BoneDelta {
+                bone_name: target.to_string(),
+                ..Default::default()
+            });
+            i
+        });
+        let bd = &mut kf.bone_deltas[idx];
+        match prop {
+            "pos" | "translate" => {
+                let (dx, dy) = parse_pair(clean_v, line_no)?;
+                bd.dx += dx;
+                bd.dy += dy;
+            }
+            "rot" | "rotate" => {
+                bd.drot += parse_f32(clean_v, line_no)?;
+            }
+            "scale" => {
+                let (dsx, dsy) = parse_pair(clean_v, line_no)?;
+                bd.dsx += dsx;
+                bd.dsy += dsy;
+            }
+            _ => {}
+        }
+    }
+    Ok((xk, yk, kf))
 }
 
 fn parse_kv<'a>(tokens: &[&'a str]) -> HashMap<&'a str, &'a str> {
@@ -1093,6 +1256,42 @@ pub fn compile_dsl(
         ));
     }
 
+    // 5b. Compile Live2D-class 2.5D parameter grids (`param_grid ... { ... }`)
+    for dg in &spec.param_grids {
+        if dg.entries.is_empty() {
+            continue;
+        }
+        let mut x_keys: Vec<f32> = dg.entries.iter().map(|(x, _, _)| *x).collect();
+        x_keys.sort_by(|a, b| a.total_cmp(b));
+        x_keys.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+
+        let mut y_keys: Vec<f32> = if dg.param_y.is_some() {
+            dg.entries.iter().map(|(_, y, _)| *y).collect()
+        } else {
+            vec![0.0]
+        };
+        y_keys.sort_by(|a, b| a.total_cmp(b));
+        y_keys.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+
+        let nx = x_keys.len();
+        let ny = y_keys.len();
+        let mut cells = vec![KeyformPose::default(); nx * ny];
+        for (xk, yk, kf) in &dg.entries {
+            if let (Some(xi), Some(yi)) = (
+                x_keys.iter().position(|&v| (v - *xk).abs() < 1e-4),
+                y_keys.iter().position(|&v| (v - *yk).abs() < 1e-4),
+            ) {
+                cells[yi * nx + xi] = kf.clone();
+            }
+        }
+        let grid = if let Some(py) = &dg.param_y {
+            ParamGrid2D::new_2d(dg.param_x.clone(), py.clone(), x_keys, y_keys, cells)
+        } else {
+            ParamGrid2D::new_1d(dg.param_x.clone(), x_keys, cells)
+        };
+        skel.param_rig.add_grid(grid);
+    }
+
     // 6. Animations
     let mut animations = Vec::new();
     for da in &spec.anims {
@@ -1278,5 +1477,60 @@ anim test duration=1.0 loop=true
         } else {
             panic!("missing eye mesh");
         }
+    }
+
+    #[test]
+    fn dsl_param_grid_parses_compiles_and_evaluates_live2d_25d_deform() {
+        let script = r#"
+rig portrait size=128x128 fps=60
+bone root at 0,0
+bone head parent=root at 0,20 len=30
+slot face bone=head bind=head skin=dqs spacing=12
+param_grid ParamAngleX(-30..30) x ParamAngleY(-30..30) {
+  (-30, -30): head.pos=(-8,-4) head.rot=6 face.ffd=(-6,-3)
+  (30, -30): head.pos=(8,-4) head.rot=-6 face.ffd=(6,-3)
+  (-30, 30): head.pos=(-8,4) head.rot=6 face.ffd=(-6,3)
+  (30, 30): head.pos=(8,4) head.rot=-6 face.ffd=(6,3)
+}
+param_grid ParamBreath(0..1) {
+  (0): head.pos=(0,0)
+  (1): head.pos=(0,4)
+}
+"#;
+        let spec = parse_dsl(script).expect("parse param_grid dsl");
+        assert_eq!(spec.param_grids.len(), 2);
+
+        let mut face_img = RgbaImage::new(128, 128);
+        for y in 40..88 {
+            for x in 40..88 {
+                face_img.set_pixel(x, y, [240, 200, 180, 255]);
+            }
+        }
+        let layers = vec![LayerImage {
+            name: "face".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: face_img,
+        }];
+        let (rig, _) = compile_dsl(&spec, &layers).expect("compile param_grid dsl");
+        assert_eq!(rig.skeleton.param_rig.params.len(), 3);
+
+        let mut pose = crate::skeleton::SkeletonPose::from_data(&rig.skeleton);
+        let vals = HashMap::from([
+            ("ParamAngleX".into(), 15.0),
+            ("ParamAngleY".into(), 30.0),
+            ("ParamBreath".into(), 0.5),
+        ]);
+        rig.evaluate_params(&mut pose, &vals);
+        // head.x = 0 + 4.0 (ParamAngleX=15 is 0.75 between -30..30 => lerps -8..+8 to +4)
+        // head.y = 20 + 4.0 (ParamAngleY=30) + 2.0 (ParamBreath=0.5) = 26.0
+        assert!((pose.bones[1].x - 4.0).abs() < 1e-3, "x={}", pose.bones[1].x);
+        assert!((pose.bones[1].y - 26.0).abs() < 1e-3, "y={}", pose.bones[1].y);
+        assert!((pose.bones[1].rotation + 3.0).abs() < 1e-3);
+        let ffd = &pose.ffd_offsets[&("face".to_string(), "face".to_string())];
+        assert!(!ffd.is_empty());
+        assert!(ffd[0].distance(Vec2::new(3.0, 3.0)) < 1e-3);
     }
 }

@@ -571,3 +571,104 @@ fn stress_spine_json_and_skel_bidirectional_parity_all_showcases() {
         assert!(opaque > 500, "{name}: .skel re-imported render had too few pixels ({opaque})");
     }
 }
+
+#[test]
+fn fuzz_hardening_corrupt_binaries_and_malformed_dsl_never_panic() {
+    use tendo::dsl::parse_dsl;
+    use tendo::image::RgbaImage;
+    use tendo::lipsync::decode_wav;
+
+    let mut rng = Rng::new(0xF022_C0DE);
+
+    // 1. Truncated & byte-mutated .skel binaries must return Err, NEVER panic!
+    let mut base_skel = tendo::skeleton::SkeletonData::new("fuzz_skel");
+    base_skel.add_bone(BoneData::new("root", None));
+    base_skel.compute_bind_poses();
+    let valid_skel = export_spine_skel(&tendo::animation::RigAsset {
+        skeleton: base_skel,
+        constraints: tendo::constraints::ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    });
+    for cut in 0..valid_skel.len() {
+        let _ = import_spine_skel(&valid_skel[..cut], "trunc");
+    }
+    for _ in 0..64 {
+        let mut mutated = valid_skel.clone();
+        for _ in 0..6 {
+            let idx = (rng.next_u64() as usize) % mutated.len();
+            mutated[idx] = (rng.next_u64() & 0xFF) as u8;
+        }
+        let _ = import_spine_skel(&mutated, "mut");
+    }
+    // Crafted negative varint / absurd allocation bomb in .skel
+    let bomb_skel = [
+        0, 0, 0, 0, 0, 0, 0, 0, 7, b'4', b'.', b'2', b'.', b'3', b'6', 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0x3f, 0x80, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,
+    ];
+    assert!(import_spine_skel(&bomb_skel, "bomb").is_err());
+
+    // 2. Corrupt/truncated PNG & crafted 100k x 100k IHDR bomb must return Err, NEVER panic!
+    let mut tiny = RgbaImage::new(4, 4);
+    tiny.fill([10, 20, 30, 255]);
+    let valid_png = tiny.encode_png();
+    for cut in 0..valid_png.len().min(60) {
+        let _ = RgbaImage::decode_png(&valid_png[..cut]);
+    }
+    let mut bomb_png = valid_png.clone();
+    // Overwrite IHDR width/height with 0x0010_0000 (1,048,576)
+    bomb_png[16..20].copy_from_slice(&1_048_576u32.to_be_bytes());
+    assert!(RgbaImage::decode_png(&bomb_png).is_err());
+
+    // 3. Corrupt/truncated PSD & crafted absurd layer_count / extra_len must return Err, NEVER panic!
+    #[cfg(feature = "psd")]
+    {
+        use tendo::psd::{encode_psd, parse_psd};
+        let valid_psd = encode_psd(
+            16,
+            16,
+            &[LayerImage {
+                name: "l".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: tiny.clone(),
+            }],
+        );
+        for cut in 0..valid_psd.len().min(120) {
+            let _ = parse_psd(&valid_psd[..cut]);
+        }
+        for _ in 0..64 {
+            let mut m = valid_psd.clone();
+            for _ in 0..5 {
+                let idx = (rng.next_u64() as usize) % m.len();
+                m[idx] = (rng.next_u64() & 0xFF) as u8;
+            }
+            let _ = parse_psd(&m);
+        }
+    }
+
+    // 4. Corrupt WAV payloads must return Err, NEVER panic!
+    for bad_wav in [
+        &b""[..],
+        &b"RIFF\xFF\xFF\xFF\xFFWAVEfmt \xFF\xFF\xFF\xFF"[..],
+        &b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00data\x00\x00\x00\x00"[..],
+    ] {
+        assert!(decode_wav(bad_wav).is_err());
+    }
+
+    // 5. Malformed DSL scripts must return Err, NEVER panic!
+    for bad_dsl in [
+        "",
+        "rig",
+        "bone root at abc,def",
+        "anim walk duration=1.0\n  key root.rotate 0.0=notanumber",
+        "bone root at 0,0\nanim walk duration=1.0\n  key root.translate 0.0=(bad)",
+        "bone root at 0,0\nparam_grid BadHeader {",
+        "bone root at 0,0\nparam_grid P(0..10) {\n  missing_colon\n}",
+        "unknown_directive foo bar",
+    ] {
+        assert!(parse_dsl(bad_dsl).is_err(), "expected Err for malformed DSL: {bad_dsl:?}");
+    }
+}

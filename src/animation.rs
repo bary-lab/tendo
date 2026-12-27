@@ -968,6 +968,16 @@ impl RigAsset {
         self.animations.iter().position(|a| a.name == name)
     }
 
+    /// Evaluate this rig's Live2D-class 2.5D parameter controller onto `pose` and update world transforms.
+    pub fn evaluate_params(
+        &self,
+        pose: &mut SkeletonPose,
+        values: &std::collections::HashMap<String, f32>,
+    ) {
+        self.skeleton.evaluate_params(pose, values);
+        pose.update_world_transforms(&self.skeleton);
+    }
+
     /// Evaluate a full sequence of `frame_count` poses over `duration` seconds using active
     /// `AnimationState` tracks, performing automatic physics warm-up (`warmup_cycles`) so looping
     /// cloth/hair/tentacles match seamlessly from last frame back to frame 0!

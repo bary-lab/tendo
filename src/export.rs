@@ -124,6 +124,44 @@ fn html_escape(s: &str) -> String {
     out
 }
 
+/// Interactive 2D parameter grid descriptor embedded into the HTML5 Canvas inspector.
+#[derive(Debug, Clone)]
+pub struct HtmlParamGrid2D {
+    pub name_x: String,
+    pub min_x: f32,
+    pub max_x: f32,
+    pub default_x: f32,
+    pub steps_x: usize,
+    pub name_y: String,
+    pub min_y: f32,
+    pub max_y: f32,
+    pub default_y: f32,
+    pub steps_y: usize,
+    /// Starting frame index in the packed sprite sheet for the `steps_x * steps_y` row-major frames.
+    pub frame_offset: usize,
+}
+
+/// Interactive 1D parameter slider descriptor embedded into the HTML5 Canvas inspector.
+#[derive(Debug, Clone)]
+pub struct HtmlParamSlider1D {
+    pub name: String,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    /// Starting frame index in the packed sprite sheet for `steps` frames spanning `min..=max`.
+    pub frame_offset: usize,
+    pub steps: usize,
+}
+
+/// Optional 2.5D Live2D-style interactive parameter panel bundled into an HTML5 preview.
+#[derive(Debug, Clone, Default)]
+pub struct HtmlParamPanel {
+    /// Number of leading frames that belong to the animation timeline (`0..anim_frame_count`).
+    pub anim_frame_count: usize,
+    pub grid_2d: Option<HtmlParamGrid2D>,
+    pub sliders_1d: Vec<HtmlParamSlider1D>,
+}
+
 /// Generate a self-contained single-file HTML5 Canvas animation preview embedding the packed
 /// atlas PNG as base64 + frame metadata, with Play/Pause, timeline scrubber, FPS toggle,
 /// checkerboard/dark/light background switcher, and zoom controls (zero external CDN deps).
@@ -132,6 +170,18 @@ pub fn generate_html_preview(
     cols: usize,
     fps: f32,
     title: &str,
+) -> Result<String, String> {
+    generate_html_preview_with_params(frames, cols, fps, title, None)
+}
+
+/// Generate a self-contained single-file HTML5 Canvas preview with optional interactive
+/// Live2D-style 2.5D parameter sliders (`ParamAngleX`, `ParamAngleY`, `ParamBreath`, etc.).
+pub fn generate_html_preview_with_params(
+    frames: &[RgbaImage],
+    cols: usize,
+    fps: f32,
+    title: &str,
+    params: Option<&HtmlParamPanel>,
 ) -> Result<String, String> {
     if frames.is_empty() {
         return Err("generate_html_preview requires >= 1 frame".into());
@@ -165,15 +215,57 @@ pub fn generate_html_preview(
         ]));
     }
 
+    let anim_count = params
+        .map(|p| p.anim_frame_count.clamp(1, frames.len()))
+        .unwrap_or(frames.len());
+
+    let params_json = if let Some(panel) = params {
+        let g2 = match &panel.grid_2d {
+            Some(g) => JsonValue::obj(vec![
+                ("nx", JsonValue::String(g.name_x.clone())),
+                ("minX", JsonValue::num(g.min_x)),
+                ("maxX", JsonValue::num(g.max_x)),
+                ("defX", JsonValue::num(g.default_x)),
+                ("sx", JsonValue::int(g.steps_x as i64)),
+                ("ny", JsonValue::String(g.name_y.clone())),
+                ("minY", JsonValue::num(g.min_y)),
+                ("maxY", JsonValue::num(g.max_y)),
+                ("defY", JsonValue::num(g.default_y)),
+                ("sy", JsonValue::int(g.steps_y as i64)),
+                ("off", JsonValue::int(g.frame_offset as i64)),
+            ]),
+            None => JsonValue::Null,
+        };
+        let s1: Vec<JsonValue> = panel
+            .sliders_1d
+            .iter()
+            .map(|s| {
+                JsonValue::obj(vec![
+                    ("name", JsonValue::String(s.name.clone())),
+                    ("min", JsonValue::num(s.min)),
+                    ("max", JsonValue::num(s.max)),
+                    ("def", JsonValue::num(s.default)),
+                    ("off", JsonValue::int(s.frame_offset as i64)),
+                    ("steps", JsonValue::int(s.steps as i64)),
+                ])
+            })
+            .collect();
+        JsonValue::obj(vec![("grid2d", g2), ("sliders1d", JsonValue::Array(s1))])
+    } else {
+        JsonValue::Null
+    };
+
     let png_b64 = base64_encode(&sheet.encode_png());
     let meta_json = JsonValue::obj(vec![
         ("title", JsonValue::String(title.to_string())),
         ("fps", JsonValue::num(fps.max(1.0))),
+        ("animCount", JsonValue::int(anim_count as i64)),
         ("frameWidth", JsonValue::int(fw as i64)),
         ("frameHeight", JsonValue::int(fh as i64)),
         ("sheetWidth", JsonValue::int(sw as i64)),
         ("sheetHeight", JsonValue::int(sh as i64)),
         ("frames", JsonValue::Array(meta_frames)),
+        ("params", params_json),
     ])
     .to_json_string(false);
 
@@ -193,12 +285,18 @@ body{{background:#0f1219;color:#e4ebf7;font-family:ui-sans-serif,system-ui,-appl
 header{{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:#171c28;border-bottom:1px solid #283146;gap:12px;flex-wrap:wrap}}
 header h1{{font-size:15px;font-weight:600;letter-spacing:.3px}}
 .badge{{font-size:12px;color:#8fa6cc;font-family:ui-monospace,SFMono-Regular,monospace}}
-main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:24px}}
+main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:24px;gap:20px;flex-wrap:wrap}}
 .stage{{position:relative;border-radius:10px;overflow:hidden;box-shadow:0 14px 40px rgba(0,0,0,.45);border:1px solid #2a344a}}
 .stage.bg-checker{{background-color:#262c3a;background-image:linear-gradient(45deg,#333b4e 25%,transparent 25%),linear-gradient(-45deg,#333b4e 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#333b4e 75%),linear-gradient(-45deg,transparent 75%,#333b4e 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}}
 .stage.bg-dark{{background:#121620}}
 .stage.bg-light{{background:#f0f3f8}}
 canvas{{display:block;image-rendering:auto}}
+.param-panel{{display:none;flex-direction:column;gap:10px;background:#171c28;border:1px solid #283146;border-radius:10px;padding:14px 16px;min-width:240px}}
+.param-panel.visible{{display:flex}}
+.param-panel h2{{font-size:12px;color:#9bb3d9;text-transform:uppercase;letter-spacing:.7px;display:flex;justify-content:space-between;align-items:center}}
+.param-row{{display:flex;flex-direction:column;gap:4px}}
+.param-row label{{font-size:12px;display:flex;justify-content:space-between;font-family:ui-monospace,SFMono-Regular,monospace;color:#cddcf5}}
+.param-row input{{width:100%;accent-color:#58a6ff;cursor:pointer}}
 footer{{background:#171c28;border-top:1px solid #283146;padding:12px 18px;display:flex;flex-direction:column;gap:10px}}
 .row{{display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
 .scrubber{{flex:1;min-width:180px;accent-color:#58a6ff;cursor:pointer}}
@@ -217,6 +315,10 @@ button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}
 </header>
 <main>
   <div class="stage bg-checker" id="stage"><canvas id="cv"></canvas></div>
+  <aside class="param-panel" id="param-panel">
+    <h2><span>2.5D Parameters</span><button id="btn-param-reset">Reset</button></h2>
+    <div id="param-sliders"></div>
+  </aside>
 </main>
 <footer>
   <div class="row">
@@ -253,9 +355,10 @@ const cv=document.getElementById("cv"),ctx=cv.getContext("2d"),stage=document.ge
 const scrub=document.getElementById("scrub"),statusEl=document.getElementById("status"),btnPlay=document.getElementById("btn-play");
 const metaInfo=document.getElementById("meta-info");
 const img=new Image();
-let playing=true,curFrame=0,curFps=META.fps||60,zoom=1,accum=0,lastTs=0;
-scrub.max=Math.max(0,META.frames.length-1);
-metaInfo.textContent=META.frameWidth+"x"+META.frameHeight+" | "+META.frames.length+" frames | Atlas "+META.sheetWidth+"x"+META.sheetHeight;
+const animN=META.animCount||META.frames.length;
+let playing=true,curFrame=0,paramFrame=null,curFps=META.fps||60,zoom=1,accum=0,lastTs=0;
+scrub.max=Math.max(0,animN-1);
+metaInfo.textContent=META.frameWidth+"x"+META.frameHeight+" | "+animN+" anim frames | Atlas "+META.sheetWidth+"x"+META.sheetHeight;
 const fpsPresets=[...new Set([12,24,30,60,{default_fps}])].sort((a,b)=>a-b);
 const fpsGrp=document.getElementById("fps-grp");
 fpsPresets.forEach(f=>{{
@@ -282,23 +385,65 @@ document.querySelectorAll("#zoom-grp button").forEach(b=>{{b.onclick=()=>applyZo
 stage.addEventListener("wheel",e=>{{e.preventDefault();applyZoom(zoom+(e.deltaY<0?0.25:-0.25));}},{{passive:false}});
 function draw(){{
   if(!img.complete||!META.frames.length)return;
-  const f=META.frames[curFrame];
+  const idx=paramFrame!==null?paramFrame:curFrame;
+  const f=META.frames[Math.max(0,Math.min(META.frames.length-1,idx))];
   ctx.clearRect(0,0,cv.width,cv.height);
   ctx.imageSmoothingEnabled=zoom<2;
   ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);
   scrub.value=curFrame;
   const pad=n=>String(n).padStart(2,"0");
-  statusEl.textContent="F"+pad(curFrame+1)+" / "+pad(META.frames.length)+" \u00b7 "+(curFrame/curFps).toFixed(2)+"s";
+  statusEl.textContent=paramFrame!==null?"PARAM POSE #"+(paramFrame-animN+1):"F"+pad(curFrame+1)+" / "+pad(animN)+" \u00b7 "+(curFrame/curFps).toFixed(2)+"s";
 }}
-function setPlaying(p){{playing=p;btnPlay.textContent=p?"Pause":"Play";btnPlay.classList.toggle("active",p);}}
+function setPlaying(p){{playing=p;if(p)paramFrame=null;btnPlay.textContent=p?"Pause":"Play";btnPlay.classList.toggle("active",p);draw();}}
 btnPlay.onclick=()=>setPlaying(!playing);
-document.getElementById("btn-prev").onclick=()=>{{setPlaying(false);curFrame=(curFrame-1+META.frames.length)%META.frames.length;draw();}};
-document.getElementById("btn-next").onclick=()=>{{setPlaying(false);curFrame=(curFrame+1)%META.frames.length;draw();}};
-scrub.oninput=()=>{{setPlaying(false);curFrame=parseInt(scrub.value,10)||0;draw();}};
+document.getElementById("btn-prev").onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame-1+animN)%animN;draw();}};
+document.getElementById("btn-next").onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame+1)%animN;draw();}};
+scrub.oninput=()=>{{paramFrame=null;setPlaying(false);curFrame=parseInt(scrub.value,10)||0;draw();}};
+if(META.params){{
+  const panel=document.getElementById("param-panel"),wrap=document.getElementById("param-sliders");
+  const inputs=[];
+  const mkSlider=(name,min,max,def,onChange)=>{{
+    const row=document.createElement("div");row.className="param-row";
+    const lbl=document.createElement("label");
+    const spN=document.createElement("span");spN.textContent=name;
+    const spV=document.createElement("span");spV.textContent=def.toFixed(1);
+    lbl.append(spN,spV);
+    const inp=document.createElement("input");
+    inp.type="range";inp.min=min;inp.max=max;inp.step=(max-min)/40;inp.value=def;
+    inp.oninput=()=>{{const v=parseFloat(inp.value);spV.textContent=v.toFixed(1);onChange(v);}};
+    row.append(lbl,inp);wrap.appendChild(row);inputs.push({{inp,spV,def}});
+    return inp;
+  }};
+  if(META.params.grid2d){{
+    const g=META.params.grid2d;let vx=g.defX,vy=g.defY;
+    const update2d=()=>{{
+      const tx=(vx-g.minX)/Math.max(1e-5,g.maxX-g.minX),ty=(vy-g.minY)/Math.max(1e-5,g.maxY-g.minY);
+      const ix=Math.max(0,Math.min(g.sx-1,Math.round(tx*(g.sx-1))));
+      const iy=Math.max(0,Math.min(g.sy-1,Math.round(ty*(g.sy-1))));
+      setPlaying(false);paramFrame=g.off+iy*g.sx+ix;draw();
+    }};
+    mkSlider(g.nx,g.minX,g.maxX,g.defX,v=>{{vx=v;update2d();}});
+    mkSlider(g.ny,g.minY,g.maxY,g.defY,v=>{{vy=v;update2d();}});
+  }}
+  (META.params.sliders1d||[]).forEach(s=>{{
+    mkSlider(s.name,s.min,s.max,s.def,v=>{{
+      const t=(v-s.min)/Math.max(1e-5,s.max-s.min);
+      const i=Math.max(0,Math.min(s.steps-1,Math.round(t*(s.steps-1))));
+      setPlaying(false);paramFrame=s.off+i;draw();
+    }});
+  }});
+  if(inputs.length){{
+    panel.classList.add("visible");
+    document.getElementById("btn-param-reset").onclick=()=>{{
+      inputs.forEach(x=>{{x.inp.value=x.def;x.spV.textContent=x.def.toFixed(1);}});
+      paramFrame=null;setPlaying(true);
+    }};
+  }}
+}}
 window.addEventListener("keydown",e=>{{
   if(e.code==="Space"){{e.preventDefault();setPlaying(!playing);}}
-  else if(e.code==="ArrowLeft"){{setPlaying(false);curFrame=(curFrame-1+META.frames.length)%META.frames.length;draw();}}
-  else if(e.code==="ArrowRight"){{setPlaying(false);curFrame=(curFrame+1)%META.frames.length;draw();}}
+  else if(e.code==="ArrowLeft"){{paramFrame=null;setPlaying(false);curFrame=(curFrame-1+animN)%animN;draw();}}
+  else if(e.code==="ArrowRight"){{paramFrame=null;setPlaying(false);curFrame=(curFrame+1)%animN;draw();}}
 }});
 function tick(ts){{
   if(lastTs&&playing){{
@@ -308,7 +453,7 @@ function tick(ts){{
     if(accum>=step){{
       const adv=Math.floor(accum/step);
       accum-=adv*step;
-      curFrame=(curFrame+adv)%META.frames.length;
+      curFrame=(curFrame+adv)%animN;
       draw();
     }}
   }}
@@ -332,7 +477,19 @@ pub fn export_html_preview(
     title: &str,
     out_html: impl AsRef<Path>,
 ) -> Result<usize, String> {
-    let html = generate_html_preview(frames, cols, fps, title)?;
+    export_html_preview_with_params(frames, cols, fps, title, None, out_html)
+}
+
+/// Export a self-contained single-file HTML5 Canvas inspector with optional 2.5D parameter sliders.
+pub fn export_html_preview_with_params(
+    frames: &[RgbaImage],
+    cols: usize,
+    fps: f32,
+    title: &str,
+    params: Option<&HtmlParamPanel>,
+    out_html: impl AsRef<Path>,
+) -> Result<usize, String> {
+    let html = generate_html_preview_with_params(frames, cols, fps, title, params)?;
     if let Some(parent) = out_html.as_ref().parent()
         && !parent.as_os_str().is_empty()
     {
@@ -764,6 +921,42 @@ mod html_tests {
         assert!(html.contains("zoom-grp"));
         assert!(html.contains("scrub"));
         // Strict zero-CDN check: no external http(s) script/stylesheet links
+        assert!(!html.contains("http://") && !html.contains("https://"));
+    }
+
+    #[test]
+    fn html_preview_with_25d_param_sliders_embeds_panel_and_zero_cdn() {
+        let frames: Vec<RgbaImage> = (0..13)
+            .map(|i| {
+                let mut f = RgbaImage::new(16, 16);
+                f.fill([(i * 18) as u8, 120, 220, 255]);
+                f
+            })
+            .collect();
+        let panel = HtmlParamPanel {
+            anim_frame_count: 4,
+            grid_2d: Some(HtmlParamGrid2D {
+                name_x: "ParamAngleX".into(),
+                min_x: -30.0,
+                max_x: 30.0,
+                default_x: 0.0,
+                steps_x: 3,
+                name_y: "ParamAngleY".into(),
+                min_y: -30.0,
+                max_y: 30.0,
+                default_y: 0.0,
+                steps_y: 3,
+                frame_offset: 4,
+            }),
+            sliders_1d: vec![],
+        };
+        let html =
+            generate_html_preview_with_params(&frames, 4, 60.0, "Lumina 2.5D", Some(&panel))
+                .expect("gen html w/ params");
+        assert!(html.contains("ParamAngleX"));
+        assert!(html.contains("ParamAngleY"));
+        assert!(html.contains("param-panel"));
+        assert!(html.contains("btn-param-reset"));
         assert!(!html.contains("http://") && !html.contains("https://"));
     }
 }

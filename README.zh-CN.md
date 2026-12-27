@@ -2,9 +2,9 @@
 
 > [English](./README.md) | **简体中文**
 
-**`tendo` v4.2.0** 是一款纯 Rust 从零打造的极致轻量级（**lite 档 719 KB / 全功能档 899 KB**）、AI 原生无头 2D 骨骼绑定、多孤岛约束 Delaunay 三角剖分（CDT）网格蒙皮、Live2D 级多边形蒙版裁剪、IK/碰撞物理仿真与跨平台 **ARM64 NEON + x86_64 SSE2** 全 5 模式 SIMD 加速 60fps 离线渲染引擎，正面替代高价闭源的 **Spine 2D Pro（$389+）** 与 **Live2D Cubism**。
+**`tendo` v4.3.0** 是一款纯 Rust 从零打造的极致轻量级（**lite 档 751 KB / 全功能档 931 KB**）、AI 原生无头 2D 骨骼绑定、多孤岛约束 Delaunay 三角剖分（CDT）网格蒙皮、Live2D 级 2.5D 参数网格与多边形蒙版裁剪、纯 Rust WAV 音频自动口型同步、IK/碰撞物理仿真与跨平台 **ARM64 NEON + x86_64 SSE2** 全 5 模式 SIMD 加速 60fps 离线渲染引擎，正面替代高价闭源的 **Spine 2D Pro（$389+）** 与 **Live2D Cubism**。
 
-开发者与 AI Agent 只需输入多图层透明 PNG 文件夹、分层 **8/16-bit Adobe PSD（`.psd`，含混合模式、透明度、可见性与 `lsct`/`lsdk` 图层组解析）** 或内置专业 Cubic Bézier 矢量插画部件 —— 支持 **零手写 DSL 一键 `tendo auto-rig`**、15 行声明式 `.tendo` DSL v3 或 **Slim 5 工具 MCP 服务** —— 即可全自动完成：骨骼层级推理与防出血纹理图集打包 → 多孤岛轮廓提取与曲率自适应 CDT 剖分 → 测地线热扩散自动权重绑定 → LBS/DQS 蒙皮 + 多轨姿态平滑 Cross-Fade（`mix_duration`）与真叠加层（`MixBlend::Add`）+ 2-Bone/FABRIK IK + Spine 4.2 原生 14 参数物理 & 胶囊碰撞 Verlet/Spring 物理 + Live2D 动态蒙版裁剪 + 多命名皮肤 + 动画事件 + 双色染色 → `eval --autofix` 动画体检自愈 → 一键导出 **Spine 4.2 兼容 JSON 与紧凑二进制 `.skel` + `.atlas` + 图集 PNG**，以及透明 **Sprite Sheet、零外部依赖单文件 HTML5 Canvas 交互预览页、60fps PNG 序列、动态模糊帧、APNG、GIF89a 与 MP4/WebM**。
+开发者与 AI Agent 只需输入多图层透明 PNG 文件夹、分层 **8/16-bit Adobe PSD（`.psd`，含混合模式、透明度、可见性与 `lsct`/`lsdk` 图层组解析）**、`.wav` 语音文件（`tendo lipsync`）或内置专业 Cubic Bézier 矢量插画部件 —— 支持 **零手写 DSL 一键 `tendo auto-rig`**、声明式 `.tendo` DSL v3（含 `param_grid` 2.5D 参数网格）或 **Slim 5 工具 MCP 服务** —— 即可全自动完成：骨骼层级推理与防出血纹理图集打包 → 多孤岛轮廓提取与曲率自适应 CDT 剖分 → 测地线热扩散自动权重绑定 → LBS/DQS 蒙皮 + Live2D 2.5D 双线性参数网格（`ParamAngleX/Y`、`ParamBodyAngleX`、`ParamEyeBallX/Y`、`ParamBreath`）+ 多轨姿态平滑 Cross-Fade（`mix_duration`）与真叠加层（`MixBlend::Add`）+ 2-Bone/FABRIK IK + Spine 4.2 原生 14 参数物理 & 胶囊碰撞 Verlet/Spring 物理 + Live2D 动态蒙版裁剪 + 多命名皮肤 + 动画事件 + 双色染色 → `eval --autofix` 动画体检自愈 → 一键导出 **Spine 4.2 兼容 JSON 与紧凑二进制 `.skel` + `.atlas` + 图集 PNG**，以及透明 **Sprite Sheet、带交互式 2.5D 参数滑块的零外部依赖单文件 HTML5 Canvas 预览页、60fps PNG 序列、动态模糊帧、APNG、GIF89a 与 MP4/WebM**。
 
 ---
 
@@ -31,25 +31,23 @@
 
 ## 核心特性
 
-- **极致轻量化单二进制（零 Electron / 零 JVM / 零 Python）**：仅依赖唯一纯 Rust 压缩库 `miniz_oxide`，跨平台 CI 与 Release 自动化覆盖 **macOS arm64、Linux x86_64、Windows x86_64**：
-  - **`release-lite` 纯 CPU 核心档**：**719 KB**（严格 `<= 780 KB`），冷启动 **~3.5–5 ms**。
-  - **`release` 全功能满血档（含 Auto-Rig / Spine JSON/`.skel` / 8&16-bit PSD / HTML5 预览 / APNG / GIF / MP4 / MCP / Bézier 精绘与 3 套角色）**：**899 KB**（严格 `<= 990 KB`），冷启动 **~4–5 ms**。
-- **零 DSL `tendo auto-rig` + 生产级 8/16-bit 分层 PSD 导入 + 高压缩图集打包**：
+- **极致轻量化单二进制 + 零 Panic 生产加固（零 Electron / 零 JVM / 零 Python）**：仅依赖唯一纯 Rust 压缩库 `miniz_oxide`，全解析链零生产 `.unwrap()/.expect()`（通过损坏 PSD/PNG/WAV/`.skel` 与畸形 DSL 模糊压测），跨平台 CI 与 Release 自动化覆盖 **macOS arm64、Linux x86_64、Windows x86_64**：
+  - **`release-lite` 纯 CPU 核心档**：**751 KB**（严格 `<= 780 KB`），冷启动 **~3.5–5 ms**。
+  - **`release` 全功能满血档（含 Auto-Rig / WAV 口型 / 2.5D 参数网格 / Spine JSON/`.skel` / 8&16-bit PSD / HTML5 预览 / APNG / GIF / MP4 / MCP / Bézier 精绘与 3 套角色）**：**931 KB**（严格 `<= 990 KB`），冷启动 **~4–5 ms**。
+- **零 DSL `tendo auto-rig` + 纯 Rust WAV 自动口型同步 + 8/16-bit 分层 PSD**：
   - **`tendo auto-rig <dir|psd> --out <rig.tendo>`**（及 MCP `auto_rig: true`）自动分析图层包围盒、Alpha 质心、重叠邻接关系与语义图层名，一键生成骨骼层级、CDT 槽位、头发/披风/丝带二级物理链与呼吸待机动画！
-  - 支持透明 PNG 文件夹、纯 Rust **8-bit / 16-bit 分层 Adobe PSD（`8BPS`，Raw & PackBits RLE）** 自动 16->8-bit 精确降采样，完整解析并暴露图层 **透明度、可见性、混合模式（`Normal`/`Multiply`/`Screen`/`Overlay`/`Additive`）、Unicode `luni` 命名与 `lsct`/`lsdk` 图层组结构**。
-  - 自动透明裁边 + **MaxRects Best-Short-Side-Fit** 防出血打包（填充率 **64.7%–82.1%**，相对原始分层 RGBA 最高压缩 **121×**）。
-- **多孤岛自适应 CDT 三角剖分 + DQS 抗塌陷蒙皮 + Spine 4.2 / Live2D 高保真特性**：
-  - 支持单图层多达 12 个独立不透明孤岛**各自独立 CDT 剖分**（零透明空白桥接三角形）+ 拐角曲率自适应加密（`> 32°` 自动细化）。
-  - 网格图 Dijkstra 测地距离 + 离散热扩散（Pinocchio 2D）自动权重 + **LBS / 2D DQS 对偶四元数蒙皮**（`30°–165°` 大角度折弯零糖果纸塌陷）。
-  - 原生实现 **Spine 4.2 / Live2D `Attachment::Clipping`** 动态多边形 Stencil 裁剪蒙版、**多命名皮肤（Named Skins）**、**动画事件（Events，含循环跨越触发求值）** 与 **双色染色（Two-Color Tint `dark` / `rgba2`）**！
+  - **`tendo lipsync <audio.wav> --out <lipsync.tendo|json>`**：零额外依赖解析 8/16-bit PCM 与 32-bit 浮点 WAV 音频（单/多声道），基于 7 频点 Goertzel 共振峰能量 + RMS/过零率迟滞滤波自动输出平滑 **A / I / U / E / O / Silence** 口型 BlendShape 与下颌关键帧。
+  - 支持透明 PNG 文件夹、纯 Rust **8-bit / 16-bit 分层 Adobe PSD（`8BPS`，Raw & PackBits RLE）** 自动 16->8-bit 精确降采样，完整解析 **透明度、可见性、混合模式（`Normal`/`Multiply`/`Screen`/`Overlay`/`Additive`）、Unicode `luni` 命名与 `lsct`/`lsdk` 图层组结构**。
+- **Live2D 级 2.5D 参数网格控制器 + 多孤岛 CDT 蒙皮 + Spine 4.2 高保真特性**：
+  - **2D 双线性参数空间变形器（`ParamRig` / DSL `param_grid`）**：将连续参数（`ParamAngleX`、`ParamAngleY`、`ParamBodyAngleX`、`ParamEyeBallX/Y`、`ParamBreath`）映射到 1D/2D 骨骼变换与 FFD 顶点关键形变网格，并在 `--formats html` 单文件预览中内嵌实时交互滑块！
+  - 多孤岛独立 CDT 剖分 + 测地热扩散权重 + **LBS / 2D DQS** 蒙皮 + **Spine 4.2 / Live2D `Attachment::Clipping`** 动态裁剪蒙版、**多命名皮肤（Named Skins）**、**动画事件（Events）** 与 **双色染色（Two-Color Tint `dark` / `rgba2`）**！
 - **全套运动学、Spine 4.2 原生 14 参数物理、多轨平滑 Cross-Fade 与真叠加层**：
-  - Spine 4.2 全部 5 种 `InheritMode`、**1/2-Bone 解析 IK + 多节 FABRIK IK**（200 组随机压测 100% `< 1e-4` 误差）、Transform 约束与弧长参数化三次贝塞尔 Path 约束。
-  - **姿态级平滑 Cross-Fade（`set_animation_with_mix`）**：最短弧旋转插值 + 平移/缩放/错切/槽位染色/FFD 顶点全通道无跳变过渡，搭配 **真叠加轨道（`MixBlend::Add`）** 叠加呼吸/受击/口型动画。
-  - **原生 Spine 4.2 `PhysicsConstraintData`**（全部 14 项官方参数在 JSON 与 `.skel` 双向无损往返）+ **Verlet / Spring 胶囊碰撞物理**与周期收敛预热（首尾相位误差 `< 0.35 px`）。
+  - Spine 4.2 全部 5 种 `InheritMode`、**1/2-Bone 解析 IK + 多节 FABRIK IK**、Transform 约束与弧长参数化三次贝塞尔 Path 约束。
+  - **姿态级平滑 Cross-Fade（`set_animation_with_mix`）** + **真叠加轨道（`MixBlend::Add`）** + **原生 Spine 4.2 `PhysicsConstraintData`**（全部 14 项官方参数在 JSON 与 `.skel` 双向无损往返）+ **Verlet / Spring 胶囊碰撞物理**。
 - **跨平台全 5 模式 SIMD 混合光栅器（ARM64 NEON + x86_64 SSE2）+ 全栈生产导出**：
-  - **双向 Spine 4.2 JSON 与原生紧凑二进制 `.skel`（体积再缩小 `2.6×`！）** + `.atlas` + PNG（完整往返 Named Skins、Events、Two-Color Tint 与 14 参数原生 Physics；Godot / Unity / Unreal / PixiJS / Bevy 开箱即用）。
-  - 8 核并行 + **ARM64 NEON & x86_64 SSE2 全 5 混合模式预乘 Alpha SIMD（`Normal` / `Additive` / `Multiply` / `Screen` / `Overlay`）+ 精确扫描线区间裁剪 + 2×2 SSAA + 多子帧 `--motion-blur`**，Apple M1 实测 `512×512` 1× 高达 **433–1,045+ fps**，SSAA 2× 高达 **71–194+ fps**！
-  - 一键导出透明 **Sprite Sheet + JSON、零外部 CDN 依赖单文件 HTML5 Canvas 交互预览（`--formats html`）、60fps PNG 序列、原生 APNG、透明 GIF89a 与 H.264 MP4 / VP9 WebM**。
+  - **双向 Spine 4.2 JSON 与原生紧凑二进制 `.skel`（体积再缩小 `2.6×`！）** + `.atlas` + PNG。
+  - 8 核并行 + **ARM64 NEON & x86_64 SSE2 全 5 混合模式预乘 Alpha SIMD（`Normal` / `Additive` / `Multiply` / `Screen` / `Overlay`）+ 2×2 SSAA + `--motion-blur`**，Apple M1 实测 `512×512` 1× 高达 **598–1,332 fps**，SSAA 2× 高达 **170–398 fps**！
+  - 一键导出透明 **Sprite Sheet + JSON、带 2.5D 参数滑块的零 CDN 单文件 HTML5 Canvas 预览（`--formats html`）、60fps PNG 序列、原生 APNG、透明 GIF89a 与 H.264 MP4 / VP9 WebM**。
 - **AI 原生开发闭环**：
   - **`.tendo` 声明式 DSL v3**：支持骨骼、CDT 槽位、IK/FABRIK/Path、`blendshape`、`clipping` 蒙版、`physics` 与 `capsule` 胶囊碰撞体。
   - **`eval --autofix`** 6 维动画体检自愈 + **Slim 5 工具 MCP 服务（`tendo mcp`）**。
@@ -60,10 +58,10 @@
 
 ### 编译双档二进制
 ```bash
-# 全功能版（899 KB，含 Auto-Rig、Spine JSON/.skel、8/16-bit PSD、HTML5 预览、APNG、GIF、MP4、MCP 与 3 套精绘角色）
+# 全功能版（931 KB，含 Auto-Rig、WAV 口型、2.5D 参数网格、Spine JSON/.skel、8/16-bit PSD、HTML5 预览、APNG、GIF、MP4、MCP 与 3 套精绘角色）
 cargo build --release
 
-# 极简纯 CPU lite 版（719 KB）
+# 极简纯 CPU lite 版（751 KB）
 cargo build --profile release-lite --no-default-features --features lite
 ```
 
@@ -80,6 +78,9 @@ cargo build --profile release-lite --no-default-features --features lite
 ```bash
 # 零 DSL 一键从分层 PSD 或 PNG 文件夹自动推导骨骼、物理链与待机动画
 ./target/release/tendo auto-rig character.psd --out ./character.tendo --name hero
+
+# 纯 Rust WAV 音频自动提取 A/I/U/E/O 口型关键帧（导出 .tendo 或 .json）
+./target/release/tendo lipsync dialogue.wav --out ./lipsync.tendo --fps 60 --slot mouth --jaw jaw
 
 # 动画体检与自动自愈
 ./target/release/tendo eval examples/samurai_bot.tendo --autofix --json

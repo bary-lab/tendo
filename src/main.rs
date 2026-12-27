@@ -13,7 +13,13 @@ use tendo::export::export_apng_file;
 use tendo::export::export_gif_file;
 #[cfg(feature = "mp4")]
 use tendo::export::export_video_ffmpeg;
-use tendo::export::{export_html_preview, export_png_sequence, export_sprite_sheet};
+use tendo::export::{
+    HtmlParamGrid2D, HtmlParamPanel, HtmlParamSlider1D, export_html_preview,
+    export_html_preview_with_params, export_png_sequence, export_sprite_sheet,
+};
+use tendo::lipsync::{
+    LipSyncConfig, generate_lipsync_clip, lipsync_to_json, lipsync_to_tendo_dsl,
+};
 #[cfg(feature = "mcp")]
 use tendo::mcp::McpServer;
 use tendo::renderer::{
@@ -31,6 +37,7 @@ USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
                      [--fps 60] [--ssaa 2] [--motion-blur 1] [--formats spine,skel,sheet,html,apng,gif,mp4,contact,wireframe] [--autofix]
   tendo auto-rig     <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]
+  tendo lipsync      <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
   tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
                      [--formats contact,wireframe,sheet,html,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
@@ -187,13 +194,105 @@ fn run_build(args: &[String]) -> Result<(), String> {
             }
             if want("html") {
                 let hpath = out_p.join(format!("{}_{}_preview.html", rig.skeleton.name, clip.name));
-                let sz = export_html_preview(
-                    &frames,
-                    8,
-                    fps as f32,
-                    &format!("{} | {}", rig.skeleton.name, clip.name),
-                    &hpath,
-                )?;
+                let sz = if rig.skeleton.param_rig.is_empty() {
+                    export_html_preview(
+                        &frames,
+                        8,
+                        fps as f32,
+                        &format!("{} | {}", rig.skeleton.name, clip.name),
+                        &hpath,
+                    )?
+                } else {
+                    let mut all_frames = frames.clone();
+                    let mut panel = HtmlParamPanel {
+                        anim_frame_count: frames.len(),
+                        grid_2d: None,
+                        sliders_1d: Vec::new(),
+                    };
+                    let mut sample_poses = Vec::new();
+                    for grid in &rig.skeleton.param_rig.grids {
+                        if let Some(py) = &grid.param_y
+                            && panel.grid_2d.is_none()
+                        {
+                            let sx = 3usize;
+                            let sy = 3usize;
+                            let off = all_frames.len() + sample_poses.len();
+                            for iy in 0..sy {
+                                let vy = grid.param_y.as_ref().map_or(0.0, |p| {
+                                    p.min + (p.max - p.min) * (iy as f32 / (sy - 1) as f32)
+                                });
+                                for ix in 0..sx {
+                                    let vx = grid.param_x.min
+                                        + (grid.param_x.max - grid.param_x.min)
+                                            * (ix as f32 / (sx - 1) as f32);
+                                    let mut p = tendo::skeleton::SkeletonPose::from_data(&rig.skeleton);
+                                    let vals = std::collections::HashMap::from([
+                                        (grid.param_x.name.clone(), vx),
+                                        (py.name.clone(), vy),
+                                    ]);
+                                    rig.evaluate_params(&mut p, &vals);
+                                    sample_poses.push(p);
+                                }
+                            }
+                            panel.grid_2d = Some(HtmlParamGrid2D {
+                                name_x: grid.param_x.name.clone(),
+                                min_x: grid.param_x.min,
+                                max_x: grid.param_x.max,
+                                default_x: grid.param_x.default,
+                                steps_x: sx,
+                                name_y: py.name.clone(),
+                                min_y: py.min,
+                                max_y: py.max,
+                                default_y: py.default,
+                                steps_y: sy,
+                                frame_offset: off,
+                            });
+                        } else if grid.param_y.is_none() {
+                            let steps = 5usize;
+                            let off = all_frames.len() + sample_poses.len();
+                            for i in 0..steps {
+                                let vx = grid.param_x.min
+                                    + (grid.param_x.max - grid.param_x.min)
+                                        * (i as f32 / (steps - 1) as f32);
+                                let mut p = tendo::skeleton::SkeletonPose::from_data(&rig.skeleton);
+                                let vals = std::collections::HashMap::from([(
+                                    grid.param_x.name.clone(),
+                                    vx,
+                                )]);
+                                rig.evaluate_params(&mut p, &vals);
+                                sample_poses.push(p);
+                            }
+                            panel.sliders_1d.push(HtmlParamSlider1D {
+                                name: grid.param_x.name.clone(),
+                                min: grid.param_x.min,
+                                max: grid.param_x.max,
+                                default: grid.param_x.default,
+                                frame_offset: off,
+                                steps,
+                            });
+                        }
+                    }
+                    if !sample_poses.is_empty() {
+                        let pframes = render_sequence_parallel(
+                            &rig.skeleton,
+                            &sample_poses,
+                            &atlas,
+                            &cfg,
+                            Some(&rig.constraints),
+                            None,
+                            None,
+                        );
+                        all_frames.extend(pframes);
+                    }
+                    export_html_preview_with_params(
+                        &all_frames,
+                        8,
+                        fps as f32,
+                        &format!("{} | {}", rig.skeleton.name, clip.name),
+                        Some(&panel),
+                        &hpath,
+                    )?
+                };
                 println!(
                     "  exported HTML5 Preview -> {} ({:.1} KB)",
                     hpath.display(),
@@ -385,6 +484,51 @@ fn run_auto_rig(args: &[String]) -> Result<(), String> {
     println!(
         "auto-rig -> {} ({}x{}, {} bones, {} slots, {} physics chains)",
         out_dsl, report.width, report.height, report.bone_count, report.slot_count, report.physics_chains
+    );
+    Ok(())
+}
+
+fn run_lipsync(args: &[String]) -> Result<(), String> {
+    let wav_path = args
+        .first()
+        .ok_or("usage: tendo lipsync <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]")?;
+    let out_path = flag_value(args, "--out").unwrap_or("./lipsync.tendo");
+    let fps: f32 = flag_value(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60.0);
+    let slot = flag_value(args, "--slot").unwrap_or("mouth");
+    let jaw = flag_value(args, "--jaw");
+    let anim = flag_value(args, "--anim").unwrap_or("lipsync");
+
+    let wav_bytes = std::fs::read(wav_path).map_err(|e| format!("read {wav_path}: {e}"))?;
+    let cfg = LipSyncConfig {
+        clip_name: anim.into(),
+        fps,
+        slot_name: slot.into(),
+        attachment_name: slot.into(),
+        jaw_bone_index: jaw.map(|_| 0),
+        ..Default::default()
+    };
+    let res = generate_lipsync_clip(&wav_bytes, &cfg)?;
+    let out_p = Path::new(out_path);
+    if let Some(parent) = out_p.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir lipsync out: {e}"))?;
+    }
+    let payload = if out_path.ends_with(".json") {
+        lipsync_to_json(&res).to_json_string(true)
+    } else {
+        lipsync_to_tendo_dsl(&res, anim, slot, jaw)
+    };
+    std::fs::write(out_p, payload).map_err(|e| format!("write {out_path}: {e}"))?;
+    println!(
+        "lipsync -> {} ({:.2}s, {} frames @ {:.0}fps, {} vowel tracks)",
+        out_path,
+        res.duration,
+        res.frames.len(),
+        res.fps,
+        res.clip.blendshapes.len()
     );
     Ok(())
 }
@@ -833,6 +977,7 @@ fn main() -> ExitCode {
         }
         "build" => run_build(&args[1..]),
         "auto-rig" => run_auto_rig(&args[1..]),
+        "lipsync" => run_lipsync(&args[1..]),
         "render-spine" => run_render_spine(&args[1..]),
         "eval" => run_eval(&args[1..]),
         #[cfg(feature = "psd")]

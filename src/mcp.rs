@@ -21,6 +21,7 @@ use crate::export::{
     export_video_ffmpeg,
 };
 use crate::json::{JsonValue, parse_json};
+use crate::lipsync::{LipSyncConfig, generate_lipsync_clip};
 use crate::renderer::{
     DebugOverlayConfig, RenderConfig, compose_contact_sheet, render_sequence_parallel,
 };
@@ -167,7 +168,25 @@ impl McpServer {
             .ok_or("missing 'source_path' (PNG folder or .psd file)")?;
 
         let layers = load_layers_from_source(Path::new(src_path))?;
-        let (rig, atlas) = compile_dsl(&spec, &layers)?;
+        let (mut rig, atlas) = compile_dsl(&spec, &layers)?;
+        if let Some(wav_path) = args.get("lipsync_wav").and_then(|v| v.as_str()) {
+            let wav_bytes =
+                std::fs::read(wav_path).map_err(|e| format!("read lipsync_wav: {e}"))?;
+            let ls_slot = args
+                .get("lipsync_slot")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mouth");
+            let ls_cfg = LipSyncConfig {
+                clip_name: "lipsync".into(),
+                fps: rig.skeleton.fps,
+                slot_name: ls_slot.into(),
+                attachment_name: ls_slot.into(),
+                jaw_bone_index: rig.skeleton.find_bone("jaw"),
+                ..Default::default()
+            };
+            let ls_res = generate_lipsync_clip(&wav_bytes, &ls_cfg)?;
+            rig.animations.push(ls_res.clip);
+        }
         let rig_id = args
             .get("rig_id")
             .and_then(|v| v.as_str())
@@ -570,6 +589,7 @@ fn slim_5_tool_schemas() -> JsonValue {
                 ("dsl_path", "Path to a .tendo DSL file on disk (optional if auto_rig=true)"),
                 ("source_path", "Path to PNG layers directory or .psd file"),
                 ("auto_rig", "Boolean: automatically infer skeleton, physics & idle animation from layers"),
+                ("lipsync_wav", "Optional path to a .wav file to auto-generate and attach an A/I/U/E/O lipsync clip"),
             ],
             &[],
         ),
