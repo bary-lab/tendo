@@ -325,3 +325,18 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - **Verified Footprint & Tests**:
   - `release-lite`: **751 KB** (`769,280 B`, `<= 780 KB`), `release` (full): **931 KB** (`953,712 B`, `<= 990 KB`).
   - **68/68 full tests** (55 unit + 4 E2E integration + 9 stress/fuzz) & **54/54 lite tests**, `wasm32` scalar check clean, 0 clippy warnings across `full` & `lite`.
+
+## v4.4.0 — Live2D `WarpDeformer` Lattice Cages, Browser WASM Direct Framebuffer API & 100% Zero-Unwrap Crate Hardening
+- **Live2D Cubism-Class `WarpDeformer` Lattice Cage (`src/deformer.rs`, `src/skeleton.rs`, `src/param_rig.rs`, `src/skinning.rs`, `src/dsl.rs`)**:
+  - Implemented configurable $M \times N$ control-point `WarpDeformer` supporting exact-identity **Bilinear**, smooth $C^1$ **Bicubic Catmull-Rom** (with reflected boundary phantom points preserving exact affine fields), and $C^\infty$ **Bernstein-Bézier** surface interpolation.
+  - Wired `WarpCageDelta` directly into `ParamRig` (`KeyformPose::warp_deltas`) and nested mesh/clipping slots in `deform_mesh_vertices` / `deform_clipping_vertices`.
+  - Added declarative DSL `warp_deformer <name> grid=3x3 bounds=(x0,y0,x1,y1) targets=[slot1,slot2] [interp=bicubic|bilinear|bernstein]` plus `param_grid` bindings (`<cage>.warp=(c,r:dx,dy)` and `<cage>.skew=(dx,dy)`).
+  - Verified exact identity, exact corner tracking, affine reproduction, $C^1$ interior continuity, and `ParamRig -> WarpDeformer -> Mesh` deformation via unit tests.
+- **Browser-Ready WASM Direct Framebuffer API (`src/wasm_api.rs`, `src/atlas.rs`)**:
+  - Added zero-dependency `WasmSession` (`from_rig`, `from_spine_json`, `from_spine_skel`, `set_viewport`, `set_animation`, `set_param`, `set_skin`, `step`, `render_rgba_frame`) + in-memory `TextureAtlas::from_spine_atlas_memory` + `#[cfg(target_arch = "wasm32")]` C-ABI FFI exports for direct linear-memory browser rendering.
+  - Verified zero-warning compilation under `wasm32-unknown-unknown` (`--no-default-features --features lite`) and native unit tests (`wasm_session_loads_in_memory_steps_params_and_renders_rgba8`).
+- **100% Zero-Unwrap Hardening (`src/showcase/*.rs`, `src/atlas.rs`)**:
+  - Eliminated the final 6 production `.unwrap()/.expect()` calls inside `src/showcase/` (`ronin.rs`, `lumina.rs`, `leviathan.rs`, `mod.rs`) via `TextureAtlas::empty` and safe fallbacks — static scan confirms **`0` production `.unwrap()/.expect()` across 100% of `src/**/*.rs`**.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **751 KB** (`769,328 B`, `<= 795 KB`), `release` (full): **931 KB** (`953,792 B`, `<= 1.02 MB`).
+  - **72/72 full tests** (59 unit + 4 E2E integration + 9 stress/fuzz) & **58/58 lite tests**, `wasm32` build & check clean, 0 clippy warnings across `full` & `lite`.

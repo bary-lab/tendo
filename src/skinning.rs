@@ -311,6 +311,26 @@ pub fn bind_clipping_to_bone(
         .collect();
 }
 
+/// Apply all `WarpDeformer` lattice cages targeting `slot_name` to world-space vertex slice `points`.
+fn apply_warp_deformers(
+    skel: &SkeletonData,
+    pose: &SkeletonPose,
+    slot_name: &str,
+    points: &mut [Vec2],
+) {
+    for wd in &skel.warp_deformers {
+        if !wd.targets.iter().any(|t| t == slot_name) {
+            continue;
+        }
+        let offsets = pose
+            .warp_offsets
+            .get(&wd.name)
+            .map(Vec::as_slice)
+            .unwrap_or(&wd.rest_offsets);
+        wd.deform_points_in_place(points, offsets);
+    }
+}
+
 /// Deform a `ClippingAttachment`'s polygon vertices into world space for `pose`,
 /// supporting FFD offsets, BlendShapes (e.g., blinking eye sclera mask), and skeletal weights.
 pub fn deform_clipping_vertices(
@@ -356,12 +376,14 @@ pub fn deform_clipping_vertices(
 
     if clip.weights.len() != n {
         let m = pose.bones[slot_bone].world;
-        return clip
+        let mut out: Vec<Vec2> = clip
             .vertices
             .iter()
             .enumerate()
             .map(|(i, &v)| m.transform_point(if has_morph { v + morph_deltas[i] } else { v }))
             .collect();
+        apply_warp_deformers(skel, pose, slot_name, &mut out);
+        return out;
     }
 
     let mut out = Vec::with_capacity(n);
@@ -382,6 +404,7 @@ pub fn deform_clipping_vertices(
         }
         out.push(acc);
     }
+    apply_warp_deformers(skel, pose, slot_name, &mut out);
     out
 }
 
@@ -499,12 +522,14 @@ pub fn deform_mesh_vertices(
     // 2. Unweighted mesh: rigidly transformed by slot bone
     if !mesh.is_weighted() {
         let m = pose.bones[slot_bone].world;
-        return mesh
+        let mut out: Vec<Vec2> = mesh
             .vertices
             .iter()
             .enumerate()
             .map(|(i, &v)| m.transform_point(if has_morph { v + morph_deltas[i] } else { v }))
             .collect();
+        apply_warp_deformers(skel, pose, slot_name, &mut out);
+        return out;
     }
 
     // 3. Weighted mesh: LBS or 2D Dual-Quaternion Skinning (DQS)
@@ -588,6 +613,7 @@ pub fn deform_mesh_vertices(
             }
         }
     }
+    apply_warp_deformers(skel, pose, slot_name, &mut out);
     out
 }
 

@@ -6,6 +6,7 @@ pub mod animation;
 pub mod atlas;
 pub mod autorig;
 pub mod constraints;
+pub mod deformer;
 pub mod dsl;
 pub mod eval;
 pub mod export;
@@ -29,3 +30,4 @@ pub mod spine_io;
 pub mod spine_skel;
 #[cfg(feature = "vector-synth")]
 pub mod vector;
+pub mod wasm_api;

@@ -62,6 +62,16 @@ pub struct TextureAtlas {
 }
 
 impl TextureAtlas {
+    pub fn empty(page_name: impl Into<String>) -> Self {
+        Self {
+            page_name: page_name.into(),
+            image: RgbaImage::new(1, 1),
+            regions: Vec::new(),
+            padding: 0,
+            index: HashMap::new(),
+        }
+    }
+
     pub fn get_region(&self, name: &str) -> Option<&AtlasRegion> {
         self.index.get(name).map(|&i| &self.regions[i])
     }
@@ -127,6 +137,11 @@ impl TextureAtlas {
         let text = std::fs::read_to_string(path).map_err(|e| format!("read .atlas failed: {e}"))?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         Self::parse_spine_atlas(&text, |page_file| RgbaImage::load_png(base_dir.join(page_file)))
+    }
+
+    /// Parse a Spine 4.2 `.atlas` text buffer + raw PNG bytes completely in memory (WASM-friendly).
+    pub fn from_spine_atlas_memory(text: &str, page_png: &[u8]) -> Result<Self, String> {
+        Self::parse_spine_atlas(text, |_| RgbaImage::decode_png(page_png))
     }
 
     /// Parse Spine 4.2 `.atlas` text given a page loader closure.

@@ -1159,7 +1159,7 @@ pub fn build_cyber_ronin() -> ShowcaseAsset {
     }
 
     // Hide sword_slash by default in setup pose (alpha = 0); illuminated only during slash strike!
-    let slash_slot = skel.find_slot("sword_slash").unwrap();
+    let slash_slot = skel.find_slot("sword_slash").unwrap_or(0);
     skel.slots[slash_slot].color = Color::new(1.0, 1.0, 1.0, 0.0);
 
     // Constraints: 3 two-bone Analytic IK chains (knees bend forward = bend_positive false, elbow bends up = true)

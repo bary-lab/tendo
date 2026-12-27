@@ -12,10 +12,11 @@ use crate::atlas::{TextureAtlas, pack_atlas};
 use crate::constraints::{
     ConstraintRig, FabrikConstraintData, IkConstraintData, TransformConstraintData,
 };
+use crate::deformer::{WarpDeformer, WarpInterpolation};
 use crate::image::{LayerImage, load_png_folder};
 use crate::math::{Color, Vec2};
 use crate::mesh_gen::{MeshGenConfig, generate_mesh_from_image};
-use crate::param_rig::{BoneDelta, KeyformPose, MeshFfdDelta, ParamDef, ParamGrid2D};
+use crate::param_rig::{BoneDelta, KeyformPose, MeshFfdDelta, ParamDef, ParamGrid2D, WarpCageDelta};
 use crate::physics::{CollisionCapsule, PhysicsChainData, PhysicsSolver};
 #[cfg(feature = "psd")]
 use crate::psd::load_psd;
@@ -45,8 +46,20 @@ pub struct DslRigSpec {
     pub clippings: Vec<DslClipping>,
     pub capsules: Vec<DslCapsule>,
     pub physics: Vec<DslPhysics>,
+    pub warp_deformers: Vec<DslWarpDeformer>,
     pub param_grids: Vec<DslParamGrid>,
     pub anims: Vec<DslAnim>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslWarpDeformer {
+    pub name: String,
+    pub cols: usize,
+    pub rows: usize,
+    pub min: Vec2,
+    pub max: Vec2,
+    pub targets: Vec<String>,
+    pub interpolation: WarpInterpolation,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +233,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         clippings: Vec::new(),
         capsules: Vec::new(),
         physics: Vec::new(),
+        warp_deformers: Vec::new(),
         param_grids: Vec::new(),
         anims: Vec::new(),
     };
@@ -263,6 +277,61 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         }
 
         match tokens[0] {
+            "warp_deformer" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected warp_deformer name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let (cols, rows) = if let Some(g) = kv.get("grid")
+                    && let Some((c, r)) = g.split_once('x').or_else(|| g.split_once('X'))
+                {
+                    (
+                        c.parse::<usize>().map_err(|_| format!("line {line_no}: bad grid cols '{c}'"))?.max(2),
+                        r.parse::<usize>().map_err(|_| format!("line {line_no}: bad grid rows '{r}'"))?.max(2),
+                    )
+                } else {
+                    (3, 3)
+                };
+                let (min, max) = if let Some(b) = kv.get("bounds") {
+                    let clean = b.trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']');
+                    let vals: Result<Vec<f32>, _> = clean
+                        .split(',')
+                        .map(|s| parse_f32(s.trim(), line_no))
+                        .collect();
+                    let v = vals?;
+                    if v.len() != 4 {
+                        return Err(format!("line {line_no}: warp_deformer bounds expects 4 numbers (x0,y0,x1,y1)"));
+                    }
+                    (Vec2::new(v[0], v[1]), Vec2::new(v[2], v[3]))
+                } else {
+                    (Vec2::new(-100.0, -100.0), Vec2::new(100.0, 100.0))
+                };
+                let targets: Vec<String> = kv
+                    .get("targets")
+                    .map(|t| {
+                        t.trim_matches(|c| c == '[' || c == ']' || c == '(' || c == ')')
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let interpolation = kv
+                    .get("interp")
+                    .map(|s| WarpInterpolation::from_str_loose(s))
+                    .unwrap_or(WarpInterpolation::Bicubic);
+                spec.warp_deformers.push(DslWarpDeformer {
+                    name,
+                    cols,
+                    rows,
+                    min,
+                    max,
+                    targets,
+                    interpolation,
+                });
+            }
             "param_grid" => {
                 let header = line
                     .strip_prefix("param_grid")
@@ -854,6 +923,39 @@ fn parse_param_grid_entry(
             });
             continue;
         }
+        if prop == "skew" {
+            let (dx, dy) = parse_pair(clean_v, line_no)?;
+            kf.warp_deltas.push(WarpCageDelta {
+                deformer_name: target.to_string(),
+                point_deltas: Vec::new(),
+                perspective_skew: Some(Vec2::new(dx, dy)),
+            });
+            continue;
+        }
+        if prop == "warp" {
+            // Format: `<deformer>.warp=(col,row:dx,dy)`
+            let (idx_s, off_s) = clean_v
+                .split_once(':')
+                .ok_or_else(|| format!("line {line_no}: warp expects (col,row:dx,dy), got '{rhs}'"))?;
+            let (cs, rs) = idx_s
+                .split_once(',')
+                .ok_or_else(|| format!("line {line_no}: warp expects col,row in '{idx_s}'"))?;
+            let col: usize = cs
+                .trim()
+                .parse()
+                .map_err(|_| format!("line {line_no}: invalid warp col '{cs}'"))?;
+            let row: usize = rs
+                .trim()
+                .parse()
+                .map_err(|_| format!("line {line_no}: invalid warp row '{rs}'"))?;
+            let (dx, dy) = parse_pair(off_s.trim(), line_no)?;
+            kf.warp_deltas.push(WarpCageDelta {
+                deformer_name: target.to_string(),
+                point_deltas: vec![(col, row, Vec2::new(dx, dy))],
+                perspective_skew: None,
+            });
+            continue;
+        }
         let idx = *bone_map.entry(target.to_string()).or_insert_with(|| {
             let i = kf.bone_deltas.len();
             kf.bone_deltas.push(BoneDelta {
@@ -1256,6 +1358,20 @@ pub fn compile_dsl(
         ));
     }
 
+    // 5a. Compile Live2D Cubism-class `warp_deformer` lattice cages
+    for dw in &spec.warp_deformers {
+        let wd = WarpDeformer::new(
+            &dw.name,
+            dw.cols,
+            dw.rows,
+            dw.min,
+            dw.max,
+            dw.targets.clone(),
+        )
+        .with_interpolation(dw.interpolation);
+        skel.add_warp_deformer(wd);
+    }
+
     // 5b. Compile Live2D-class 2.5D parameter grids (`param_grid ... { ... }`)
     for dg in &spec.param_grids {
         if dg.entries.is_empty() {
@@ -1532,5 +1648,85 @@ param_grid ParamBreath(0..1) {
         let ffd = &pose.ffd_offsets[&("face".to_string(), "face".to_string())];
         assert!(!ffd.is_empty());
         assert!(ffd[0].distance(Vec2::new(3.0, 3.0)) < 1e-3);
+    }
+
+    #[test]
+    fn dsl_warp_deformer_bound_to_param_grid_deforms_nested_mesh_smoothly() {
+        use crate::skinning::deform_mesh_vertices;
+
+        let script = r#"
+rig warp_bust size=128x128 fps=60
+bone root at 0,0
+bone head parent=root at 0,0 len=30
+slot face bone=head bind=head skin=dqs spacing=10
+warp_deformer face_cage grid=3x3 bounds=(-40,-40,40,40) targets=[face] interp=bicubic
+param_grid ParamAngleX(-30..30) {
+  (-30): face_cage.skew=(-10,0) face_cage.warp=(1,1:-4,0)
+  (0): face_cage.skew=(0,0)
+  (30): face_cage.skew=(10,0) face_cage.warp=(1,1:4,0)
+}
+"#;
+        let spec = parse_dsl(script).expect("parse warp_deformer dsl");
+        assert_eq!(spec.warp_deformers.len(), 1);
+        assert_eq!(spec.warp_deformers[0].cols, 3);
+        assert_eq!(spec.warp_deformers[0].rows, 3);
+        assert_eq!(spec.warp_deformers[0].targets, vec!["face".to_string()]);
+
+        let mut face_img = RgbaImage::new(128, 128);
+        for y in 36..92 {
+            for x in 36..92 {
+                face_img.set_pixel(x, y, [240, 200, 180, 255]);
+            }
+        }
+        let layers = vec![LayerImage {
+            name: "face".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: face_img,
+        }];
+        let (rig, _) = compile_dsl(&spec, &layers).expect("compile warp_deformer dsl");
+        assert_eq!(rig.skeleton.warp_deformers.len(), 1);
+
+        let Some(Attachment::Mesh(mesh)) = rig.skeleton.default_skin.get("face", "face") else {
+            panic!("missing face mesh");
+        };
+
+        // At ParamAngleX = 0 -> exact identity vs rest pose
+        let mut pose0 = crate::skeleton::SkeletonPose::from_data(&rig.skeleton);
+        rig.evaluate_params(&mut pose0, &HashMap::from([("ParamAngleX".into(), 0.0)]));
+        let v0 = deform_mesh_vertices(&rig.skeleton, &pose0, "face", 1, mesh);
+
+        // At ParamAngleX = 30 -> top vertices shear right (+x), bottom vertices shear left (-x)!
+        let mut pose30 = crate::skeleton::SkeletonPose::from_data(&rig.skeleton);
+        rig.evaluate_params(&mut pose30, &HashMap::from([("ParamAngleX".into(), 30.0)]));
+        let v30 = deform_mesh_vertices(&rig.skeleton, &pose30, "face", 1, mesh);
+
+        let top_idx = v0
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.y.total_cmp(&b.1.y))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let bot_idx = v0
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.y.total_cmp(&b.1.y))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        assert!(
+            v30[top_idx].x > v0[top_idx].x + 4.0,
+            "expected top vertex to warp right: {} -> {}",
+            v0[top_idx].x,
+            v30[top_idx].x
+        );
+        assert!(
+            v30[bot_idx].x < v0[bot_idx].x - 4.0,
+            "expected bottom vertex to warp left: {} -> {}",
+            v0[bot_idx].x,
+            v30[bot_idx].x
+        );
     }
 }

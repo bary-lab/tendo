@@ -52,11 +52,22 @@ pub struct MeshFfdDelta {
     pub uniform_shift: Option<Vec2>,
 }
 
-/// Combined bone + FFD mesh deformation at a single keyform coordinate `(x_key, y_key)`.
+/// Additive `WarpDeformer` control-point cage offsets stored inside a parameter keyform cell.
+#[derive(Debug, Clone)]
+pub struct WarpCageDelta {
+    pub deformer_name: String,
+    /// Per-control-point `(col, row, delta)` offsets applied onto the warp cage.
+    pub point_deltas: Vec<(usize, usize, Vec2)>,
+    /// Optional 2.5D perspective skew `(dx, dy)` shifting top rows by `+d` and bottom rows by `-d`.
+    pub perspective_skew: Option<Vec2>,
+}
+
+/// Combined bone + FFD mesh + WarpDeformer lattice cage deformation at a keyform coordinate.
 #[derive(Debug, Clone, Default)]
 pub struct KeyformPose {
     pub bone_deltas: Vec<BoneDelta>,
     pub ffd_deltas: Vec<MeshFfdDelta>,
+    pub warp_deltas: Vec<WarpCageDelta>,
 }
 
 /// 1D linear or 2D bilinear parameter space deformation grid (Live2D Cubism-style keyform table).
@@ -233,6 +244,38 @@ fn apply_keyform_weighted(
             }
         }
     }
+
+    for wd_delta in &kf.warp_deltas {
+        if let Some(wi) = skel.find_warp_deformer(&wd_delta.deformer_name) {
+            let wd = &skel.warp_deformers[wi];
+            let count = wd.cols * wd.rows;
+            let entry = pose
+                .warp_offsets
+                .entry(wd_delta.deformer_name.clone())
+                .or_insert_with(|| wd.rest_offsets.clone());
+            if entry.len() < count {
+                entry.resize(count, Vec2::ZERO);
+            }
+            for &(col, row, delta) in &wd_delta.point_deltas {
+                if col < wd.cols && row < wd.rows {
+                    entry[row * wd.cols + col] += delta * weight;
+                }
+            }
+            if let Some(skew) = wd_delta.perspective_skew {
+                for r in 0..wd.rows {
+                    let v = if wd.rows > 1 {
+                        (r as f32 / (wd.rows - 1) as f32) * 2.0 - 1.0
+                    } else {
+                        0.0
+                    };
+                    let d = skew * (v * weight);
+                    for c in 0..wd.cols {
+                        entry[r * wd.cols + c] += d;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Complete Live2D-class 2.5D parameter controller bundled on a `RigAsset`.
@@ -331,7 +374,7 @@ impl ParamRig {
                         dsx: 0.0,
                         dsy: 0.0,
                     }],
-                    ffd_deltas: Vec::new(),
+                    ..Default::default()
                 },
                 KeyformPose::default(),
                 KeyformPose {
@@ -343,7 +386,7 @@ impl ParamRig {
                         dsx: 0.0,
                         dsy: 0.0,
                     }],
-                    ffd_deltas: Vec::new(),
+                    ..Default::default()
                 },
             ],
         ));
@@ -368,7 +411,7 @@ impl ParamRig {
                         .collect();
                     e_cells.push(KeyformPose {
                         bone_deltas: deltas,
-                        ffd_deltas: Vec::new(),
+                        ..Default::default()
                     });
                 }
             }
@@ -397,7 +440,7 @@ impl ParamRig {
                         dsx: 0.02,
                         dsy: 0.03,
                     }],
-                    ffd_deltas: Vec::new(),
+                    ..Default::default()
                 },
             ],
         ));

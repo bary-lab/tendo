@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::deformer::WarpDeformer;
 use crate::math::{Affine2D, Color, DEG_TO_RAD, DualQuat2D, RAD_TO_DEG, Vec2};
 use crate::param_rig::ParamRig;
 
@@ -440,6 +441,8 @@ pub struct SkeletonData {
     pub events: Vec<EventData>,
     /// Live2D-class 2.5D parameter space deformation rig (`ParamAngleX/Y`, `ParamBreath`, etc.).
     pub param_rig: ParamRig,
+    /// Live2D Cubism-class 2D `WarpDeformer` lattice cages nesting mesh/clipping slots.
+    pub warp_deformers: Vec<WarpDeformer>,
     /// Cached bind-pose world matrices per bone.
     pub bind_world: Vec<Affine2D>,
     /// Cached inverse bind-pose world matrices per bone.
@@ -461,6 +464,7 @@ impl SkeletonData {
             skins: Vec::new(),
             events: Vec::new(),
             param_rig: ParamRig::default(),
+            warp_deformers: Vec::new(),
             bind_world: Vec::new(),
             inv_bind_world: Vec::new(),
             inv_bind_dq: Vec::new(),
@@ -544,6 +548,16 @@ impl SkeletonData {
         self.slots.iter().position(|s| s.name == name)
     }
 
+    pub fn add_warp_deformer(&mut self, deformer: WarpDeformer) -> usize {
+        let idx = self.warp_deformers.len();
+        self.warp_deformers.push(deformer);
+        idx
+    }
+
+    pub fn find_warp_deformer(&self, name: &str) -> Option<usize> {
+        self.warp_deformers.iter().position(|w| w.name == name)
+    }
+
     /// Evaluate Live2D-class 2.5D parameter grids onto `pose` for the supplied parameter values.
     pub fn evaluate_params(&self, pose: &mut SkeletonPose, values: &HashMap<String, f32>) {
         self.param_rig.evaluate_params(self, pose, values);
@@ -585,6 +599,8 @@ pub struct SkeletonPose {
     pub ffd_offsets: HashMap<(String, String), Vec<Vec2>>,
     /// Active blendshape weights keyed by `(slot_name, attachment_name, shape_name)`.
     pub blendshape_weights: HashMap<(String, String, String), f32>,
+    /// Active `WarpDeformer` lattice control-point offsets keyed by deformer name (`cols * rows`).
+    pub warp_offsets: HashMap<String, Vec<Vec2>>,
 }
 
 impl SkeletonPose {
@@ -603,11 +619,36 @@ impl SkeletonPose {
             draw_order,
             ffd_offsets: HashMap::new(),
             blendshape_weights: HashMap::new(),
+            warp_offsets: HashMap::new(),
         }
     }
 
     pub fn set_skin(&mut self, skin_name: Option<impl Into<String>>) {
         self.active_skin = skin_name.map(Into::into);
+    }
+
+    /// Set a single control-point offset `(col, row)` on a named `WarpDeformer`.
+    pub fn set_warp_offset(
+        &mut self,
+        data: &SkeletonData,
+        deformer_name: &str,
+        col: usize,
+        row: usize,
+        offset: Vec2,
+    ) {
+        if let Some(wi) = data.find_warp_deformer(deformer_name) {
+            let wd = &data.warp_deformers[wi];
+            if col < wd.cols && row < wd.rows {
+                let entry = self
+                    .warp_offsets
+                    .entry(deformer_name.to_string())
+                    .or_insert_with(|| wd.rest_offsets.clone());
+                if entry.len() < wd.cols * wd.rows {
+                    entry.resize(wd.cols * wd.rows, Vec2::ZERO);
+                }
+                entry[row * wd.cols + col] = offset;
+            }
+        }
     }
 
     pub fn set_to_setup_pose(&mut self, data: &SkeletonData) {
@@ -623,6 +664,7 @@ impl SkeletonPose {
         self.draw_order.extend(0..data.slots.len());
         self.ffd_offsets.clear();
         self.blendshape_weights.clear();
+        self.warp_offsets.clear();
     }
 
     pub fn set_blendshape(&mut self, slot: &str, att: &str, shape: &str, weight: f32) {

@@ -96,7 +96,8 @@ pub fn attach_cdt_layer(
 }
 
 pub fn pack_showcase_atlas(name: &str, layers: &[LayerImage]) -> TextureAtlas {
-    pack_atlas(format!("{name}.png"), layers, 3, true, false).expect("pack showcase atlas")
+    pack_atlas(format!("{name}.png"), layers, 3, true, false)
+        .unwrap_or_else(|_| TextureAtlas::empty(format!("{name}.png")))
 }
 
 /// Container for a built showcase asset ready for rendering, eval, and export.

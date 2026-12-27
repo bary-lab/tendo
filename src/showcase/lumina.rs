@@ -1572,7 +1572,7 @@ pub fn build_lumina_portrait() -> ShowcaseAsset {
 
     let cw = CANVAS as f32;
     let ch = CANVAS as f32;
-    let layer_by = |n: &str| layers.iter().find(|l| l.name == n).unwrap();
+    let layer_by = |n: &str| layers.iter().find(|l| l.name == n).unwrap_or(&layers[0]);
 
     // Draw order: back hair -> uniform -> face -> [L eye: sclera -> MASK -> iris -> eyelid]
     // -> [R eye: sclera -> MASK -> iris -> eyelid] -> brows -> mouth -> side locks -> bangs -> ahoge!

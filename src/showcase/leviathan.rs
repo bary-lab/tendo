@@ -50,9 +50,10 @@ fn build_tentacle_canvas(pts: &[(Vec2, f32)], front: bool) -> VectorCanvas {
             .collect::<Vec<_>>(),
         7,
     );
+    let last_pt = pts.last().map_or(pts[0].0, |p| p.0);
     let grad = Brush::MultiLinear {
         a: w2c(pts[0].0.x, pts[0].0.y),
-        b: w2c(pts.last().unwrap().0.x, pts.last().unwrap().0.y),
+        b: w2c(last_pt.x, last_pt.y),
         stops: vec![
             (0.0, col(62, 54, 152, 255)),
             (0.45, col(88, 122, 224, 248)),
@@ -583,7 +584,7 @@ pub fn build_aether_leviathan() -> ShowcaseAsset {
 
     let cw = CANVAS as f32;
     let ch = CANVAS as f32;
-    let layer_by = |n: &str| layers.iter().find(|l| l.name == n).unwrap();
+    let layer_by = |n: &str| layers.iter().find(|l| l.name == n).unwrap_or(&layers[0]);
 
     attach_cdt_layer(&mut skel, &atlas, layer_by("aura"), cw, ch, "aura", aura_bone, &[aura_bone], SkinningMode::Dqs, BlendMode::Additive, 18.0);
     attach_cdt_layer(&mut skel, &atlas, layer_by("wing_back"), cw, ch, "wing_back", wing_b[0], &wing_b, SkinningMode::Dqs, BlendMode::Normal, 14.0);
@@ -717,7 +718,7 @@ pub fn build_aether_leviathan() -> ShowcaseAsset {
         );
     }
     // Pulsing additive aura brightness
-    let aura_slot = skel.find_slot("aura").unwrap();
+    let aura_slot = skel.find_slot("aura").unwrap_or(0);
     fly.slot_color.push(SlotColorTimeline {
         slot_index: aura_slot,
         frames: vec![

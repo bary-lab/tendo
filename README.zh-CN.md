@@ -2,9 +2,9 @@
 
 > [English](./README.md) | **简体中文**
 
-**`tendo` v4.3.0** 是一款纯 Rust 从零打造的极致轻量级（**lite 档 751 KB / 全功能档 931 KB**）、AI 原生无头 2D 骨骼绑定、多孤岛约束 Delaunay 三角剖分（CDT）网格蒙皮、Live2D 级 2.5D 参数网格与多边形蒙版裁剪、纯 Rust WAV 音频自动口型同步、IK/碰撞物理仿真与跨平台 **ARM64 NEON + x86_64 SSE2** 全 5 模式 SIMD 加速 60fps 离线渲染引擎，正面替代高价闭源的 **Spine 2D Pro（$389+）** 与 **Live2D Cubism**。
+**`tendo` v4.4.0** 是一款纯 Rust 从零打造的极致轻量级（**lite 档 751 KB / 全功能档 931 KB**）、AI 原生无头 2D 骨骼绑定、多孤岛约束 Delaunay 三角剖分（CDT）网格蒙皮、Live2D 级 **`WarpDeformer` 晶格笼变形器**、2.5D 参数网格与多边形蒙版裁剪、纯 Rust WAV 音频自动口型同步、浏览器原生 **WASM 零拷贝帧缓冲 API**、IK/碰撞物理仿真与跨平台 **ARM64 NEON + x86_64 SSE2** 全 5 模式 SIMD 加速 60fps 离线渲染引擎，正面替代高价闭源的 **Spine 2D Pro（$389+）** 与 **Live2D Cubism**。
 
-开发者与 AI Agent 只需输入多图层透明 PNG 文件夹、分层 **8/16-bit Adobe PSD（`.psd`，含混合模式、透明度、可见性与 `lsct`/`lsdk` 图层组解析）**、`.wav` 语音文件（`tendo lipsync`）或内置专业 Cubic Bézier 矢量插画部件 —— 支持 **零手写 DSL 一键 `tendo auto-rig`**、声明式 `.tendo` DSL v3（含 `param_grid` 2.5D 参数网格）或 **Slim 5 工具 MCP 服务** —— 即可全自动完成：骨骼层级推理与防出血纹理图集打包 → 多孤岛轮廓提取与曲率自适应 CDT 剖分 → 测地线热扩散自动权重绑定 → LBS/DQS 蒙皮 + Live2D 2.5D 双线性参数网格（`ParamAngleX/Y`、`ParamBodyAngleX`、`ParamEyeBallX/Y`、`ParamBreath`）+ 多轨姿态平滑 Cross-Fade（`mix_duration`）与真叠加层（`MixBlend::Add`）+ 2-Bone/FABRIK IK + Spine 4.2 原生 14 参数物理 & 胶囊碰撞 Verlet/Spring 物理 + Live2D 动态蒙版裁剪 + 多命名皮肤 + 动画事件 + 双色染色 → `eval --autofix` 动画体检自愈 → 一键导出 **Spine 4.2 兼容 JSON 与紧凑二进制 `.skel` + `.atlas` + 图集 PNG**，以及透明 **Sprite Sheet、带交互式 2.5D 参数滑块的零外部依赖单文件 HTML5 Canvas 预览页、60fps PNG 序列、动态模糊帧、APNG、GIF89a 与 MP4/WebM**。
+开发者与 AI Agent 只需输入多图层透明 PNG 文件夹、分层 **8/16-bit Adobe PSD（`.psd`，含混合模式、透明度、可见性与 `lsct`/`lsdk` 图层组解析）**、`.wav` 语音文件（`tendo lipsync`）或内置专业 Cubic Bézier 矢量插画部件 —— 支持 **零手写 DSL 一键 `tendo auto-rig`**、声明式 `.tendo` DSL v3（含 `warp_deformer` 晶格笼与 `param_grid` 2.5D 参数网格）、**Slim 5 工具 MCP 服务** 或浏览器 WebAssembly（`WasmSession`） —— 即可全自动完成：骨骼层级推理与防出血纹理图集打包 → 多孤岛轮廓提取与曲率自适应 CDT 剖分 → 测地线热扩散自动权重绑定 → LBS/DQS 蒙皮 + Live2D `WarpDeformer` 双三次/Bernstein 晶格笼与 2.5D 双线性参数网格（`ParamAngleX/Y`、`ParamBodyAngleX`、`ParamEyeBallX/Y`、`ParamBreath`）+ 多轨姿态平滑 Cross-Fade（`mix_duration`）与真叠加层（`MixBlend::Add`）+ 2-Bone/FABRIK IK + Spine 4.2 原生 14 参数物理 & 胶囊碰撞 Verlet/Spring 物理 + Live2D 动态蒙版裁剪 + 多命名皮肤 + 动画事件 + 双色染色 → `eval --autofix` 动画体检自愈 → 一键导出 **Spine 4.2 兼容 JSON 与紧凑二进制 `.skel` + `.atlas` + 图集 PNG**，以及透明 **Sprite Sheet、带交互式 2.5D 参数滑块的零外部依赖单文件 HTML5 Canvas 预览页、60fps PNG 序列、动态模糊帧、APNG、GIF89a 与 MP4/WebM**。
 
 ---
 
@@ -31,15 +31,16 @@
 
 ## 核心特性
 
-- **极致轻量化单二进制 + 零 Panic 生产加固（零 Electron / 零 JVM / 零 Python）**：仅依赖唯一纯 Rust 压缩库 `miniz_oxide`，全解析链零生产 `.unwrap()/.expect()`（通过损坏 PSD/PNG/WAV/`.skel` 与畸形 DSL 模糊压测），跨平台 CI 与 Release 自动化覆盖 **macOS arm64、Linux x86_64、Windows x86_64**：
-  - **`release-lite` 纯 CPU 核心档**：**751 KB**（严格 `<= 780 KB`），冷启动 **~3.5–5 ms**。
-  - **`release` 全功能满血档（含 Auto-Rig / WAV 口型 / 2.5D 参数网格 / Spine JSON/`.skel` / 8&16-bit PSD / HTML5 预览 / APNG / GIF / MP4 / MCP / Bézier 精绘与 3 套角色）**：**931 KB**（严格 `<= 990 KB`），冷启动 **~4–5 ms**。
+- **极致轻量化单二进制 + 浏览器原生 WASM API + 100% 零生产 Unwrap 加固**：仅依赖唯一纯 Rust 压缩库 `miniz_oxide`，全仓库 **`src/**/*.rs` 零生产 `.unwrap()/.expect()`（0 处）**；内置零依赖 **`WasmSession`**（`src/wasm_api.rs`，通过 `wasm32-unknown-unknown` 完整构建校验），支持浏览器端直接零拷贝 RGBA8 帧渲染、实时参数调节与时间轴推进；CI 与 Release 覆盖 **macOS arm64、Linux x86_64、Windows x86_64**：
+  - **`release-lite` 纯 CPU 核心档**：**751 KB**（严格 `<= 795 KB`），冷启动 **~3.5–5 ms**。
+  - **`release` 全功能满血档（含 WarpDeformer / WASM API / Auto-Rig / WAV 口型 / 2.5D 参数网格 / Spine JSON/`.skel` / 8&16-bit PSD / HTML5 预览 / APNG / GIF / MP4 / MCP / Bézier 精绘与 3 套角色）**：**931 KB**（严格 `<= 1.02 MB`），冷启动 **~4–5 ms**。
 - **零 DSL `tendo auto-rig` + 纯 Rust WAV 自动口型同步 + 8/16-bit 分层 PSD**：
   - **`tendo auto-rig <dir|psd> --out <rig.tendo>`**（及 MCP `auto_rig: true`）自动分析图层包围盒、Alpha 质心、重叠邻接关系与语义图层名，一键生成骨骼层级、CDT 槽位、头发/披风/丝带二级物理链与呼吸待机动画！
   - **`tendo lipsync <audio.wav> --out <lipsync.tendo|json>`**：零额外依赖解析 8/16-bit PCM 与 32-bit 浮点 WAV 音频（单/多声道），基于 7 频点 Goertzel 共振峰能量 + RMS/过零率迟滞滤波自动输出平滑 **A / I / U / E / O / Silence** 口型 BlendShape 与下颌关键帧。
   - 支持透明 PNG 文件夹、纯 Rust **8-bit / 16-bit 分层 Adobe PSD（`8BPS`，Raw & PackBits RLE）** 自动 16->8-bit 精确降采样，完整解析 **透明度、可见性、混合模式（`Normal`/`Multiply`/`Screen`/`Overlay`/`Additive`）、Unicode `luni` 命名与 `lsct`/`lsdk` 图层组结构**。
-- **Live2D 级 2.5D 参数网格控制器 + 多孤岛 CDT 蒙皮 + Spine 4.2 高保真特性**：
-  - **2D 双线性参数空间变形器（`ParamRig` / DSL `param_grid`）**：将连续参数（`ParamAngleX`、`ParamAngleY`、`ParamBodyAngleX`、`ParamEyeBallX/Y`、`ParamBreath`）映射到 1D/2D 骨骼变换与 FFD 顶点关键形变网格，并在 `--formats html` 单文件预览中内嵌实时交互滑块！
+- **Live2D 级 `WarpDeformer` 晶格笼 + 2.5D 参数网格 + 多孤岛 CDT 蒙皮 + Spine 4.2 高保真特性**：
+  - **`WarpDeformer` 晶格笼变形器（`src/deformer.rs` / DSL `warp_deformer`）**：支持可配置 $M \times N$ 控制点网格（`3×3`、`4×4` 等）与精确恒等 **Bilinear**、$C^1$ 平滑 **Bicubic Catmull-Rom**、$C^\infty$ **Bernstein-Bézier** 曲面插值，将刘海/脸廓/裙摆网格嵌套其中并直接绑定至 `ParamRig` 联动变形！
+  - **2D 双线性参数空间变形器（`ParamRig` / DSL `param_grid`）**：将连续参数（`ParamAngleX`、`ParamAngleY`、`ParamBodyAngleX`、`ParamEyeBallX/Y`、`ParamBreath`）映射到 1D/2D 骨骼变换、FFD 顶点与 `WarpDeformer` 晶格偏移网格，并在 `--formats html` 单文件预览中内嵌实时交互滑块！
   - 多孤岛独立 CDT 剖分 + 测地热扩散权重 + **LBS / 2D DQS** 蒙皮 + **Spine 4.2 / Live2D `Attachment::Clipping`** 动态裁剪蒙版、**多命名皮肤（Named Skins）**、**动画事件（Events）** 与 **双色染色（Two-Color Tint `dark` / `rgba2`）**！
 - **全套运动学、Spine 4.2 原生 14 参数物理、多轨平滑 Cross-Fade 与真叠加层**：
   - Spine 4.2 全部 5 种 `InheritMode`、**1/2-Bone 解析 IK + 多节 FABRIK IK**、Transform 约束与弧长参数化三次贝塞尔 Path 约束。
