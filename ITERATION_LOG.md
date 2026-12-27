@@ -248,3 +248,16 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - Wired true `#[cfg(feature = "...")]` gating across `src/lib.rs`, `src/dsl.rs`, `src/export.rs`, and `src/main.rs` for `psd`, `gif`, `apng`, `mp4`, `mcp`, and `vector-synth`.
 - Despite adding Spine 4.2 binary `.skel`, polygon Clipping masks, ARM64 NEON SIMD rasterizer, multi-island CDT, and physics collision capsules, **`release-lite` shrank from 688 KB down to 670 KB** (`686,240 B`, 52% under 1.4 MB cap) while full **`release`** sits at **834 KB** (`854,096 B`, 67% under 2.5 MB cap)!
 - Verified both full (`41/41`) and lite (`31/31`, 0.03s) test suites and zero-warning clippy across both profiles.
+
+## v3.9.0 — AI-Native DSL v3 (`clipping` + `capsule`) & Randomized Mathematical Stress-Test Suite
+- Extended `.tendo` DSL (`src/dsl.rs`) with declarative `clipping <name> bone=... end=... before=... pts=...` stencil masks and `capsule <phys_name> bone=... a=... b=... r=...` body collision constraints.
+- Hardened `solve_fabrik` (`src/constraints.rs`) collinear singularity escape with sinusoidal arch perturbation (`0.15 * total_len * sin(pi * i / n)`), caught and proven by randomized stress testing!
+- Added comprehensive deterministic fuzz/stress test suite `tests/stress_and_quality.rs`:
+  - 120/120 randomized reachable 2-Bone Analytic IK trials `< 1e-4`
+  - 80/80 randomized 3..=6-segment FABRIK chains `< 1e-4` + exact segment length invariance
+  - 40/40 randomized concave star & multi-island CDT meshes (0 flips, 0 missing hull edges, 0 empty-gap bridges)
+  - DQS vs LBS volume-preservation sweep across `30°..165°` sharp bends
+  - 25 extreme wind-gust + capsule-collider physics stress runs (zero NaN/Inf, exact lengths, zero penetration)
+  - 40-sprite MaxRects atlas zero-overlap & >60% fill invariant
+  - DSL v3 `clipping` + `capsule` compile/render/export test + all-3 showcase Spine JSON & `.skel` bidirectional parity
+- **49/49 full tests passing** (38 unit + 3 E2E integration + 8 stress) & **38/38 lite tests passing**, 0 warnings across both profiles.

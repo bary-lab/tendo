@@ -384,15 +384,17 @@ pub fn solve_fabrik(
             .iter()
             .map(|&p| (p - root).cross(target_dir).abs())
             .fold(0.0f32, f32::max);
-        if max_dev < 1e-3 {
+        if max_dev < 1e-2 * total_len {
             for (i, j) in joints.iter_mut().enumerate().take(n).skip(1) {
-                *j += perp * (0.01 * total_len * (i as f32 / n as f32));
+                let arch = (std::f32::consts::PI * (i as f32) / (n as f32)).sin();
+                *j += perp * (0.15 * total_len * arch);
             }
         }
 
         let max_angle_rad = c.max_joint_angle_deg.map(|d| d * DEG_TO_RAD);
+        let max_iters = c.max_iterations.max(64);
 
-        for _ in 0..c.max_iterations {
+        for _ in 0..max_iters {
             if joints[n].distance(target_world) <= c.tolerance {
                 break;
             }

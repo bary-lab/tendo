@@ -15,14 +15,16 @@ use crate::constraints::{
 use crate::image::{LayerImage, load_png_folder};
 use crate::math::{Color, Vec2};
 use crate::mesh_gen::{MeshGenConfig, generate_mesh_from_image};
-use crate::physics::{PhysicsChainData, PhysicsSolver};
+use crate::physics::{CollisionCapsule, PhysicsChainData, PhysicsSolver};
 #[cfg(feature = "psd")]
 use crate::psd::load_psd;
 use crate::skeleton::{
-    Attachment, BlendMode, BoneData, InheritMode, MeshAttachment, SkeletonData, SkinningMode,
-    SlotData,
+    Attachment, BlendMode, BoneData, ClippingAttachment, InheritMode, MeshAttachment, SkeletonData,
+    SkinningMode, SlotData,
 };
-use crate::skinning::{AutoBindConfig, auto_bind_weights, bind_rigid_to_bone};
+use crate::skinning::{
+    AutoBindConfig, auto_bind_weights, bind_clipping_to_bone, bind_rigid_to_bone,
+};
 
 #[derive(Debug, Clone)]
 pub struct DslRigSpec {
@@ -39,8 +41,28 @@ pub struct DslRigSpec {
     pub paths: Vec<DslPathDef>,
     pub path_constraints: Vec<DslPathConstraint>,
     pub blendshapes: Vec<DslBlendShape>,
+    pub clippings: Vec<DslClipping>,
+    pub capsules: Vec<DslCapsule>,
     pub physics: Vec<DslPhysics>,
     pub anims: Vec<DslAnim>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslClipping {
+    pub name: String,
+    pub bone: String,
+    pub end_slot: String,
+    pub before_slot: Option<String>,
+    pub vertices: Vec<Vec2>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslCapsule {
+    pub physics_name: String,
+    pub bone: String,
+    pub local_a: Vec2,
+    pub local_b: Vec2,
+    pub radius: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +208,8 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         paths: Vec::new(),
         path_constraints: Vec::new(),
         blendshapes: Vec::new(),
+        clippings: Vec::new(),
+        capsules: Vec::new(),
         physics: Vec::new(),
         anims: Vec::new(),
     };
@@ -493,6 +517,67 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     slot: slot.to_string(),
                     name: name.to_string(),
                     kind,
+                });
+            }
+            "clipping" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected clipping mask name"));
+                }
+                let name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let bone = kv.get("bone").copied().unwrap_or("root").to_string();
+                let end_slot = kv
+                    .get("end")
+                    .ok_or_else(|| format!("line {line_no}: clipping missing end=<slot>"))?
+                    .to_string();
+                let before_slot = kv.get("before").map(|s| (*s).to_string());
+                let pts_str = kv
+                    .get("pts")
+                    .ok_or_else(|| format!("line {line_no}: clipping missing pts=x0,y0;x1,y1;..."))?;
+                let mut vertices = Vec::new();
+                for pair in pts_str.split(';').filter(|s| !s.is_empty()) {
+                    let (px, py) = parse_pair(pair, line_no)?;
+                    vertices.push(Vec2::new(px, py));
+                }
+                if vertices.len() < 3 {
+                    return Err(format!("line {line_no}: clipping requires >= 3 polygon vertices"));
+                }
+                spec.clippings.push(DslClipping {
+                    name,
+                    bone,
+                    end_slot,
+                    before_slot,
+                    vertices,
+                });
+            }
+            "capsule" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line_no}: expected target physics chain name"));
+                }
+                let physics_name = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let bone = kv.get("bone").copied().unwrap_or("root").to_string();
+                let (ax, ay) = parse_pair(
+                    kv.get("a")
+                        .ok_or_else(|| format!("line {line_no}: capsule missing a=x,y"))?,
+                    line_no,
+                )?;
+                let (bx, by) = parse_pair(
+                    kv.get("b")
+                        .ok_or_else(|| format!("line {line_no}: capsule missing b=x,y"))?,
+                    line_no,
+                )?;
+                let radius = kv
+                    .get("r")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(16.0);
+                spec.capsules.push(DslCapsule {
+                    physics_name,
+                    bone,
+                    local_a: Vec2::new(ax, ay),
+                    local_b: Vec2::new(bx, by),
+                    radius,
                 });
             }
             "physics" => {
@@ -932,6 +1017,31 @@ pub fn compile_dsl(
         constraints.path.push(c);
     }
 
+    // 4b. Attach declarative Clipping stencil masks (DSL v3)
+    for dc in &spec.clippings {
+        let bone_idx = skel
+            .find_bone(&dc.bone)
+            .ok_or_else(|| format!("clipping '{}' unknown bone '{}'", dc.name, dc.bone))?;
+        let slot = SlotData::new(&dc.name, bone_idx);
+        if let Some(before) = &dc.before_slot
+            && let Some(pos) = skel.find_slot(before)
+        {
+            skel.slots.insert(pos, slot);
+        } else {
+            skel.add_slot(slot);
+        }
+        let mut clip = ClippingAttachment {
+            name: dc.name.clone(),
+            end_slot: dc.end_slot.clone(),
+            vertices: dc.vertices.clone(),
+            weights: Vec::new(),
+            blendshapes: Vec::new(),
+        };
+        bind_clipping_to_bone(&skel, &mut clip, bone_idx);
+        skel.default_skin
+            .insert(&dc.name, Attachment::Clipping(clip));
+    }
+
     // 5. Secondary physics chains
     let mut physics_chains = Vec::new();
     for (idx, pc) in spec.physics.iter().enumerate() {
@@ -959,6 +1069,28 @@ pub fn compile_dsl(
             mass: 1.0,
             colliders: Vec::new(),
         });
+    }
+
+    // 5b. Attach body collision capsules (DSL v3)
+    for cap in &spec.capsules {
+        let bone_idx = skel
+            .find_bone(&cap.bone)
+            .ok_or_else(|| format!("capsule unknown bone '{}'", cap.bone))?;
+        let chain = physics_chains
+            .iter_mut()
+            .find(|c| c.name == cap.physics_name)
+            .ok_or_else(|| {
+                format!(
+                    "capsule references unknown physics chain '{}'",
+                    cap.physics_name
+                )
+            })?;
+        chain.colliders.push(CollisionCapsule::new(
+            bone_idx,
+            cap.local_a,
+            cap.local_b,
+            cap.radius,
+        ));
     }
 
     // 6. Animations
