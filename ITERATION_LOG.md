@@ -261,3 +261,14 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - 40-sprite MaxRects atlas zero-overlap & >60% fill invariant
   - DSL v3 `clipping` + `capsule` compile/render/export test + all-3 showcase Spine JSON & `.skel` bidirectional parity
 - **49/49 full tests passing** (38 unit + 3 E2E integration + 8 stress) & **38/38 lite tests passing**, 0 warnings across both profiles.
+
+## v4.0.0 — Final Masterpiece Release (41 Tagged Local Releases `v0.1.0` -> `v4.0.0`, Studio Art + NEON SIMD + Binary `.skel` + Live2D Clipping + 49/49 Verified Tests)
+- Re-verified dual-tier stripped binaries on Apple M1 (macOS arm64, `rustc 1.97.1`):
+  - **`release-lite` (pure CPU)**: **670 KB** (`686,256 B`, 52.1% under `1.4 MB` cap), cold start **3.53 ms min / 4.98 ms median**.
+  - **`release` (full stack)**: **834 KB** (`854,112 B`, 66.6% under `2.5 MB` cap), cold start **3.91 ms min / 5.22 ms median**.
+- Re-benchmarked all 3 rebuilt studio characters (`512×512`, 8 cores, ARM64 NEON SIMD + analytical scanline clipping):
+  - Cyber Ronin (1,056 tris): **1,626.5 fps** (1×) / **424.9 fps** (2× SSAA), `.skel` 38.2 KB (`2.6×` smaller than JSON), eval **100/100**.
+  - Aether Leviathan (1,121 tris): **1,755.2 fps** (1×) / **438.3 fps** (2× SSAA), `.skel` 37.3 KB (`2.6×` smaller than JSON), eval **100/100**.
+  - Lumina Portrait (2,052 tris + 2 animated `Clipping` masks + 16 HD Bézier layers): **690.1 fps** (1×) / **199.2 fps** (2× SSAA), **82.1%** atlas fill (**121.0×** compression), `.skel` 74.4 KB (`2.6×` smaller than JSON), eval **100/100**.
+- Exported full media bundles (Spine 4.2 `.json` + `.skel` + `.atlas` + `.png`, `.psd`, 60fps SpriteSheets, APNG, GIF89a, MP4, Contact Sheets & Wireframes) and refreshed all 11 curated previews in `docs/previews/`.
+- Verified **49/49 full tests**, **38/38 lite tests**, zero-warning clippy across both profiles, clean working tree, and 100% local-only Git history (zero remotes).

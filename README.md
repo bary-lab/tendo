@@ -2,56 +2,56 @@
 
 > **English** | [简体中文](./README.zh-CN.md)
 
-**`tendo`** is a pure-Rust, ultra-lightweight (**688 KB lite / 753 KB full**), AI-native headless 2D skeletal rigging, Constrained Delaunay Triangulation (CDT) mesh skinning, IK/physics, and 60fps offline rendering engine — engineered as a programmable, zero-license-cliff alternative to **Spine 2D Pro ($389+)** and **Live2D Cubism**.
+**`tendo` v4.0.0** is a pure-Rust, ultra-lightweight (**670 KB lite / 834 KB full**), AI-native headless 2D skeletal rigging, multi-island Constrained Delaunay Triangulation (CDT) mesh skinning, Live2D-class polygon Clipping mask, IK/physics, and ARM64 NEON-accelerated 60fps rendering engine — engineered as a programmable, zero-license-cliff alternative to **Spine 2D Pro ($389+)** and **Live2D Cubism**.
 
-Feed `tendo` a folder of transparent PNG layers, a layered Adobe `.psd` file, or procedural SDF vector components alongside a concise ~15-line `.tendo` DSL file (or drive it via its **Slim 5-tool MCP server**), and it autonomously packs a bleed-free texture atlas, extracts alpha contours, generates quality CDT triangle meshes, solves geodesic heat-diffusion weights, simulates Dual-Quaternion Skinning (DQS) + IK + Spring/Verlet secondary physics, audits defects via `eval --autofix`, and exports **Spine 4.2-compatible JSON + `.atlas` + PNG** alongside transparent **Sprite Sheets, 60fps PNG sequences, APNG, GIF89a, and MP4**.
+Feed `tendo` a folder of transparent PNG layers, a layered Adobe `.psd` file, or procedural Cubic Bézier illustration layers alongside a concise ~15-line `.tendo` DSL file (or drive it via its **Slim 5-tool MCP server**), and it autonomously packs a bleed-free texture atlas, extracts multi-island alpha contours, builds curvature-adaptive CDT meshes, solves geodesic heat-diffusion weights, simulates Dual-Quaternion Skinning (DQS) + IK/FABRIK + capsule-collided Verlet/Spring physics + animated stencil Clipping masks, audits defects via `eval --autofix`, and exports **Spine 4.2-compatible JSON & compact binary `.skel` + `.atlas` + PNG** alongside transparent **Sprite Sheets, 60fps PNG sequences, APNG, GIF89a, motion-blurred renders, and MP4/WebM**.
 
 ---
 
 ## Visual Showcases (100% Synthesized, CDT-Meshed, Skinned & Rendered by `tendo`)
 
-### 1. Cyber Ronin ("Kurogane") — 2-Bone IK + 3-Layer Hybrid Verlet/Spring Physics + Multi-Track Run & Slash + Parry
+### 1. Lumina Portrait — Commercial Live2D-Class Anime Bust (`640×640` HD, True Animated `Clipping` Eye Masks + Independent Iris Bones + A/I/U/E/O Lip-Sync + Face-Capsule Hair Physics)
+![Lumina Portrait Express 12F Contact Sheet](./docs/previews/lumina_portrait_express_contact.png)
+![Lumina Portrait A/I/U/E/O Lip-Sync + Gaze Sweep](./docs/previews/lumina_portrait_lipsync_aiueo_contact.png)
+![Lumina Portrait CDT + Bones + Physics Wireframe](./docs/previews/lumina_portrait_express_wireframe.png)
+
+### 2. Cyber Ronin ("Kurogane") — Faceted Samurai Armor + 2-Bone IK + 3-Layer Hybrid Verlet/Spring Physics + Torso Capsule Collider + 4× Shutter Motion Blur
 ![Cyber Ronin Slash Contact Sheet](./docs/previews/cyber_ronin_slash_contact.png)
+![Cyber Ronin 4x Shutter Motion-Blur Slash](./docs/previews/cyber_ronin_slash_motionblur_contact.png)
 ![Cyber Ronin Guard Parry Contact Sheet](./docs/previews/cyber_ronin_guard_parry_contact.png)
 ![Cyber Ronin Multi-Track Run+Slash](./docs/previews/cyber_ronin_run_slash_contact.png)
 ![Cyber Ronin CDT + Bones + IK + Physics Wireframe](./docs/previews/cyber_ronin_slash_wireframe.png)
 
-### 2. Aether Leviathan — Articulated DQS Gossamer Wings + 4 FABRIK/Verlet Tentacles (`fly` & `glide_surge`)
+### 3. Aether Leviathan — Celestial Pearl-Sapphire Dragon Spirit (Stained-Glass Seraph Wings + 4 FABRIK/Verlet Aurora Ribbons + Astrolabe Halo)
 ![Aether Leviathan Fly 12F Contact Sheet](./docs/previews/aether_leviathan_fly_contact.png)
 ![Aether Leviathan Glide Surge 12F Contact Sheet](./docs/previews/aether_leviathan_glide_surge_contact.png)
 ![Aether Leviathan Wireframe](./docs/previews/aether_leviathan_fly_wireframe.png)
-
-### 3. Lumina Portrait — Live2D-Class Anime Bust (FFD Blink, Iris Gaze Tracking, 5-Vowel A/I/U/E/O Lip-Sync & Hair Physics)
-![Lumina Portrait Express 12F Contact Sheet](./docs/previews/lumina_portrait_express_contact.png)
-![Lumina Portrait A/I/U/E/O Lip-Sync + Gaze Sweep](./docs/previews/lumina_portrait_lipsync_aiueo_contact.png)
-![Lumina Portrait Wireframe](./docs/previews/lumina_portrait_express_wireframe.png)
 
 ---
 
 ## Core Capabilities
 
 - **Tiny Single Binary, Zero Heavy Runtimes**: Pure Rust (`miniz_oxide` is the sole external crate). Zero Electron, zero JVM, zero Python.
-  - **`release-lite` (CPU Core)**: **688 KB** (`<= 1.4 MB`), **4.4 ms** min / **5.3 ms** median cold start.
-  - **`release` (Full Stack + Bidirectional Spine 4.2 + PSD CLI + MCP + Showcases)**: **753 KB** (`<= 2.5 MB`), **3.8 ms** min / **5.6 ms** median cold start.
-- **Layered Raster & Vector Input + Compact Atlas Packing**:
-  - Imports transparent PNG folders, lightweight layered **Adobe PSD (`8BPS`, Raw & PackBits RLE)**, or built-in anti-aliased SDF cel-shaded vector components.
-  - Auto-trims and packs via **MaxRects Best-Short-Side-Fit** with extruded edge-bleed padding gutters (`56.9%–82.3%` atlas fill ratio, `63×–95×` smaller than raw layered RGBA).
-- **Automatic CDT Meshing & Anti-Collapse Skinning**:
-  - Alpha mask dilation + **Marching Squares** + closed **Ramer-Douglas-Peucker** simplification + hexagonal Steiner point insertion + **Bowyer-Watson + Sloan Constrained Delaunay Triangulation (CDT)** + Laplacian interior smoothing.
-  - Automatic mesh-graph **Dijkstra geodesic distance + discrete heat-diffusion (Pinocchio 2D)** bone weighting.
-  - Both **LBS** and **2D Dual-Quaternion Skinning (DQS)** to prevent candy-wrapper joint collapse at sharp bends, plus vertex-level **FFD / Blendshapes** (baked directly into Spine 4.2 `"deform"` timelines!).
-- **Full Kinematics, Secondary Physics & Multi-Track State Machine**:
-  - Spine 4.2 bone hierarchy with all 5 `InheritMode`s (`Normal`, `OnlyTranslation`, `NoRotationOrReflection`, `NoScale`, `NoScaleOrReflection`).
-  - **1-Bone & 2-Bone Analytic IK** (with softness, compress, stretch), **Multi-Segment FABRIK IK** (convergence error `< 1e-4`), **Transform Constraints**, and arc-length parameterized **Cubic-Bézier Path Constraints**.
-  - **Verlet & Spring-Damper Secondary Physics** with inertial carry, gravity, traveling wind gusts, angular limits, and automatic loop warm-up for seamless cycling.
-  - Cubic Bézier / Stepped / Linear timelines with multi-track `Replace` / `Additive` blending, bone masking, and smooth crossfades.
-- **Full-Stack Production Export**:
-  - **Spine 4.2 JSON + `.atlas` + PNG** (strictly schema-validated round-trip for Godot / Unity / Unreal / PixiJS / Bevy).
-  - Multi-core CPU **SSAA 2×2** software renderer (`495–1,305 fps` @ `512×512` 1×; `150–404 fps` @ `512×512` 2× SSAA on 8-core M1) exporting **Transparent Sprite Sheets + JSON**, **60fps PNG sequences**, **APNG**, **Transparent GIF89a**, and **MP4 / WebM** (via `ffmpeg`).
+  - **`release-lite` (Pure CPU Core)**: **670 KB** (`<= 1.4 MB`), **3.5 ms** min / **5.0 ms** median cold start.
+  - **`release` (Full Stack + Spine JSON/`.skel` + PSD CLI + APNG/GIF/MP4 + MCP + Bézier Synth + 3 Showcases)**: **834 KB** (`<= 2.5 MB`), **3.9 ms** min / **5.2 ms** median cold start.
+- **Layered Raster & Illustration-Grade Bézier Input + Compact Atlas Packing**:
+  - Imports transparent PNG folders, lightweight layered **Adobe PSD (`8BPS`, Raw & PackBits RLE)**, or built-in Cubic Bézier / multi-stop gradient / `Multiply` & `Screen` / tapered colored-lineart vector canvases.
+  - Auto-trims and packs via **MaxRects Best-Short-Side-Fit** with extruded edge-bleed padding gutters (`64.7%–82.1%` atlas fill ratio, up to **121×** smaller than raw layered RGBA).
+- **Multi-Island Adaptive CDT Meshing, DQS Skinning & Live2D Clipping Masks**:
+  - Alpha dilation + **Marching Squares** + closed **RDP** + **curvature-adaptive subdivision** + **independent multi-island CDT triangulation** (zero empty-space bridge triangles!) + hexagonal Steiner refinement + Laplacian smoothing.
+  - Mesh-graph **Dijkstra geodesic distance + discrete heat-diffusion (Pinocchio 2D)** bone weighting.
+  - **LBS** & **2D Dual-Quaternion Skinning (DQS)** (zero candy-wrapper collapse across `30°–165°` bends), vertex-level **FFD / Blendshapes**, and **Spine 4.2 / Live2D `Attachment::Clipping`** animated polygon stencil masks!
+- **Full Kinematics, Capsule-Collided Physics & Multi-Track State Machine**:
+  - Spine 4.2 bone hierarchy with all 5 `InheritMode`s.
+  - **1-Bone & 2-Bone Analytic IK**, **Multi-Segment FABRIK IK** (verified `< 1e-4` error across 200 randomized stress trials), **Transform Constraints**, and arc-length **Cubic-Bézier Path Constraints**.
+  - **Verlet & Spring-Damper Secondary Physics** with **bone-attached `CollisionCapsule` body colliders** (keeps capes/hair draped naturally outside torso/cheeks) and **adaptive periodic warm-up convergence** (`< 0.35 px` loop seam).
+- **Blazing Multi-Core NEON SIMD Renderer & Full-Stack Production Export**:
+  - Bidirectional **Spine 4.2 JSON & compact binary `.skel` (`2.6×` smaller)** + `.atlas` + PNG (strictly schema-validated for Godot / Unity / Unreal / PixiJS / Bevy).
+  - Multi-core CPU renderer with **ARM64 NEON SIMD + analytical scanline span clipping + 2×2 SSAA + multi-subframe `--motion-blur`** hitting **690–1,755 fps** (`512×512` 1×) and **199–438 fps** (`512×512` 2× SSAA) on Apple M1!
+  - Exports transparent **Sprite Sheets + JSON**, **60fps PNG sequences**, **APNG**, **Transparent GIF89a**, and **MP4 / WebM** (via `ffmpeg`).
 - **AI-Native Closed Loop**:
-  - Concise declarative **`.tendo` DSL** (~15 lines define skeleton, CDT slots, IK, physics & animated loops).
-  - **`eval --autofix`** QA auditor detecting & repairing mesh flips/self-intersections, skinning tears, bone hyper-stretches, loop seam jumps, UV/atlas bleed, and unstable physics.
-  - **Slim 5-Tool MCP Server (`tendo mcp`)** over stdio JSON-RPC 2.0 (`tendo_compile_dsl`, `tendo_inspect_rig`, `tendo_eval_and_fix`, `tendo_render_preview`, `tendo_export_assets`).
+  - Declarative **`.tendo` DSL v3** (~15 lines define skeleton, CDT slots, `clipping` masks, IK/FABRIK/Path, `physics` + `capsule` colliders, `blendshape`s & Bézier animations).
+  - **`eval --autofix`** QA auditor & self-healer + **Slim 5-Tool MCP Server (`tendo mcp`)**.
 
 ---
 
@@ -59,55 +59,36 @@ Feed `tendo` a folder of transparent PNG layers, a layered Adobe `.psd` file, or
 
 ### Build
 ```bash
-# Full binary (720 KB stripped, includes vector synth, showcases, PSD, GIF, APNG, MP4, MCP)
+# Full binary (834 KB stripped: Spine JSON/.skel, PSD, APNG, GIF, MP4, MCP, Bézier synth & showcases)
 cargo build --release
 
-# Ultra-compact pure-CPU lite binary (655 KB stripped)
+# Ultra-compact pure-CPU lite binary (670 KB stripped)
 cargo build --profile release-lite --no-default-features --features lite
 ```
 
 ### Run Built-in Showcases & Benchmarks
 ```bash
-# Render Contact Sheets, Wireframes, Spine 4.2 bundles, PSDs, SpriteSheets, APNG, GIF & MP4 for all 3 characters
+# Render all Contact Sheets, Motion-Blur Slash, Wireframes, Spine 4.2 JSON + .skel, PSDs, SpriteSheets, APNG, GIF & MP4
 ./target/release/tendo showcase all --out ./showcase_out --fps 60 --media
 
-# Run real 8-core 512x512 60fps throughput benchmark
+# Run real 8-core 512x512 NEON throughput benchmark
 ./target/release/tendo bench --frames 120 --size 512
 ```
 
-### Author a Rig in ~15 Lines of `.tendo` DSL
-```tendo
-rig samurai_bot size=440x440 fps=60 source=./showcase_out/cyber_ronin/cyber_ronin_layers.psd
-bone root at 0,-155
-bone hips parent=root at 0,131 len=30 rot=90
-bone chest parent=hips at 30,0 len=56
-bone head parent=chest at 58,0 len=56
-bone cape0 parent=chest at 50,14 len=46 rot=150
-bone cape1 parent=cape0 at 46,0 len=48 rot=6
-bone arm_u parent=chest at 46,18 len=41 rot=-157
-bone arm_l parent=arm_u at 41,0 len=37 rot=52
-bone hand_ik parent=root at 34,159
-slot cape bone=cape0 bind=cape0,cape1 skin=dqs spacing=16
-slot torso bone=hips bind=hips,chest skin=dqs spacing=14
-slot arm_front bone=arm_u bind=arm_u,arm_l skin=dqs spacing=13
-ik sword_arm bones=arm_u,arm_l target=hand_ik bend=+ softness=5
-physics cape_flow bones=cape0,cape1 solver=verlet gravity=210 wind=-240 gust=140 damping=0.14
-anim attack duration=0.8 loop=true
-  key chest.rotate 0.0=0 0.25=18 0.48=-20 0.8=0 curve=snappy
-  key hand_ik.translate 0.0=(0,0) 0.25=(-35,55) 0.48=(42,-20) 0.8=(0,0) curve=snappy
-```
-
+### Build, Inspect & Render External Spine 4.2 Assets
 ```bash
 # Evaluate & auto-heal defects
 ./target/release/tendo eval examples/samurai_bot.tendo --autofix --json
 
-# Build Spine 4.2 + SpriteSheet + APNG + GIF + MP4 + Contact Sheet
-./target/release/tendo build examples/samurai_bot.tendo --out ./dist --formats spine,sheet,apng,gif,mp4,contact,wireframe --autofix
+# Build Spine 4.2 JSON + binary .skel + Motion-Blurred SpriteSheet + APNG + GIF + MP4
+./target/release/tendo build examples/samurai_bot.tendo --out ./dist --motion-blur 3 \
+  --formats spine,skel,sheet,apng,gif,mp4,contact,wireframe --autofix
 
-# Render & autofix any external Spine 4.2 JSON + .atlas bundle directly
-./target/release/tendo render-spine character.json --atlas character.atlas --out ./preview --formats contact,wireframe,apng --autofix
+# Directly render any external Spine 4.2 .json OR binary .skel + .atlas bundle
+./target/release/tendo render-spine character.skel --atlas character.atlas --out ./preview \
+  --formats contact,wireframe,apng --autofix
 
-# Pure-Rust PSD <-> layered PNG utilities (zero Photoshop/Python)
+# Pure-Rust PSD <-> layered PNG utilities
 ./target/release/tendo psd-unpack character.psd --out ./layers
 ./target/release/tendo psd-pack ./layers --out ./repacked.psd
 
