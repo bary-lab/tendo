@@ -9,6 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use tendo::animation::{AnimationState, TrackEntry};
+use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use tendo::eval::evaluate_rig;
 use tendo::export::{
@@ -30,6 +31,10 @@ fn temp_test_dir(tag: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn portable_path(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
 }
 
 #[test]
@@ -89,7 +94,7 @@ anim idle duration=0.4 loop=true
   key hips.translate 0.0=(0,0) 0.2=(0,-4) 0.4=(0,0) curve=ease
   key head.rotate 0.0=0 0.2=6 0.4=0 curve=ease
 "#,
-        psd_path.display()
+        portable_path(&psd_path)
     );
 
     let spec = parse_dsl(&dsl_script).expect("parse dsl");
@@ -164,8 +169,8 @@ anim idle duration=0.4 loop=true
         "tendo_compile_dsl",
         &format!(
             r#"{{"rig_id":"bot","dsl_path":"{}","source_path":"{}"}}"#,
-            dsl_path.display(),
-            psd_path.display()
+            portable_path(&dsl_path),
+            portable_path(&psd_path)
         ),
     );
     call(&mut mcp, 2, "tendo_inspect_rig", r#"{"rig_id":"bot"}"#);
@@ -182,7 +187,7 @@ anim idle duration=0.4 loop=true
         "tendo_render_preview",
         &format!(
             r#"{{"rig_id":"bot","out_path":"{}","frames":4,"wireframe":true,"size":160}}"#,
-            preview_png.display()
+            portable_path(&preview_png)
         ),
     );
     assert!(preview_png.exists());
@@ -194,7 +199,7 @@ anim idle duration=0.4 loop=true
         "tendo_export_assets",
         &format!(
             r#"{{"rig_id":"bot","out_dir":"{}","formats":"spine,html,apng,gif","fps":24}}"#,
-            mcp_export_dir.display()
+            portable_path(&mcp_export_dir)
         ),
     );
     assert!(mcp_export_dir.join("psd_ronin.json").exists());
@@ -248,6 +253,79 @@ fn spine_4_2_export_reimport_and_render_roundtrip() {
         .filter(|p| p[3] > 200)
         .count();
     assert!(opaque_px > 500, "re-imported Spine rig rendered empty frame: {opaque_px}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_rig_end_to_end_on_png_folder_psd_and_mcp() {
+    let dir = temp_test_dir("autorig_e2e");
+    let ronin = build_cyber_ronin();
+
+    // 1. Auto-rig directly from a layered PSD file
+    let psd_path = dir.join("ronin.psd");
+    fs::write(&psd_path, encode_psd(440, 440, &ronin.layers)).unwrap();
+    let psd_dsl = dir.join("from_psd.tendo");
+    let psd_rep =
+        infer_auto_rig_from_path(&psd_path, Some(&psd_dsl), Some("ronin_auto"), 60.0).unwrap();
+    assert!(psd_dsl.exists());
+    assert!(psd_rep.bone_count >= 10);
+    assert!(psd_rep.physics_chains >= 2, "expected cape/hair/scarf physics");
+    let spec_psd = parse_dsl(&psd_rep.dsl).expect("parse auto-rig PSD DSL");
+    let layers_psd = load_layers_from_source(&psd_path).unwrap();
+    let (rig_psd, atlas_psd) = compile_dsl(&spec_psd, &layers_psd).expect("compile PSD auto-rig");
+    let mut st = AnimationState::default();
+    st.set_track(TrackEntry::new(0, 0));
+    let (poses, _) = rig_psd.bake_sequence(&st, 1.6, 4, 1, false);
+    let frames = render_sequence_parallel(
+        &rig_psd.skeleton,
+        &poses,
+        &atlas_psd,
+        &RenderConfig {
+            width: 128,
+            height: 128,
+            ssaa: 1,
+            zoom: 128.0 / 440.0,
+            ..Default::default()
+        },
+        None,
+        None,
+        None,
+    );
+    let opaque = frames[0].data.chunks_exact(4).filter(|p| p[3] > 180).count();
+    assert!(opaque > 300, "auto-rigged PSD rendered empty frame: {opaque}");
+
+    // 2. Auto-rig directly from a PNG folder
+    let png_dir = dir.join("png_layers");
+    fs::create_dir_all(&png_dir).unwrap();
+    for layer in &ronin.layers {
+        layer
+            .image
+            .save_png(png_dir.join(format!("{}.png", layer.name)))
+            .unwrap();
+    }
+    let png_dsl = dir.join("from_png.tendo");
+    let png_rep = infer_auto_rig_from_path(&png_dir, Some(&png_dsl), None, 30.0).unwrap();
+    assert!(png_dsl.exists());
+    assert_eq!(png_rep.slot_count, ronin.layers.len());
+    let spec_png = parse_dsl(&png_rep.dsl).expect("parse auto-rig PNG DSL");
+    let layers_png = load_layers_from_source(&png_dir).unwrap();
+    let (rig_png, _atlas_png) = compile_dsl(&spec_png, &layers_png).expect("compile PNG auto-rig");
+    assert_eq!(rig_png.skeleton.slots.len(), ronin.layers.len());
+
+    // 3. Zero-DSL MCP `tendo_compile_dsl` with `auto_rig: true`
+    let mut mcp = McpServer::new();
+    let msg = format!(
+        r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"tendo_compile_dsl","arguments":{{"rig_id":"zero_dsl","source_path":"{}","auto_rig":true}}}}}}"#,
+        portable_path(&psd_path)
+    );
+    let resp = mcp.handle_message(&msg).expect("mcp auto-rig response");
+    let v = parse_json(&resp).expect("valid mcp json");
+    assert_eq!(
+        v.get("result").unwrap().get("isError").unwrap().as_bool(),
+        Some(false),
+        "MCP auto_rig failed: {resp}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

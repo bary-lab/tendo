@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tendo::animation::{AnimationState, TrackEntry};
+use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use tendo::eval::{evaluate_and_autofix, evaluate_rig};
 #[cfg(feature = "apng")]
@@ -29,6 +30,7 @@ fn print_help() {
 USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
                      [--fps 60] [--ssaa 2] [--motion-blur 1] [--formats spine,skel,sheet,html,apng,gif,mp4,contact,wireframe] [--autofix]
+  tendo auto-rig     <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]
   tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
                      [--formats contact,wireframe,sheet,html,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
@@ -366,6 +368,24 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
             export_video_ffmpeg(&frames, fps, out_p.join(format!("{stem}_{}.mp4", clip.name)))?;
         }
     }
+    Ok(())
+}
+
+fn run_auto_rig(args: &[String]) -> Result<(), String> {
+    let src_path = args
+        .first()
+        .ok_or("usage: tendo auto-rig <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]")?;
+    let out_dsl = flag_value(args, "--out").unwrap_or("./auto_rig.tendo");
+    let name_opt = flag_value(args, "--name");
+    let fps: f32 = flag_value(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60.0);
+
+    let report = infer_auto_rig_from_path(Path::new(src_path), Some(Path::new(out_dsl)), name_opt, fps)?;
+    println!(
+        "auto-rig -> {} ({}x{}, {} bones, {} slots, {} physics chains)",
+        out_dsl, report.width, report.height, report.bone_count, report.slot_count, report.physics_chains
+    );
     Ok(())
 }
 
@@ -812,6 +832,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         "build" => run_build(&args[1..]),
+        "auto-rig" => run_auto_rig(&args[1..]),
         "render-spine" => run_render_spine(&args[1..]),
         "eval" => run_eval(&args[1..]),
         #[cfg(feature = "psd")]

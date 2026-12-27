@@ -25,7 +25,7 @@ use crate::constraints::{
     RotateMode, SpacingMode, TransformConstraintData,
 };
 use crate::math::{Aabb, Color, Vec2};
-use crate::physics::{PhysicsChainData, PhysicsSolver};
+use crate::physics::PhysicsConstraintData;
 use crate::skeleton::{
     Attachment, BlendMode, BoneData, BoneWeight, ClippingAttachment, EventData, InheritMode,
     MeshAttachment, PathAttachment, RegionAttachment, SkeletonData, Skin, SkinningMode, SlotData,
@@ -277,6 +277,7 @@ fn blend_to_i32(b: BlendMode) -> i32 {
         BlendMode::Additive => 1,
         BlendMode::Multiply => 2,
         BlendMode::Screen => 3,
+        BlendMode::Overlay => 4,
     }
 }
 
@@ -285,6 +286,7 @@ fn i32_to_blend(v: i32) -> BlendMode {
         1 => BlendMode::Additive,
         2 => BlendMode::Multiply,
         3 => BlendMode::Screen,
+        4 => BlendMode::Overlay,
         _ => BlendMode::Normal,
     }
 }
@@ -476,24 +478,50 @@ pub fn export_spine_skel(rig: &RigAsset) -> Vec<u8> {
         body.write_f32(c.mix_y);
     }
 
-    // 6. Physics constraints (Spine 4.2 native)
-    let phys_count: usize = rig.physics_chains.iter().map(|c| c.bones.len()).sum();
-    body.write_varint(phys_count as i32, true);
-    let mut ord = 200i32;
+    // 6. Physics constraints (native Spine 4.2 all 14 parameters)
+    let mut phys_records: Vec<PhysicsConstraintData> = rig.constraints.physics.clone();
+    let mut ord = phys_records
+        .iter()
+        .map(|p| p.order + 1)
+        .max()
+        .unwrap_or(200);
     for chain in &rig.physics_chains {
         for (seg_i, &bi) in chain.bones.iter().enumerate() {
-            body.write_string(Some(&format!("{}_{seg_i}", chain.name)));
-            body.write_varint(ord, true);
-            body.write_varint(bi as i32, true);
-            body.write_f32(chain.inertia);
-            body.write_f32(chain.stiffness);
-            body.write_f32(chain.damping);
-            body.write_f32(chain.mass);
-            body.write_f32(chain.wind_x / 100.0);
-            body.write_f32(chain.gravity / 220.0);
-            body.write_f32(chain.mix);
+            if rig.constraints.physics.iter().any(|p| p.bone_index == bi) {
+                continue;
+            }
+            let mut pc = PhysicsConstraintData::new(format!("{}_{seg_i}", chain.name), bi);
+            pc.order = ord;
+            pc.inertia = chain.inertia;
+            pc.strength = chain.stiffness;
+            pc.damping = chain.damping;
+            pc.mass_inverse = 1.0 / chain.mass.max(1e-4);
+            pc.wind = chain.wind_x / 100.0;
+            pc.gravity = chain.gravity / 220.0;
+            pc.mix = chain.mix;
+            phys_records.push(pc);
             ord += 1;
         }
+    }
+    body.write_varint(phys_records.len() as i32, true);
+    for p in &phys_records {
+        body.write_string(Some(&p.name));
+        body.write_varint(p.order, true);
+        body.write_varint(p.bone_index as i32, true);
+        body.write_f32(p.x);
+        body.write_f32(p.y);
+        body.write_f32(p.rotate);
+        body.write_f32(p.scale_x);
+        body.write_f32(p.shear_x);
+        body.write_f32(p.limit);
+        body.write_f32(p.step);
+        body.write_f32(p.inertia);
+        body.write_f32(p.strength);
+        body.write_f32(p.damping);
+        body.write_f32(p.mass_inverse);
+        body.write_f32(p.wind);
+        body.write_f32(p.gravity);
+        body.write_f32(p.mix);
     }
 
     // 7. Default skin + named skins
@@ -1237,24 +1265,31 @@ pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsse
         constraints.path.push(pc);
     }
 
-    // 6. Physics constraints
+    // 6. Physics constraints (native Spine 4.2 all 14 parameters)
     let phys_count = r.read_varint(true)? as usize;
     let mut physics_chains = Vec::with_capacity(phys_count);
     for _ in 0..phys_count {
         let pname = r.read_string()?.unwrap_or_else(|| "phys".into());
         let order = r.read_varint(true)?;
         let bi = r.read_varint(true)? as usize;
-        let mut ch = PhysicsChainData::new(pname, vec![bi]);
-        ch.solver = PhysicsSolver::Verlet;
-        ch.order = order;
-        ch.inertia = r.read_f32()?;
-        ch.stiffness = r.read_f32()?;
-        ch.damping = r.read_f32()?;
-        ch.mass = r.read_f32()?;
-        ch.wind_x = r.read_f32()? * 100.0;
-        ch.gravity = r.read_f32()? * 220.0;
-        ch.mix = r.read_f32()?;
-        physics_chains.push(ch);
+        let mut pc = PhysicsConstraintData::new(pname, bi);
+        pc.order = order;
+        pc.x = r.read_f32()?;
+        pc.y = r.read_f32()?;
+        pc.rotate = r.read_f32()?;
+        pc.scale_x = r.read_f32()?;
+        pc.shear_x = r.read_f32()?;
+        pc.limit = r.read_f32()?;
+        pc.step = r.read_f32()?;
+        pc.inertia = r.read_f32()?;
+        pc.strength = r.read_f32()?;
+        pc.damping = r.read_f32()?;
+        pc.mass_inverse = r.read_f32()?;
+        pc.wind = r.read_f32()?;
+        pc.gravity = r.read_f32()?;
+        pc.mix = r.read_f32()?;
+        physics_chains.push(pc.to_chain());
+        constraints.physics.push(pc);
     }
 
     // 7. Default skin + named skins
@@ -1829,6 +1864,7 @@ pub fn export_spine_skel_bundle(
 mod tests {
     use super::*;
     use crate::animation::{AnimationState, BlendShapeTimeline, TrackEntry};
+    use crate::physics::PhysicsChainData;
     use crate::skeleton::BlendShape;
     use crate::spine_io::export_spine_json_value;
 
@@ -2156,5 +2192,66 @@ mod tests {
         assert_eq!(rev.string_value, "left_boot");
         assert!((rev.volume - 0.7).abs() < 1e-4);
         assert!((rev.balance + 0.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_spine_skel_native_physics_constraint_14_fields_roundtrip() {
+        let mut skel = SkeletonData::new("phys_skel");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let cape = skel.add_bone(BoneData::new("cape_seg", Some(root)).with_length(48.0));
+        skel.compute_bind_poses();
+
+        let mut pc = PhysicsConstraintData::new("cape_native", cape);
+        pc.order = 12;
+        pc.x = 0.4;
+        pc.y = 0.6;
+        pc.rotate = 1.0;
+        pc.scale_x = 0.2;
+        pc.shear_x = 0.08;
+        pc.limit = 4200.0;
+        pc.step = 1.0 / 90.0;
+        pc.inertia = 0.8;
+        pc.strength = 64.0;
+        pc.damping = 0.75;
+        pc.mass_inverse = 0.4;
+        pc.wind = 0.9;
+        pc.gravity = 1.2;
+        pc.mix = 0.95;
+
+        let mut constraints = ConstraintRig::default();
+        constraints.physics.push(pc.clone());
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let bytes = export_spine_skel(&rig);
+        let rt = import_spine_skel(&bytes, "phys_skel_rt").expect("import native physics .skel");
+        assert_eq!(rt.constraints.physics.len(), 1);
+        let got = &rt.constraints.physics[0];
+        assert_eq!(got.name, pc.name);
+        assert_eq!(got.order, pc.order);
+        assert_eq!(got.bone_index, pc.bone_index);
+        for (label, a, b) in [
+            ("x", got.x, pc.x),
+            ("y", got.y, pc.y),
+            ("rotate", got.rotate, pc.rotate),
+            ("scale_x", got.scale_x, pc.scale_x),
+            ("shear_x", got.shear_x, pc.shear_x),
+            ("limit", got.limit, pc.limit),
+            ("step", got.step, pc.step),
+            ("inertia", got.inertia, pc.inertia),
+            ("strength", got.strength, pc.strength),
+            ("damping", got.damping, pc.damping),
+            ("mass_inverse", got.mass_inverse, pc.mass_inverse),
+            ("wind", got.wind, pc.wind),
+            ("gravity", got.gravity, pc.gravity),
+            ("mix", got.mix, pc.mix),
+        ] {
+            assert!((a - b).abs() < 1e-6, "physics .skel field '{label}' drifted: {a} vs {b}");
+        }
     }
 }

@@ -376,7 +376,7 @@ impl AnimationClip {
                         let diff = shortest_angle_delta_deg(bp.rotation, target);
                         bp.rotation = wrap_angle_deg(bp.rotation + diff * a);
                     }
-                    MixBlend::Additive => {
+                    MixBlend::Add => {
                         bp.rotation = wrap_angle_deg(bp.rotation + delta_deg * a);
                     }
                 }
@@ -397,7 +397,7 @@ impl AnimationClip {
                         bp.x = lerp_f32(bp.x, setup_x + dx, a);
                         bp.y = lerp_f32(bp.y, setup_y + dy, a);
                     }
-                    MixBlend::Additive => {
+                    MixBlend::Add => {
                         bp.x += dx * a;
                         bp.y += dy * a;
                     }
@@ -419,7 +419,7 @@ impl AnimationClip {
                         bp.scale_x = lerp_f32(bp.scale_x, setup_sx * sx, a);
                         bp.scale_y = lerp_f32(bp.scale_y, setup_sy * sy, a);
                     }
-                    MixBlend::Additive => {
+                    MixBlend::Add => {
                         bp.scale_x += (sx - 1.0) * setup_sx * a;
                         bp.scale_y += (sy - 1.0) * setup_sy * a;
                     }
@@ -441,7 +441,7 @@ impl AnimationClip {
                         bp.shear_x = lerp_f32(bp.shear_x, setup_shx + shx, a);
                         bp.shear_y = lerp_f32(bp.shear_y, setup_shy + shy, a);
                     }
-                    MixBlend::Additive => {
+                    MixBlend::Add => {
                         bp.shear_x += shx * a;
                         bp.shear_y += shy * a;
                     }
@@ -499,7 +499,7 @@ impl AnimationClip {
                 let cur = pose.blendshape_weights.get(&key).copied().unwrap_or(0.0);
                 let next = match blend {
                     MixBlend::Replace => lerp_f32(cur, val, a),
-                    MixBlend::Additive => cur + val * a,
+                    MixBlend::Add => cur + val * a,
                 };
                 pose.blendshape_weights.insert(key, next);
             }
@@ -519,7 +519,7 @@ impl AnimationClip {
                 for (dst, src) in entry.iter_mut().zip(offsets.iter()) {
                     *dst = match blend {
                         MixBlend::Replace => dst.lerp(*src, a),
-                        MixBlend::Additive => *dst + *src * a,
+                        MixBlend::Add => *dst + *src * a,
                     };
                 }
             }
@@ -649,7 +649,14 @@ fn sample_deform(frames: &[DeformKeyframe], t: f32) -> Option<Vec<Vec2>> {
 pub enum MixBlend {
     #[default]
     Replace,
-    Additive,
+    /// True additive pose layering (Spine 4.2 `MixBlend::Add`): layers deltas cleanly on top of lower tracks.
+    Add,
+}
+
+impl MixBlend {
+    /// Alias for [`MixBlend::Add`].
+    #[allow(non_upper_case_globals)]
+    pub const Additive: Self = Self::Add;
 }
 
 /// Active animation track in the multi-track state machine.
@@ -714,11 +721,26 @@ impl AnimationState {
             existing.prev_clip = Some((existing.clip_index, existing.time));
             existing.clip_index = next_clip_index;
             existing.time = 0.0;
+            existing.last_event_time = -1.0;
             existing.mix_time = 0.0;
             existing.mix_duration = mix_duration.max(0.0);
         } else {
             self.set_track(TrackEntry::new(track_index, next_clip_index));
         }
+    }
+
+    /// Set a named animation on `track_index` with smooth cross-fade blending over `mix_duration` seconds.
+    /// Returns the resolved clip index, or `None` if `clip_name` is not found in `clips`.
+    pub fn set_animation_with_mix(
+        &mut self,
+        track_index: usize,
+        clips: &[AnimationClip],
+        clip_name: &str,
+        mix_duration: f32,
+    ) -> Option<usize> {
+        let next_idx = clips.iter().position(|c| c.name == clip_name)?;
+        self.crossfade(track_index, next_idx, mix_duration);
+        Some(next_idx)
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -777,28 +799,62 @@ impl AnimationState {
                 && let Some(prev_clip) = clips.get(prev_idx)
             {
                 let mix_f = (tr.mix_time / tr.mix_duration).clamp(0.0, 1.0);
-                prev_clip.apply(
-                    skel,
-                    pose,
-                    constraints.as_deref_mut(),
-                    ApplyParams {
-                        time: prev_t,
-                        alpha: tr.alpha,
-                        blend: tr.mix_blend,
-                        bone_mask: mask,
-                    },
-                );
-                clip.apply(
-                    skel,
-                    pose,
-                    constraints.as_deref_mut(),
-                    ApplyParams {
-                        time: tr.time,
-                        alpha: tr.alpha * mix_f,
-                        blend: tr.mix_blend,
-                        bone_mask: mask,
-                    },
-                );
+                match tr.mix_blend {
+                    MixBlend::Add => {
+                        // True normalized additive cross-fade: fade out outgoing delta, fade in incoming delta.
+                        prev_clip.apply(
+                            skel,
+                            pose,
+                            constraints.as_deref_mut(),
+                            ApplyParams {
+                                time: prev_t,
+                                alpha: tr.alpha * (1.0 - mix_f),
+                                blend: MixBlend::Add,
+                                bone_mask: mask,
+                            },
+                        );
+                        clip.apply(
+                            skel,
+                            pose,
+                            constraints.as_deref_mut(),
+                            ApplyParams {
+                                time: tr.time,
+                                alpha: tr.alpha * mix_f,
+                                blend: MixBlend::Add,
+                                bone_mask: mask,
+                            },
+                        );
+                    }
+                    MixBlend::Replace => {
+                        // Full pop-free pose-level cross-fade: shortest-arc rotation, linear TRS/shear,
+                        // slot color/two-color, blendshapes, and FFD vertex offsets!
+                        let mut pose_from = pose.clone();
+                        let mut pose_to = pose.clone();
+                        prev_clip.apply(
+                            skel,
+                            &mut pose_from,
+                            constraints.as_deref_mut(),
+                            ApplyParams {
+                                time: prev_t,
+                                alpha: tr.alpha,
+                                blend: MixBlend::Replace,
+                                bone_mask: mask,
+                            },
+                        );
+                        clip.apply(
+                            skel,
+                            &mut pose_to,
+                            constraints.as_deref_mut(),
+                            ApplyParams {
+                                time: tr.time,
+                                alpha: tr.alpha,
+                                blend: MixBlend::Replace,
+                                bone_mask: mask,
+                            },
+                        );
+                        blend_poses_shortest_arc(pose, &pose_from, &pose_to, mix_f);
+                    }
+                }
                 continue;
             }
             clip.apply(
@@ -812,6 +868,88 @@ impl AnimationState {
                     bone_mask: mask,
                 },
             );
+        }
+    }
+}
+
+/// Interpolate `out` smoothly between `from` and `to` at `alpha in [0, 1]`:
+/// shortest-arc bone rotation, linear translation/scale/shear/slot color/two-color/blendshapes/FFD.
+fn blend_poses_shortest_arc(
+    out: &mut SkeletonPose,
+    from: &SkeletonPose,
+    to: &SkeletonPose,
+    alpha: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    for (dst, (b0, b1)) in out
+        .bones
+        .iter_mut()
+        .zip(from.bones.iter().zip(to.bones.iter()))
+    {
+        dst.x = lerp_f32(b0.x, b1.x, a);
+        dst.y = lerp_f32(b0.y, b1.y, a);
+        let d_rot = shortest_angle_delta_deg(b0.rotation, b1.rotation);
+        dst.rotation = wrap_angle_deg(b0.rotation + d_rot * a);
+        dst.scale_x = lerp_f32(b0.scale_x, b1.scale_x, a);
+        dst.scale_y = lerp_f32(b0.scale_y, b1.scale_y, a);
+        dst.shear_x = lerp_f32(b0.shear_x, b1.shear_x, a);
+        dst.shear_y = lerp_f32(b0.shear_y, b1.shear_y, a);
+    }
+
+    for (dst, (s0, s1)) in out
+        .slots
+        .iter_mut()
+        .zip(from.slots.iter().zip(to.slots.iter()))
+    {
+        dst.color = s0.color.lerp(s1.color, a);
+        dst.dark_color = match (s0.dark_color, s1.dark_color) {
+            (Some(d0), Some(d1)) => Some(d0.lerp(d1, a)),
+            (Some(d0), None) => Some(d0.lerp(Color::BLACK, a)),
+            (None, Some(d1)) => Some(Color::BLACK.lerp(d1, a)),
+            (None, None) => None,
+        };
+        dst.attachment = if a < 0.5 {
+            s0.attachment.clone()
+        } else {
+            s1.attachment.clone()
+        };
+    }
+
+    // Blend FFD vertex offset maps across union of active deformed attachments
+    out.ffd_offsets.clear();
+    for (k, v0) in &from.ffd_offsets {
+        if let Some(v1) = to.ffd_offsets.get(k) {
+            let n = v0.len().max(v1.len());
+            let mut blended = Vec::with_capacity(n);
+            for i in 0..n {
+                let p0 = v0.get(i).copied().unwrap_or(Vec2::ZERO);
+                let p1 = v1.get(i).copied().unwrap_or(Vec2::ZERO);
+                blended.push(p0.lerp(p1, a));
+            }
+            out.ffd_offsets.insert(k.clone(), blended);
+        } else {
+            out.ffd_offsets.insert(
+                k.clone(),
+                v0.iter().map(|&p| p * (1.0 - a)).collect(),
+            );
+        }
+    }
+    for (k, v1) in &to.ffd_offsets {
+        if !from.ffd_offsets.contains_key(k) {
+            out.ffd_offsets
+                .insert(k.clone(), v1.iter().map(|&p| p * a).collect());
+        }
+    }
+
+    // Blend blendshape weights across union of keys
+    out.blendshape_weights.clear();
+    for (k, &w0) in &from.blendshape_weights {
+        let w1 = to.blendshape_weights.get(k).copied().unwrap_or(0.0);
+        out.blendshape_weights.insert(k.clone(), lerp_f32(w0, w1, a));
+    }
+    for (k, &w1) in &to.blendshape_weights {
+        if !from.blendshape_weights.contains_key(k) {
+            out.blendshape_weights.insert(k.clone(), w1 * a);
         }
     }
 }
@@ -977,5 +1115,93 @@ mod tests {
         assert!((pose.bones[leg].rotation + 30.0).abs() < 1e-2);
         assert!((pose.bones[chest].y - 24.0).abs() < 1e-2);
         assert!((pose.bones[arm].rotation - 90.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn crossfade_mix_duration_shortest_arc_and_additive_track_layering() {
+        use crate::skeleton::{BoneData, SlotData};
+
+        let mut skel = SkeletonData::new("xfade_rig");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let torso = skel.add_bone(BoneData::new("torso", Some(root)).with_pos(0.0, 20.0));
+        let arm = skel.add_bone(BoneData::new("arm", Some(torso)).with_length(30.0));
+        skel.add_slot(SlotData::new("body", torso));
+        skel.compute_bind_poses();
+
+        // Clip 0 ("walk"): arm rotated to +170 deg, torso color red, FFD offset (+10, 0)
+        let mut walk = AnimationClip::new("walk", 1.0, true);
+        walk.add_rotate(arm, vec![ScalarKeyframe::new(0.0, 170.0, Curve::Linear)]);
+        walk.add_translate(torso, vec![Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear)]);
+        walk.slot_color.push(SlotColorTimeline {
+            slot_index: 0,
+            frames: vec![ColorKeyframe {
+                time: 0.0,
+                color: Color::new(1.0, 0.0, 0.0, 1.0),
+                curve: Curve::Linear,
+            }],
+        });
+        walk.deforms.push(DeformTimeline {
+            slot_name: "body".into(),
+            attachment_name: "body".into(),
+            frames: vec![DeformKeyframe {
+                time: 0.0,
+                offsets: vec![Vec2::new(10.0, 0.0)],
+                curve: Curve::Linear,
+            }],
+        });
+
+        // Clip 1 ("slash"): arm rotated to -170 deg (20 deg across +-180 seam!), color blue, FFD (0, +20)
+        let mut slash = AnimationClip::new("slash", 1.0, true);
+        slash.add_rotate(arm, vec![ScalarKeyframe::new(0.0, -170.0, Curve::Linear)]);
+        slash.slot_color.push(SlotColorTimeline {
+            slot_index: 0,
+            frames: vec![ColorKeyframe {
+                time: 0.0,
+                color: Color::new(0.0, 0.0, 1.0, 1.0),
+                curve: Curve::Linear,
+            }],
+        });
+        slash.deforms.push(DeformTimeline {
+            slot_name: "body".into(),
+            attachment_name: "body".into(),
+            frames: vec![DeformKeyframe {
+                time: 0.0,
+                offsets: vec![Vec2::new(0.0, 20.0)],
+                curve: Curve::Linear,
+            }],
+        });
+
+        // Clip 2 ("breathe"): additive torso lift +6 px on track 1
+        let mut breathe = AnimationClip::new("breathe", 1.0, true);
+        breathe.add_translate(torso, vec![Vec2Keyframe::new(0.0, 0.0, 6.0, Curve::Linear)]);
+
+        let clips = vec![walk, slash, breathe];
+        let mut state = AnimationState::default();
+        state.set_track(TrackEntry::new(0, 0));
+        let mut tr_add = TrackEntry::new(1, 2);
+        tr_add.mix_blend = MixBlend::Add;
+        state.set_track(tr_add);
+
+        // Start cross-fade on track 0 from "walk" -> "slash" over 0.4s
+        assert_eq!(state.set_animation_with_mix(0, &clips, "slash", 0.4), Some(1));
+        state.update(0.2); // exact midpoint: mix_f == 0.5
+
+        let mut pose = SkeletonPose::from_data(&skel);
+        state.apply(&skel, &clips, &mut pose, None);
+
+        // Shortest-arc midpoint between +170 and -170 is +-180 (NOT 0!)
+        assert!(
+            (pose.bones[arm].rotation.abs() - 180.0).abs() < 1e-2,
+            "expected shortest-arc +-180 deg, got {}",
+            pose.bones[arm].rotation
+        );
+        // Additive breathing track layers +6 on top of torso setup y=20 -> y=26
+        assert!((pose.bones[torso].y - 26.0).abs() < 1e-3);
+        // Slot color midpoint between red and blue -> (0.5, 0.0, 0.5, 1.0)
+        assert!((pose.slots[0].color.r - 0.5).abs() < 1e-3);
+        assert!((pose.slots[0].color.b - 0.5).abs() < 1e-3);
+        // FFD vertex midpoint between (10, 0) and (0, 20) -> (5, 10)
+        let ffd = &pose.ffd_offsets[&("body".to_string(), "body".to_string())];
+        assert!(ffd[0].distance(Vec2::new(5.0, 10.0)) < 1e-3);
     }
 }

@@ -44,12 +44,13 @@ impl PsdBlendMode {
         }
     }
 
-    /// Map PSD blend mode onto Spine 4.2 slot `BlendMode`.
+    /// Map PSD blend mode onto slot `BlendMode`.
     pub fn to_spine_blend(self) -> BlendMode {
         match self {
-            Self::Normal | Self::Overlay => BlendMode::Normal,
+            Self::Normal => BlendMode::Normal,
             Self::Multiply => BlendMode::Multiply,
             Self::Screen => BlendMode::Screen,
+            Self::Overlay => BlendMode::Overlay,
             Self::Additive => BlendMode::Additive,
         }
     }

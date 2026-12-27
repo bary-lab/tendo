@@ -37,7 +37,7 @@ impl InheritMode {
     }
 }
 
-/// Slot blending mode matching Spine 4.2.
+/// Slot blending mode matching Spine 4.2 + Photoshop `Overlay`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlendMode {
     #[default]
@@ -45,6 +45,7 @@ pub enum BlendMode {
     Additive,
     Multiply,
     Screen,
+    Overlay,
 }
 
 impl BlendMode {
@@ -54,6 +55,7 @@ impl BlendMode {
             Self::Additive => "additive",
             Self::Multiply => "multiply",
             Self::Screen => "screen",
+            Self::Overlay => "overlay",
         }
     }
 
@@ -62,6 +64,7 @@ impl BlendMode {
             "additive" | "add" => Self::Additive,
             "multiply" | "mul" => Self::Multiply,
             "screen" => Self::Screen,
+            "overlay" => Self::Overlay,
             _ => Self::Normal,
         }
     }

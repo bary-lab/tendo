@@ -291,3 +291,22 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
 - **Verified Footprint & Tests**:
   - `release-lite`: **703 KB** (`719,392 B`, `<= 750 KB`), `release` (full): **850 KB** (`870,784 B`, `<= 980 KB`).
   - **56/56 full tests** (45 unit + 3 E2E integration + 8 stress) & **43/43 lite tests**, 0 clippy warnings across `full` & `lite`.
+
+## v4.2.0 — Multi-Track Pose Cross-Fading, Native Spine 4.2 Physics, 5-Mode SIMD Blend Compositor, Zero-DSL `auto-rig` & Tri-Platform Release CI
+- **Multi-Track Animation Cross-Fading & Additive Pose Layering (`src/animation.rs`)**:
+  - Added `AnimationState::set_animation_with_mix(track, clips, name, mix_duration)` with true pose-level cross-fade interpolation (`blend_poses_shortest_arc`): shortest-arc bone rotation across the `±180°` seam, linear translation/scale/shear/slot color/two-color/blendshape/FFD vertex interpolation, and pop-free transition even when outgoing & incoming clips touch disjoint channels.
+  - Promoted `MixBlend::Add` (with `MixBlend::Additive` alias) with normalized additive cross-fading (`(1 - mix_f)` out + `mix_f` in) so breathing/flinch/lip-sync tracks cleanly layer atop locomotion/combat cycles.
+- **Native Spine 4.2 `PhysicsConstraintData` Bidirectional JSON & `.skel` (`src/physics.rs`, `src/constraints.rs`, `src/spine_io.rs`, `src/spine_skel.rs`)**:
+  - Implemented `PhysicsConstraintData` covering all 14 official Spine 4.2 parameters (`x`, `y`, `rotate`, `scaleX`, `shearX`, `limit`, `step`, `inertia`, `strength`, `damping`, `massInverse`, `wind`, `gravity`, `mix`) with lossless bidirectional JSON and binary `.skel` round-trip tests.
+- **Full 5-Mode Premultiplied Alpha SIMD Compositor (`src/skeleton.rs`, `src/psd.rs`, `src/renderer.rs`)**:
+  - Added `BlendMode::Overlay` (including PSD `Overlay -> BlendMode::Overlay` and `.skel` wire mapping).
+  - Implemented exact W3C premultiplied alpha 4-lane SIMD kernels across ARM64 NEON, x86_64 SSE2, and portable scalar for `Normal`, `Additive`, `Multiply`, `Screen`, and branchless per-channel `Overlay`, verified with analytical color-math tests and `< 1e-5` randomized SIMD/scalar parity tests.
+- **Zero-DSL `tendo auto-rig` (`src/autorig.rs`, `src/main.rs`, `src/mcp.rs`)**:
+  - Added `infer_auto_rig` / `infer_auto_rig_from_path`, CLI `tendo auto-rig <layers_dir_or_psd> --out <rig.tendo>`, and MCP `tendo_compile_dsl` `auto_rig: true` support: analyzes layer bounds, alpha centroids, overlap adjacency, and semantic names to synthesize a hierarchical skeleton, CDT slots (preserving PSD blend modes), `hair`/`cape`/`ribbon`/`tail` 2-bone physics chains, and a looping breathing `idle` clip.
+  - Verified E2E on both PNG folder and layered PSD inputs (`auto_rig_end_to_end_on_png_folder_psd_and_mcp`).
+- **Tri-Platform CI & Automated Release Binaries (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - Added `windows-latest` to CI matrix (and fixed Windows JSON path escaping in `tests/integration.rs`).
+  - Added `.github/workflows/release.yml` building `tendo` & `tendo-lite` for `macos-arm64`, `linux-x86_64`, and `windows-x86_64` with `SHA256SUMS.txt` on `v*` tag pushes.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **719 KB** (`736,064 B`, `<= 780 KB`), `release` (full): **899 KB** (`920,480 B`, `<= 990 KB`).
+  - **62/62 full tests** (50 unit + 4 E2E integration + 8 stress) & **48/48 lite tests**, `wasm32` scalar check clean, 0 clippy warnings across `full` & `lite`.

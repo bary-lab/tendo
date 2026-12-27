@@ -2,6 +2,7 @@
 //! Transform Constraints, and Cubic-Bezier Path Constraints (Spine 4.2 compatible).
 
 use crate::math::{DEG_TO_RAD, PI, RAD_TO_DEG, Vec2, shortest_angle_delta_deg, wrap_angle_deg};
+use crate::physics::PhysicsConstraintData;
 use crate::skeleton::{Attachment, PathAttachment, SkeletonData, SkeletonPose};
 
 /// Spine 4.2 compatible 1-bone or 2-bone analytic IK constraint.
@@ -725,13 +726,15 @@ pub fn apply_path_constraint(
     }
 }
 
-/// Ordered collection of kinematic constraints belonging to a rig.
+/// Ordered collection of kinematic & native Spine 4.2 physics constraints belonging to a rig.
 #[derive(Debug, Clone, Default)]
 pub struct ConstraintRig {
     pub ik: Vec<IkConstraintData>,
     pub fabrik: Vec<FabrikConstraintData>,
     pub transform: Vec<TransformConstraintData>,
     pub path: Vec<PathConstraintData>,
+    /// Native Spine 4.2 `PhysicsConstraintData` definitions (all 14 Spine 4.2 fields).
+    pub physics: Vec<PhysicsConstraintData>,
 }
 
 impl ConstraintRig {

@@ -249,28 +249,63 @@ pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
         root_entries.push(("path".into(), JsonValue::Array(pcs)));
     }
 
-    // Physics Constraints (Spine 4.2 native schema)
-    if !rig.physics_chains.is_empty() {
-        let mut phys_arr = Vec::new();
-        let mut ord = 200i64;
-        for chain in &rig.physics_chains {
-            for (seg_i, &bi) in chain.bones.iter().enumerate() {
-                phys_arr.push(JsonValue::obj(vec![
-                    ("name", JsonValue::String(format!("{}_{seg_i}", chain.name))),
-                    ("order", JsonValue::int(ord)),
-                    ("bone", JsonValue::String(skel.bones[bi].name.clone())),
-                    ("inertia", JsonValue::num(chain.inertia)),
-                    ("strength", JsonValue::num(chain.stiffness)),
-                    ("damping", JsonValue::num(chain.damping)),
-                    ("mass", JsonValue::num(chain.mass)),
-                    ("wind", JsonValue::num(chain.wind_x / 100.0)),
-                    ("gravity", JsonValue::num(chain.gravity / 220.0)),
-                    ("mix", JsonValue::num(chain.mix)),
-                    ("rotate", JsonValue::num(1.0)),
-                ]));
-                ord += 1;
+    // Physics Constraints (Spine 4.2 native schema with all 14 official fields)
+    let mut phys_records: Vec<crate::physics::PhysicsConstraintData> = rig.constraints.physics.clone();
+    let mut ord = phys_records
+        .iter()
+        .map(|p| p.order + 1)
+        .max()
+        .unwrap_or(200);
+    for chain in &rig.physics_chains {
+        for (seg_i, &bi) in chain.bones.iter().enumerate() {
+            if rig.constraints.physics.iter().any(|p| p.bone_index == bi) {
+                continue;
             }
+            let mut pc = crate::physics::PhysicsConstraintData::new(
+                format!("{}_{seg_i}", chain.name),
+                bi,
+            );
+            pc.order = ord;
+            pc.inertia = chain.inertia;
+            pc.strength = chain.stiffness;
+            pc.damping = chain.damping;
+            pc.mass_inverse = 1.0 / chain.mass.max(1e-4);
+            pc.wind = chain.wind_x / 100.0;
+            pc.gravity = chain.gravity / 220.0;
+            pc.mix = chain.mix;
+            phys_records.push(pc);
+            ord += 1;
         }
+    }
+    if !phys_records.is_empty() {
+        let phys_arr: Vec<JsonValue> = phys_records
+            .iter()
+            .filter(|p| p.bone_index < skel.bones.len())
+            .map(|p| {
+                JsonValue::obj(vec![
+                    ("name", JsonValue::String(p.name.clone())),
+                    ("order", JsonValue::int(p.order as i64)),
+                    (
+                        "bone",
+                        JsonValue::String(skel.bones[p.bone_index].name.clone()),
+                    ),
+                    ("x", JsonValue::num(p.x)),
+                    ("y", JsonValue::num(p.y)),
+                    ("rotate", JsonValue::num(p.rotate)),
+                    ("scaleX", JsonValue::num(p.scale_x)),
+                    ("shearX", JsonValue::num(p.shear_x)),
+                    ("limit", JsonValue::num(p.limit)),
+                    ("step", JsonValue::num(p.step)),
+                    ("inertia", JsonValue::num(p.inertia)),
+                    ("strength", JsonValue::num(p.strength)),
+                    ("damping", JsonValue::num(p.damping)),
+                    ("massInverse", JsonValue::num(p.mass_inverse)),
+                    ("wind", JsonValue::num(p.wind)),
+                    ("gravity", JsonValue::num(p.gravity)),
+                    ("mix", JsonValue::num(p.mix)),
+                ])
+            })
+            .collect();
         root_entries.push(("physics".into(), JsonValue::Array(phys_arr)));
     }
 
@@ -1058,7 +1093,7 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
         ConstraintRig, FabrikConstraintData, IkConstraintData, PathConstraintData,
         TransformConstraintData,
     };
-    use crate::physics::{PhysicsChainData, PhysicsSolver};
+    use crate::physics::PhysicsConstraintData;
     use crate::skeleton::{
         BoneData, BoneWeight, ClippingAttachment, PathAttachment, RegionAttachment, SkinningMode,
         SlotData,
@@ -1466,7 +1501,7 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
         }
     }
 
-    // 5. Physics Constraints (group consecutive bone physics by base prefix or 1-bone chain)
+    // 5. Native Spine 4.2 Physics Constraints (all 14 parameters preserved losslessly + runtime chains)
     let mut physics_chains = Vec::new();
     if let Some(phys_arr) = root.get("physics").and_then(|v| v.as_array()) {
         for p in phys_arr {
@@ -1474,17 +1509,30 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
             let Some(bidx) = p.get("bone").and_then(|v| v.as_str()).and_then(|n| skel.find_bone(n)) else {
                 continue;
             };
-            let mut ch = PhysicsChainData::new(pname, vec![bidx]);
-            ch.solver = PhysicsSolver::Verlet;
-            ch.order = p.get("order").and_then(|v| v.as_i64()).unwrap_or(200) as i32;
-            ch.inertia = p.get("inertia").and_then(|v| v.as_f64()).unwrap_or(0.85) as f32;
-            ch.stiffness = p.get("strength").and_then(|v| v.as_f64()).unwrap_or(12.0) as f32;
-            ch.damping = p.get("damping").and_then(|v| v.as_f64()).unwrap_or(0.15) as f32;
-            ch.mass = p.get("mass").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            ch.wind_x = p.get("wind").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32 * 100.0;
-            ch.gravity = p.get("gravity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32 * 220.0;
-            ch.mix = p.get("mix").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            physics_chains.push(ch);
+            let mut pc = PhysicsConstraintData::new(pname, bidx);
+            pc.order = p.get("order").and_then(|v| v.as_i64()).unwrap_or(200) as i32;
+            pc.x = p.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            pc.y = p.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            pc.rotate = p.get("rotate").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            pc.scale_x = p.get("scaleX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            pc.shear_x = p.get("shearX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            pc.limit = p.get("limit").and_then(|v| v.as_f64()).unwrap_or(5000.0) as f32;
+            pc.step = p.get("step").and_then(|v| v.as_f64()).unwrap_or(1.0 / 60.0) as f32;
+            pc.inertia = p.get("inertia").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+            pc.strength = p.get("strength").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32;
+            pc.damping = p.get("damping").and_then(|v| v.as_f64()).unwrap_or(0.85) as f32;
+            pc.mass_inverse = if let Some(mi) = p.get("massInverse").and_then(|v| v.as_f64()) {
+                mi as f32
+            } else if let Some(m) = p.get("mass").and_then(|v| v.as_f64()) {
+                1.0 / (m as f32).max(1e-4)
+            } else {
+                1.0
+            };
+            pc.wind = p.get("wind").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            pc.gravity = p.get("gravity").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            pc.mix = p.get("mix").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            physics_chains.push(pc.to_chain());
+            constraints.physics.push(pc);
         }
     }
 
@@ -2063,5 +2111,74 @@ mod tests {
         st.update_with_events(&rt.animations, 0.6, &mut fired); // wraps 0.5 -> 1.1 (0.1)
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].string_value, "start");
+    }
+
+    #[test]
+    fn spine_4_2_native_physics_constraint_14_fields_json_roundtrip() {
+        use crate::constraints::ConstraintRig;
+        use crate::physics::PhysicsConstraintData;
+
+        let mut skel = SkeletonData::new("phys_json");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let hair = skel.add_bone(BoneData::new("hair_tip", Some(root)).with_length(40.0));
+        skel.compute_bind_poses();
+
+        let mut pc = PhysicsConstraintData::new("hair_native_phys", hair);
+        pc.order = 7;
+        pc.x = 0.25;
+        pc.y = 0.5;
+        pc.rotate = 0.9;
+        pc.scale_x = 0.15;
+        pc.shear_x = 0.1;
+        pc.limit = 3200.0;
+        pc.step = 1.0 / 120.0;
+        pc.inertia = 0.72;
+        pc.strength = 85.0;
+        pc.damping = 0.65;
+        pc.mass_inverse = 0.5;
+        pc.wind = -1.25;
+        pc.gravity = 1.75;
+        pc.mix = 0.88;
+
+        let mut constraints = ConstraintRig::default();
+        constraints.physics.push(pc.clone());
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let json_str = export_spine_json_value(&rig).to_json_string(true);
+        validate_spine_json(&json_str).expect("valid Spine 4.2 JSON with native physics");
+        assert!(json_str.contains("\"massInverse\""));
+        assert!(json_str.contains("\"scaleX\""));
+        assert!(json_str.contains("\"shearX\""));
+
+        let rt = import_spine_json(&json_str, "phys_json_rt").expect("import native physics json");
+        assert_eq!(rt.constraints.physics.len(), 1);
+        let got = &rt.constraints.physics[0];
+        assert_eq!(got.name, pc.name);
+        assert_eq!(got.order, pc.order);
+        assert_eq!(got.bone_index, pc.bone_index);
+        for (label, a, b) in [
+            ("x", got.x, pc.x),
+            ("y", got.y, pc.y),
+            ("rotate", got.rotate, pc.rotate),
+            ("scale_x", got.scale_x, pc.scale_x),
+            ("shear_x", got.shear_x, pc.shear_x),
+            ("limit", got.limit, pc.limit),
+            ("step", got.step, pc.step),
+            ("inertia", got.inertia, pc.inertia),
+            ("strength", got.strength, pc.strength),
+            ("damping", got.damping, pc.damping),
+            ("mass_inverse", got.mass_inverse, pc.mass_inverse),
+            ("wind", got.wind, pc.wind),
+            ("gravity", got.gravity, pc.gravity),
+            ("mix", got.mix, pc.mix),
+        ] {
+            assert!((a - b).abs() < 1e-4, "physics JSON field '{label}' drifted: {a} vs {b}");
+        }
     }
 }

@@ -13,6 +13,7 @@ use std::path::Path;
 
 use crate::animation::{AnimationState, RigAsset, TrackEntry};
 use crate::atlas::TextureAtlas;
+use crate::autorig::infer_auto_rig_from_path;
 use crate::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use crate::eval::{evaluate_and_autofix, evaluate_rig};
 use crate::export::{
@@ -138,12 +139,24 @@ impl McpServer {
 
     fn tool_compile_dsl(&mut self, args: Option<&JsonValue>) -> Result<JsonValue, String> {
         let args = args.ok_or("missing arguments")?;
+        let use_auto_rig = args
+            .get("auto_rig")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let dsl_src = if let Some(inline) = args.get("dsl").and_then(|v| v.as_str()) {
             inline.to_string()
         } else if let Some(path) = args.get("dsl_path").and_then(|v| v.as_str()) {
             std::fs::read_to_string(path).map_err(|e| format!("read dsl_path: {e}"))?
+        } else if use_auto_rig || args.get("source_path").and_then(|v| v.as_str()).is_some() {
+            let src = args
+                .get("source_path")
+                .and_then(|v| v.as_str())
+                .ok_or("auto_rig requires 'source_path' (PNG folder or .psd file)")?;
+            let rig_name = args.get("rig_id").and_then(|v| v.as_str());
+            let rep = infer_auto_rig_from_path(Path::new(src), None, rig_name, 60.0)?;
+            rep.dsl
         } else {
-            return Err("provide either 'dsl' or 'dsl_path'".into());
+            return Err("provide 'dsl', 'dsl_path', or 'source_path' with auto_rig=true".into());
         };
 
         let spec = parse_dsl(&dsl_src)?;
@@ -550,12 +563,13 @@ fn slim_5_tool_schemas() -> JsonValue {
     JsonValue::Array(vec![
         tool_schema(
             "tendo_compile_dsl",
-            "Compile a declarative .tendo DSL rig with a layered PNG folder or .psd source into packed atlas, CDT meshes, and geodesic skinning.",
+            "Compile a declarative .tendo DSL rig (or auto-infer one when auto_rig=true / dsl omitted) with a layered PNG folder or .psd source.",
             vec![
                 ("rig_id", "Session identifier for the compiled rig"),
-                ("dsl", "Inline .tendo DSL source text"),
-                ("dsl_path", "Path to a .tendo DSL file on disk"),
+                ("dsl", "Inline .tendo DSL source text (optional if auto_rig=true)"),
+                ("dsl_path", "Path to a .tendo DSL file on disk (optional if auto_rig=true)"),
                 ("source_path", "Path to PNG layers directory or .psd file"),
+                ("auto_rig", "Boolean: automatically infer skeleton, physics & idle animation from layers"),
             ],
             &[],
         ),

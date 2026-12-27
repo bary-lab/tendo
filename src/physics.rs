@@ -34,6 +34,72 @@ impl CollisionCapsule {
     }
 }
 
+/// Native Spine 4.2 `PhysicsConstraintData` with all 14 official parameters for lossless
+/// bidirectional JSON and binary `.skel` interoperability.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhysicsConstraintData {
+    pub name: String,
+    pub order: i32,
+    pub bone_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub rotate: f32,
+    pub scale_x: f32,
+    pub shear_x: f32,
+    pub limit: f32,
+    pub step: f32,
+    pub inertia: f32,
+    pub strength: f32,
+    pub damping: f32,
+    pub mass_inverse: f32,
+    pub wind: f32,
+    pub gravity: f32,
+    pub mix: f32,
+}
+
+impl PhysicsConstraintData {
+    pub fn new(name: impl Into<String>, bone_index: usize) -> Self {
+        Self {
+            name: name.into(),
+            order: 200,
+            bone_index,
+            x: 0.0,
+            y: 0.0,
+            rotate: 1.0,
+            scale_x: 0.0,
+            shear_x: 0.0,
+            limit: 5000.0,
+            step: 1.0 / 60.0,
+            inertia: 0.5,
+            strength: 100.0,
+            damping: 0.85,
+            mass_inverse: 1.0,
+            wind: 0.0,
+            gravity: 0.0,
+            mix: 1.0,
+        }
+    }
+
+    /// Convert a `PhysicsConstraintData` into an executable single-bone Verlet/Spring `PhysicsChainData`.
+    pub fn to_chain(&self) -> PhysicsChainData {
+        let mut ch = PhysicsChainData::new(&self.name, vec![self.bone_index]);
+        ch.solver = PhysicsSolver::Verlet;
+        ch.order = self.order;
+        ch.inertia = self.inertia;
+        ch.stiffness = self.strength;
+        ch.damping = self.damping;
+        ch.mass = if self.mass_inverse.abs() > 1e-6 {
+            1.0 / self.mass_inverse
+        } else {
+            1.0
+        };
+        ch.wind_x = self.wind * 100.0;
+        ch.gravity = self.gravity * 220.0;
+        ch.mix = self.mix;
+        ch
+    }
+}
+
 /// Secondary physics chain attached to an ordered chain of bones (root-most to tip-most).
 #[derive(Debug, Clone)]
 pub struct PhysicsChainData {

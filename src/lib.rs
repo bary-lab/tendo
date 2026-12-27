@@ -4,6 +4,7 @@
 
 pub mod animation;
 pub mod atlas;
+pub mod autorig;
 pub mod constraints;
 pub mod dsl;
 pub mod eval;

@@ -1,0 +1,64 @@
+name: Tendo Release Binaries
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macos-arm64
+            ext: ""
+          - os: ubuntu-latest
+            label: linux-x86_64
+            ext: ""
+          - os: windows-latest
+            label: windows-x86_64
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tendo & tendo-lite
+        shell: bash
+        run: |
+          cargo build --profile release-lite --no-default-features --features lite
+          cargo build --release
+          mkdir -p dist
+          TAG="${GITHUB_REF_NAME}"
+          cp "target/release/tendo${{ matrix.ext }}" "dist/tendo-${TAG}-${{ matrix.label }}${{ matrix.ext }}"
+          cp "target/release-lite/tendo${{ matrix.ext }}" "dist/tendo-lite-${TAG}-${{ matrix.label }}${{ matrix.ext }}"
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.label }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum tendo-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

@@ -175,6 +175,230 @@ fn blend_normal_simd(dst: &mut [f32; 4], src: [f32; 4]) {
 
 #[inline(always)]
 #[allow(dead_code)]
+fn blend_additive_scalar(dst: &mut [f32; 4], src: [f32; 4]) {
+    let sa = src[3].clamp(0.0, 1.0);
+    let da = dst[3].clamp(0.0, 1.0);
+    dst[0] = (dst[0] + src[0]).clamp(0.0, 1.0);
+    dst[1] = (dst[1] + src[1]).clamp(0.0, 1.0);
+    dst[2] = (dst[2] + src[2]).clamp(0.0, 1.0);
+    dst[3] = (da + sa * (1.0 - da)).clamp(0.0, 1.0);
+}
+
+#[inline(always)]
+fn blend_additive_simd(dst: &mut [f32; 4], src: [f32; 4]) {
+    let sa = src[3].clamp(0.0, 1.0);
+    let da = dst[3].clamp(0.0, 1.0);
+    let out_a = (da + sa * (1.0 - da)).clamp(0.0, 1.0);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmaxq_f32, vminq_f32, vst1q_f32};
+        let sum = vaddq_f32(vld1q_f32(dst.as_ptr()), vld1q_f32(src.as_ptr()));
+        let clamped = vminq_f32(vmaxq_f32(sum, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+        vst1q_f32(dst.as_mut_ptr(), clamped);
+        dst[3] = out_a;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_set1_ps, _mm_storeu_ps};
+        let sum = _mm_add_ps(_mm_loadu_ps(dst.as_ptr()), _mm_loadu_ps(src.as_ptr()));
+        let clamped = _mm_min_ps(_mm_max_ps(sum, _mm_set1_ps(0.0)), _mm_set1_ps(1.0));
+        _mm_storeu_ps(dst.as_mut_ptr(), clamped);
+        dst[3] = out_a;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = out_a;
+        blend_additive_scalar(dst, src);
+    }
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+fn blend_multiply_scalar(dst: &mut [f32; 4], src: [f32; 4]) {
+    let sa = src[3].clamp(0.0, 1.0);
+    let da = dst[3].clamp(0.0, 1.0);
+    let inv_sa = 1.0 - sa;
+    let inv_da = 1.0 - da;
+    dst[0] = (src[0] * dst[0] + src[0] * inv_da + dst[0] * inv_sa).clamp(0.0, 1.0);
+    dst[1] = (src[1] * dst[1] + src[1] * inv_da + dst[1] * inv_sa).clamp(0.0, 1.0);
+    dst[2] = (src[2] * dst[2] + src[2] * inv_da + dst[2] * inv_sa).clamp(0.0, 1.0);
+    dst[3] = (sa + da * inv_sa).clamp(0.0, 1.0);
+}
+
+/// Premultiplied W3C Multiply in 4 lanes: `src * dst + src * (1 - da) + dst * (1 - sa)`.
+/// Note: for lane 3, `sa*da + sa*(1-da) + da*(1-sa) == sa + da*(1-sa)` identically!
+#[inline(always)]
+fn blend_multiply_simd(dst: &mut [f32; 4], src: [f32; 4]) {
+    let inv_sa = 1.0 - src[3].clamp(0.0, 1.0);
+    let inv_da = 1.0 - dst[3].clamp(0.0, 1.0);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{
+            vdupq_n_f32, vfmaq_n_f32, vld1q_f32, vmaxq_f32, vminq_f32, vmulq_f32, vst1q_f32,
+        };
+        let s = vld1q_f32(src.as_ptr());
+        let d = vld1q_f32(dst.as_ptr());
+        let mut acc = vmulq_f32(s, d);
+        acc = vfmaq_n_f32(acc, s, inv_da);
+        acc = vfmaq_n_f32(acc, d, inv_sa);
+        let clamped = vminq_f32(vmaxq_f32(acc, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+        vst1q_f32(dst.as_mut_ptr(), clamped);
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_add_ps, _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
+        };
+        let s = _mm_loadu_ps(src.as_ptr());
+        let d = _mm_loadu_ps(dst.as_ptr());
+        let prod = _mm_mul_ps(s, d);
+        let t1 = _mm_mul_ps(s, _mm_set1_ps(inv_da));
+        let t2 = _mm_mul_ps(d, _mm_set1_ps(inv_sa));
+        let acc = _mm_add_ps(_mm_add_ps(prod, t1), t2);
+        let clamped = _mm_min_ps(_mm_max_ps(acc, _mm_set1_ps(0.0)), _mm_set1_ps(1.0));
+        _mm_storeu_ps(dst.as_mut_ptr(), clamped);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = (inv_sa, inv_da);
+        blend_multiply_scalar(dst, src);
+    }
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+fn blend_screen_scalar(dst: &mut [f32; 4], src: [f32; 4]) {
+    dst[0] = (src[0] + dst[0] - src[0] * dst[0]).clamp(0.0, 1.0);
+    dst[1] = (src[1] + dst[1] - src[1] * dst[1]).clamp(0.0, 1.0);
+    dst[2] = (src[2] + dst[2] - src[2] * dst[2]).clamp(0.0, 1.0);
+    dst[3] = (src[3] + dst[3] - src[3] * dst[3]).clamp(0.0, 1.0);
+}
+
+/// Premultiplied W3C Screen in 4 lanes: `clamp(src + dst - src * dst, 0, 1)`.
+/// Identical across RGB and Alpha lanes!
+#[inline(always)]
+fn blend_screen_simd(dst: &mut [f32; 4], src: [f32; 4]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{
+            vaddq_f32, vdupq_n_f32, vld1q_f32, vmaxq_f32, vminq_f32, vmulq_f32, vst1q_f32,
+            vsubq_f32,
+        };
+        let s = vld1q_f32(src.as_ptr());
+        let d = vld1q_f32(dst.as_ptr());
+        let res = vsubq_f32(vaddq_f32(s, d), vmulq_f32(s, d));
+        let clamped = vminq_f32(vmaxq_f32(res, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+        vst1q_f32(dst.as_mut_ptr(), clamped);
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_add_ps, _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_mul_ps, _mm_set1_ps,
+            _mm_storeu_ps, _mm_sub_ps,
+        };
+        let s = _mm_loadu_ps(src.as_ptr());
+        let d = _mm_loadu_ps(dst.as_ptr());
+        let res = _mm_sub_ps(_mm_add_ps(s, d), _mm_mul_ps(s, d));
+        let clamped = _mm_min_ps(_mm_max_ps(res, _mm_set1_ps(0.0)), _mm_set1_ps(1.0));
+        _mm_storeu_ps(dst.as_mut_ptr(), clamped);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        blend_screen_scalar(dst, src);
+    }
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+fn blend_overlay_scalar(dst: &mut [f32; 4], src: [f32; 4]) {
+    let sa = src[3].clamp(0.0, 1.0);
+    let da = dst[3].clamp(0.0, 1.0);
+    let inv_sa = 1.0 - sa;
+    let inv_da = 1.0 - da;
+    let sada = sa * da;
+    for i in 0..3 {
+        let sc = src[i];
+        let dc = dst[i];
+        let v = if 2.0 * dc <= da {
+            2.0 * sc * dc + sc * inv_da + dc * inv_sa
+        } else {
+            sc * (1.0 + da) + dc * (1.0 + sa) - sada - 2.0 * sc * dc
+        };
+        dst[i] = v.clamp(0.0, 1.0);
+    }
+    dst[3] = (sa + da * inv_sa).clamp(0.0, 1.0);
+}
+
+/// Premultiplied W3C Overlay in 4 lanes: branchless SIMD select per channel (`2*dst > da`).
+#[inline(always)]
+fn blend_overlay_simd(dst: &mut [f32; 4], src: [f32; 4]) {
+    let sa = src[3].clamp(0.0, 1.0);
+    let da = dst[3].clamp(0.0, 1.0);
+    let inv_sa = 1.0 - sa;
+    let inv_da = 1.0 - da;
+    let out_a = (sa + da * inv_sa).clamp(0.0, 1.0);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{
+            vaddq_f32, vbslq_f32, vcgtq_f32, vdupq_n_f32, vfmaq_n_f32, vld1q_f32, vmaxq_f32,
+            vminq_f32, vmulq_f32, vmulq_n_f32, vst1q_f32, vsubq_f32,
+        };
+        let s = vld1q_f32(src.as_ptr());
+        let d = vld1q_f32(dst.as_ptr());
+        let two_sd = vmulq_n_f32(vmulq_f32(s, d), 2.0);
+        let dark = vfmaq_n_f32(vfmaq_n_f32(two_sd, s, inv_da), d, inv_sa);
+        let light = vsubq_f32(
+            vsubq_f32(
+                vaddq_f32(vmulq_n_f32(s, 1.0 + da), vmulq_n_f32(d, 1.0 + sa)),
+                vdupq_n_f32(sa * da),
+            ),
+            two_sd,
+        );
+        let mask = vcgtq_f32(vmulq_n_f32(d, 2.0), vdupq_n_f32(da));
+        let sel = vbslq_f32(mask, light, dark);
+        let clamped = vminq_f32(vmaxq_f32(sel, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+        vst1q_f32(dst.as_mut_ptr(), clamped);
+        dst[3] = out_a;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_add_ps, _mm_and_ps, _mm_andnot_ps, _mm_cmpgt_ps, _mm_loadu_ps, _mm_max_ps,
+            _mm_min_ps, _mm_mul_ps, _mm_or_ps, _mm_set1_ps, _mm_storeu_ps, _mm_sub_ps,
+        };
+        let s = _mm_loadu_ps(src.as_ptr());
+        let d = _mm_loadu_ps(dst.as_ptr());
+        let two = _mm_set1_ps(2.0);
+        let two_sd = _mm_mul_ps(two, _mm_mul_ps(s, d));
+        let dark = _mm_add_ps(
+            _mm_add_ps(two_sd, _mm_mul_ps(s, _mm_set1_ps(inv_da))),
+            _mm_mul_ps(d, _mm_set1_ps(inv_sa)),
+        );
+        let light = _mm_sub_ps(
+            _mm_sub_ps(
+                _mm_add_ps(
+                    _mm_mul_ps(s, _mm_set1_ps(1.0 + da)),
+                    _mm_mul_ps(d, _mm_set1_ps(1.0 + sa)),
+                ),
+                _mm_set1_ps(sa * da),
+            ),
+            two_sd,
+        );
+        let mask = _mm_cmpgt_ps(_mm_mul_ps(two, d), _mm_set1_ps(da));
+        let sel = _mm_or_ps(_mm_and_ps(mask, light), _mm_andnot_ps(mask, dark));
+        let clamped = _mm_min_ps(_mm_max_ps(sel, _mm_set1_ps(0.0)), _mm_set1_ps(1.0));
+        _mm_storeu_ps(dst.as_mut_ptr(), clamped);
+        dst[3] = out_a;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = (inv_da, out_a);
+        blend_overlay_scalar(dst, src);
+    }
+}
+
+#[inline(always)]
+#[allow(dead_code)]
 fn avg4_scalar(a: [f32; 4], b: [f32; 4], c: [f32; 4], d: [f32; 4]) -> [f32; 4] {
     [
         (a[0] + b[0] + c[0] + d[0]) * 0.25,
@@ -296,35 +520,11 @@ impl FbPremul {
         }
         let dst = &mut self.px[y * self.w + x];
         match mode {
-            BlendMode::Normal => {
-                blend_normal_simd(dst, src);
-            }
-            BlendMode::Additive => {
-                let sa = src[3].clamp(0.0, 1.0);
-                let da = dst[3].clamp(0.0, 1.0);
-                dst[0] = (dst[0] + src[0]).min(1.0);
-                dst[1] = (dst[1] + src[1]).min(1.0);
-                dst[2] = (dst[2] + src[2]).min(1.0);
-                dst[3] = (da + sa * (1.0 - da)).min(1.0);
-            }
-            BlendMode::Multiply => {
-                let sa = src[3].clamp(0.0, 1.0);
-                let da = dst[3].clamp(0.0, 1.0);
-                let inv_sa = 1.0 - sa;
-                let inv_da = 1.0 - da;
-                dst[0] = src[0] * dst[0] + src[0] * inv_da + dst[0] * inv_sa;
-                dst[1] = src[1] * dst[1] + src[1] * inv_da + dst[1] * inv_sa;
-                dst[2] = src[2] * dst[2] + src[2] * inv_da + dst[2] * inv_sa;
-                dst[3] = sa + da * inv_sa;
-            }
-            BlendMode::Screen => {
-                let sa = src[3].clamp(0.0, 1.0);
-                let da = dst[3].clamp(0.0, 1.0);
-                dst[0] = (src[0] + dst[0] - src[0] * dst[0]).clamp(0.0, 1.0);
-                dst[1] = (src[1] + dst[1] - src[1] * dst[1]).clamp(0.0, 1.0);
-                dst[2] = (src[2] + dst[2] - src[2] * dst[2]).clamp(0.0, 1.0);
-                dst[3] = (sa + da * (1.0 - sa)).clamp(0.0, 1.0);
-            }
+            BlendMode::Normal => blend_normal_simd(dst, src),
+            BlendMode::Additive => blend_additive_simd(dst, src),
+            BlendMode::Multiply => blend_multiply_simd(dst, src),
+            BlendMode::Screen => blend_screen_simd(dst, src),
+            BlendMode::Overlay => blend_overlay_simd(dst, src),
         }
     }
 
@@ -1635,6 +1835,31 @@ mod tests {
                 assert!((dst_simd[i] - dst_ref[i]).abs() < 1e-5, "blend_normal mismatch lane {i}");
             }
 
+            // Premultiplied valid inputs for all 5 blend modes
+            let da = next_f();
+            let sa = next_f();
+            let d_pm = [next_f() * da, next_f() * da, next_f() * da, da];
+            let s_pm = [next_f() * sa, next_f() * sa, next_f() * sa, sa];
+            for (name, f_simd, f_ref) in [
+                ("additive", blend_additive_simd as fn(&mut [f32; 4], [f32; 4]), blend_additive_scalar as fn(&mut [f32; 4], [f32; 4])),
+                ("multiply", blend_multiply_simd, blend_multiply_scalar),
+                ("screen", blend_screen_simd, blend_screen_scalar),
+                ("overlay", blend_overlay_simd, blend_overlay_scalar),
+            ] {
+                let mut o_simd = d_pm;
+                let mut o_ref = d_pm;
+                f_simd(&mut o_simd, s_pm);
+                f_ref(&mut o_ref, s_pm);
+                for i in 0..4 {
+                    assert!(
+                        (o_simd[i] - o_ref[i]).abs() < 1e-5,
+                        "blend_{name} mismatch lane {i}: {} vs {}",
+                        o_simd[i],
+                        o_ref[i]
+                    );
+                }
+            }
+
             let a_simd = avg4_simd(p00, p10, p01, p11);
             let a_ref = avg4_scalar(p00, p10, p01, p11);
             for i in 0..4 {
@@ -1747,5 +1972,31 @@ mod tests {
             px_alt[2] > 220 && px_alt[0] < 60 && px_alt[3] == 255,
             "white texture on named skin should map to light blue tint, got {px_alt:?}"
         );
+    }
+
+    #[test]
+    fn blend_modes_multiply_screen_overlay_additive_exact_math() {
+        // Exact analytical W3C premultiplied color checks on opaque & semi-transparent inputs
+        // 1. Multiply: (0.5, 0.8, 0.25, 1.0) over (0.4, 0.5, 0.8, 1.0) -> (0.2, 0.4, 0.2, 1.0)
+        let mut d = [0.4, 0.5, 0.8, 1.0];
+        blend_multiply_simd(&mut d, [0.5, 0.8, 0.25, 1.0]);
+        assert!((d[0] - 0.2).abs() < 1e-5 && (d[1] - 0.4).abs() < 1e-5 && (d[2] - 0.2).abs() < 1e-5);
+
+        // 2. Screen: (0.5, 0.25, 0.0, 1.0) over (0.5, 0.5, 0.4, 1.0) -> (0.75, 0.625, 0.4, 1.0)
+        let mut d = [0.5, 0.5, 0.4, 1.0];
+        blend_screen_simd(&mut d, [0.5, 0.25, 0.0, 1.0]);
+        assert!((d[0] - 0.75).abs() < 1e-5 && (d[1] - 0.625).abs() < 1e-5 && (d[2] - 0.4).abs() < 1e-5);
+
+        // 3. Overlay: dark backdrop d=0.25 (2*0.25*0.6=0.30) & light backdrop d=0.75 (1-2*0.25*0.4=0.80)
+        let mut d = [0.25, 0.75, 0.5, 1.0];
+        blend_overlay_simd(&mut d, [0.6, 0.6, 0.6, 1.0]);
+        assert!((d[0] - 0.30).abs() < 1e-5, "overlay dark branch: {}", d[0]);
+        assert!((d[1] - 0.80).abs() < 1e-5, "overlay light branch: {}", d[1]);
+        assert!((d[2] - 0.60).abs() < 1e-5, "overlay midpoint: {}", d[2]);
+
+        // 4. Additive: (0.6, 0.5, 0.2, 0.5) over (0.5, 0.3, 0.1, 1.0) -> (1.0, 0.8, 0.3, 1.0)
+        let mut d = [0.5, 0.3, 0.1, 1.0];
+        blend_additive_simd(&mut d, [0.6, 0.5, 0.2, 0.5]);
+        assert!((d[0] - 1.0).abs() < 1e-5 && (d[1] - 0.8).abs() < 1e-5 && (d[2] - 0.3).abs() < 1e-5);
     }
 }
