@@ -203,6 +203,49 @@ pub struct IkMixTimeline {
     pub frames: Vec<ScalarKeyframe>,
 }
 
+/// Spine 4.2 Path Constraint position timeline (`PATH_POSITION = 0`).
+#[derive(Debug, Clone)]
+pub struct PathPositionTimeline {
+    pub path_index: usize,
+    pub frames: Vec<ScalarKeyframe>,
+}
+
+/// Spine 4.2 Path Constraint spacing timeline (`PATH_SPACING = 1`).
+#[derive(Debug, Clone)]
+pub struct PathSpacingTimeline {
+    pub path_index: usize,
+    pub frames: Vec<ScalarKeyframe>,
+}
+
+/// Spine 4.2 Path Constraint mix keyframe (`mixRotate`, `mixX`, `mixY`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathMixKeyframe {
+    pub time: f32,
+    pub mix_rotate: f32,
+    pub mix_x: f32,
+    pub mix_y: f32,
+    pub curve: Curve,
+}
+
+impl PathMixKeyframe {
+    pub const fn new(time: f32, mix_rotate: f32, mix_x: f32, mix_y: f32, curve: Curve) -> Self {
+        Self {
+            time,
+            mix_rotate,
+            mix_x,
+            mix_y,
+            curve,
+        }
+    }
+}
+
+/// Spine 4.2 Path Constraint mix timeline (`PATH_MIX = 2`).
+#[derive(Debug, Clone)]
+pub struct PathMixTimeline {
+    pub path_index: usize,
+    pub frames: Vec<PathMixKeyframe>,
+}
+
 /// Spine 4.2 animated slot draw-order keyframe (discrete step timeline).
 ///
 /// `order` is either `None` (reset to setup slot order `0..slots.len()`) or `Some(Vec<usize>)`
@@ -347,6 +390,9 @@ pub struct AnimationClip {
     pub blendshapes: Vec<BlendShapeTimeline>,
     pub deforms: Vec<DeformTimeline>,
     pub ik_mix: Vec<IkMixTimeline>,
+    pub path_position: Vec<PathPositionTimeline>,
+    pub path_spacing: Vec<PathSpacingTimeline>,
+    pub path_mix: Vec<PathMixTimeline>,
     pub draw_order: Vec<DrawOrderKeyframe>,
     pub events: Vec<EventKeyframe>,
 }
@@ -376,9 +422,34 @@ impl AnimationClip {
             blendshapes: Vec::new(),
             deforms: Vec::new(),
             ik_mix: Vec::new(),
+            path_position: Vec::new(),
+            path_spacing: Vec::new(),
+            path_mix: Vec::new(),
             draw_order: Vec::new(),
             events: Vec::new(),
         }
+    }
+
+    pub fn add_path_position(&mut self, path_index: usize, mut frames: Vec<ScalarKeyframe>) {
+        frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        self.path_position
+            .push(PathPositionTimeline { path_index, frames });
+    }
+
+    pub fn add_path_spacing(&mut self, path_index: usize, mut frames: Vec<ScalarKeyframe>) {
+        frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        self.path_spacing
+            .push(PathSpacingTimeline { path_index, frames });
+    }
+
+    pub fn add_path_mix(&mut self, path_index: usize, mut frames: Vec<PathMixKeyframe>) {
+        frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        self.path_mix
+            .push(PathMixTimeline { path_index, frames });
+    }
+
+    pub fn path_timeline_count(&self) -> usize {
+        self.path_position.len() + self.path_spacing.len() + self.path_mix.len()
     }
 
     pub fn add_slot_two_color(&mut self, slot_index: usize, frames: Vec<TwoColorKeyframe>) {
@@ -689,13 +760,42 @@ impl AnimationClip {
             }
         }
 
-        // IK mix timelines
+        // IK & Path constraint timelines
         if let Some(rig) = constraints {
             for tl in &self.ik_mix {
                 if tl.ik_index < rig.ik.len()
                     && let Some(v) = sample_scalar(&tl.frames, t)
                 {
                     rig.ik[tl.ik_index].mix = lerp_f32(rig.ik[tl.ik_index].mix, v, a);
+                }
+            }
+            for tl in &self.path_position {
+                if let Some(pc) = rig.path.get_mut(tl.path_index)
+                    && let Some(v) = sample_scalar(&tl.frames, t)
+                {
+                    pc.position = match blend {
+                        MixBlend::Replace => lerp_f32(pc.position, v, a),
+                        MixBlend::Add => pc.position + v * a,
+                    };
+                }
+            }
+            for tl in &self.path_spacing {
+                if let Some(pc) = rig.path.get_mut(tl.path_index)
+                    && let Some(v) = sample_scalar(&tl.frames, t)
+                {
+                    pc.spacing = match blend {
+                        MixBlend::Replace => lerp_f32(pc.spacing, v, a),
+                        MixBlend::Add => pc.spacing + v * a,
+                    };
+                }
+            }
+            for tl in &self.path_mix {
+                if let Some(pc) = rig.path.get_mut(tl.path_index)
+                    && let Some((mr, mx, my)) = sample_path_mix(&tl.frames, t)
+                {
+                    pc.mix_rotate = lerp_f32(pc.mix_rotate, mr, a);
+                    pc.mix_x = lerp_f32(pc.mix_x, mx, a);
+                    pc.mix_y = lerp_f32(pc.mix_y, my, a);
                 }
             }
         }
@@ -758,6 +858,32 @@ pub fn sample_scalar(frames: &[ScalarKeyframe], t: f32) -> Option<f32> {
     let p = ((t - k0.time) / span).clamp(0.0, 1.0);
     let f = k0.curve.evaluate(p);
     Some(lerp_f32(k0.value, k1.value, f))
+}
+
+pub fn sample_path_mix(frames: &[PathMixKeyframe], t: f32) -> Option<(f32, f32, f32)> {
+    if frames.is_empty() {
+        return None;
+    }
+    if frames.len() == 1 || t <= frames[0].time {
+        let k = &frames[0];
+        return Some((k.mix_rotate, k.mix_x, k.mix_y));
+    }
+    let last = frames.len() - 1;
+    if t >= frames[last].time {
+        let k = &frames[last];
+        return Some((k.mix_rotate, k.mix_x, k.mix_y));
+    }
+    let idx = frames.partition_point(|k| k.time <= t).saturating_sub(1);
+    let k0 = &frames[idx];
+    let k1 = &frames[(idx + 1).min(last)];
+    let span = (k1.time - k0.time).max(1e-6);
+    let p = ((t - k0.time) / span).clamp(0.0, 1.0);
+    let f = k0.curve.evaluate(p);
+    Some((
+        lerp_f32(k0.mix_rotate, k1.mix_rotate, f),
+        lerp_f32(k0.mix_x, k1.mix_x, f),
+        lerp_f32(k0.mix_y, k1.mix_y, f),
+    ))
 }
 
 pub fn sample_vec2(frames: &[Vec2Keyframe], t: f32) -> Option<(f32, f32)> {
@@ -1209,6 +1335,19 @@ impl RigAsset {
         let mut rig_constraints = self.constraints.clone();
         let mut pose = SkeletonPose::from_data(&self.skeleton);
 
+        let reset_constraints = |dst: &mut ConstraintRig, src: &ConstraintRig| {
+            for (d, s) in dst.ik.iter_mut().zip(src.ik.iter()) {
+                d.mix = s.mix;
+            }
+            for (d, s) in dst.path.iter_mut().zip(src.path.iter()) {
+                d.position = s.position;
+                d.spacing = s.spacing;
+                d.mix_rotate = s.mix_rotate;
+                d.mix_x = s.mix_x;
+                d.mix_y = s.mix_y;
+            }
+        };
+
         // Adaptive periodic warm-up: run up to `max_cycles` cycles until physics tip orbit converges
         // below 0.35 world units between consecutive cycle seams (mathematically pop-free loops!)
         if warmup_cycles > 0 && !self.physics_chains.is_empty() {
@@ -1217,6 +1356,7 @@ impl RigAsset {
             for cycle in 0..max_cycles {
                 for _ in 0..frames {
                     pose.set_to_setup_pose(&self.skeleton);
+                    reset_constraints(&mut rig_constraints, &self.constraints);
                     state.apply(&self.skeleton, &self.animations, &mut pose, Some(&mut rig_constraints));
                     pose.update_world_transforms(&self.skeleton);
                     rig_constraints.apply_all(&self.skeleton, &mut pose);
@@ -1247,6 +1387,7 @@ impl RigAsset {
         let mut out_poses = Vec::with_capacity(frames);
         for _ in 0..frames {
             pose.set_to_setup_pose(&self.skeleton);
+            reset_constraints(&mut rig_constraints, &self.constraints);
             state.apply(&self.skeleton, &self.animations, &mut pose, Some(&mut rig_constraints));
             pose.update_world_transforms(&self.skeleton);
             rig_constraints.apply_all(&self.skeleton, &mut pose);

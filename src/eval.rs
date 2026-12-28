@@ -622,6 +622,7 @@ pub struct RigInspection {
     pub secondary_physics_count: usize,
     pub skin_names: Vec<String>,
     pub animations: Vec<(String, f32, bool)>,
+    pub path_timeline_count: usize,
     pub event_count: usize,
     pub param_grid_count: usize,
     pub warp_deformer_count: usize,
@@ -686,6 +687,7 @@ impl RigInspection {
             ),
             ("skins", JsonValue::Array(skins)),
             ("animations", JsonValue::Array(anims)),
+            ("pathTimelines", JsonValue::int(self.path_timeline_count as i64)),
             ("events", JsonValue::int(self.event_count as i64)),
             ("paramGrids", JsonValue::int(self.param_grid_count as i64)),
             ("warpDeformers", JsonValue::int(self.warp_deformer_count as i64)),
@@ -707,7 +709,7 @@ impl RigInspection {
         };
         let _ = write!(
             s,
-            "tendo inspect: {} ({:.0}x{:.0} @ {:.0}fps)\n  skeleton:   {} bones (max depth {}), {} slots\n  geometry:   {} meshes ({} verts, {} tris), {} regions, {} clippings\n  gameplay:   {} hitboxes, {} socket points, {} events\n  kinematics: IK={}, FABRIK={}, Transform={}, Path={}, Physics={}, SecondaryPhys={}\n  live2d:     {} param grids, {} warp deformers\n  skins:      [{}]\n  animations: {}\n",
+            "tendo inspect: {} ({:.0}x{:.0} @ {:.0}fps)\n  skeleton:   {} bones (max depth {}), {} slots\n  geometry:   {} meshes ({} verts, {} tris), {} regions, {} clippings\n  gameplay:   {} hitboxes, {} socket points, {} events, {} path timelines\n  kinematics: IK={}, FABRIK={}, Transform={}, Path={}, Physics={}, SecondaryPhys={}\n  live2d:     {} param grids, {} warp deformers\n  skins:      [{}]\n  animations: {}\n",
             self.name,
             self.width,
             self.height,
@@ -723,6 +725,7 @@ impl RigInspection {
             self.hitbox_count,
             self.point_count,
             self.event_count,
+            self.path_timeline_count,
             self.ik_count,
             self.fabrik_count,
             self.transform_count,
@@ -824,6 +827,7 @@ pub fn inspect_rig_with_atlas(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> R
         .iter()
         .map(|a| (a.name.clone(), a.duration, a.looped))
         .collect();
+    let path_timeline_count = rig.animations.iter().map(|a| a.path_timeline_count()).sum();
 
     let atlas_tel = atlas.map(|a| AtlasTelemetry {
         width: a.image.width,
@@ -855,6 +859,7 @@ pub fn inspect_rig_with_atlas(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> R
         secondary_physics_count: rig.physics_chains.len(),
         skin_names,
         animations,
+        path_timeline_count,
         event_count: unique_events.len(),
         param_grid_count: skel.param_rig.grids.len(),
         warp_deformer_count: skel.warp_deformers.len(),
@@ -927,6 +932,7 @@ pub struct RigDiff {
     pub hitboxes_delta: isize,
     pub points_delta: isize,
     pub events_delta: isize,
+    pub path_timelines_delta: isize,
     pub param_grids_delta: isize,
     pub warp_deformers_delta: isize,
 }
@@ -952,6 +958,7 @@ impl RigDiff {
             && self.hitboxes_delta == 0
             && self.points_delta == 0
             && self.events_delta == 0
+            && self.path_timelines_delta == 0
             && self.param_grids_delta == 0
             && self.warp_deformers_delta == 0
     }
@@ -1089,6 +1096,10 @@ impl RigDiff {
             ("hitboxesDelta", JsonValue::int(self.hitboxes_delta as i64)),
             ("pointsDelta", JsonValue::int(self.points_delta as i64)),
             ("eventsDelta", JsonValue::int(self.events_delta as i64)),
+            (
+                "pathTimelinesDelta",
+                JsonValue::int(self.path_timelines_delta as i64),
+            ),
             ("paramGridsDelta", JsonValue::int(self.param_grids_delta as i64)),
             (
                 "warpDeformersDelta",
@@ -1179,15 +1190,17 @@ impl RigDiff {
         if self.hitboxes_delta != 0
             || self.points_delta != 0
             || self.events_delta != 0
+            || self.path_timelines_delta != 0
             || self.param_grids_delta != 0
             || self.warp_deformers_delta != 0
         {
             let _ = writeln!(
                 s,
-                "  extras: hitboxes {:+}, points {:+}, events {:+}, paramGrids {:+}, warpDeformers {:+}",
+                "  extras: hitboxes {:+}, points {:+}, events {:+}, pathTimelines {:+}, paramGrids {:+}, warpDeformers {:+}",
                 self.hitboxes_delta,
                 self.points_delta,
                 self.events_delta,
+                self.path_timelines_delta,
                 self.param_grids_delta,
                 self.warp_deformers_delta
             );
@@ -1434,6 +1447,8 @@ pub fn diff_rigs(old: &RigAsset, new: &RigAsset) -> RigDiff {
         hitboxes_delta: new_info.hitbox_count as isize - old_info.hitbox_count as isize,
         points_delta: new_info.point_count as isize - old_info.point_count as isize,
         events_delta: new_info.event_count as isize - old_info.event_count as isize,
+        path_timelines_delta: new_info.path_timeline_count as isize
+            - old_info.path_timeline_count as isize,
         param_grids_delta: new_info.param_grid_count as isize - old_info.param_grid_count as isize,
         warp_deformers_delta: new_info.warp_deformer_count as isize
             - old_info.warp_deformer_count as isize,

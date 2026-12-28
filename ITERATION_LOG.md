@@ -429,3 +429,16 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **881 KB** (`902,448 B`, `<= 910 KB`), `release` (full): **1,061 KB** (`1,086,848 B`, `<= 1.16 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **103/103 full tests** (83 unit + 11 E2E integration + 9 stress/fuzz) & **83/83 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.7 — Spine 4.2 Path Constraint Timelines (`position`/`spacing`/`mix`) & Industrial `tendo atlas-unpack`
+- **Spine 4.2 Path Constraint Animation Timelines (`src/animation.rs`, `src/dsl.rs`, `src/spine_io.rs`, `src/spine_skel.rs`, `src/eval.rs`)**:
+  - Added `PathPositionTimeline`, `PathSpacingTimeline`, `PathMixKeyframe`, and `PathMixTimeline` with Linear / Stepped / Cubic Bézier easing, live runtime evaluation driving `PathConstraintData` (`position`, `spacing`, `mix_rotate`, `mix_x`, `mix_y`) with automatic setup-pose constraint reset per frame in `bake_sequence`.
+  - Added declarative `.tendo` DSL syntax (`key <path>.position`, `key <path>.spacing`, `key <path>.mix`), bidirectional Spine 4.2 JSON (`animations.<name>.path.<constraint>.{position,spacing,mix}`), and exact Spine 4.2 binary `.skel` encoding/decoding (`PATH_POSITION=0`, `PATH_SPACING=1`, `PATH_MIX=2` with 1D & 3-channel Bézier curves).
+  - Wired `pathTimelines` / `pathTimelinesDelta` telemetry into `tendo inspect` and `tendo diff --json`.
+- **Industrial Spine `.atlas` Reverse Unpacker (`src/atlas.rs`, `src/main.rs`)**:
+  - Upgraded `.atlas` parser to support multi-page Spine 3.8 & 4.2 `.atlas` files (`bounds`/`offsets` and `xy`/`size`/`orig`/`offset`), added exact 90° CCW inverse-rotation pixel extraction (`extract_region_image`), optional `--restore-offsets` transparent canvas margin reconstruction, `manifest.json` emission, and CLI `tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]`.
+  - Verified 0-pixel error across rotated, trimmed, nested, and multi-page regions in both unit and CLI E2E roundtrip tests.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **914 KB** (`935,712 B`, `<= 920 KB`), `release` (full): **1,078 KB** (`1,103,632 B`, `<= 1.16 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **107/107 full tests** (86 unit + 12 E2E integration + 9 stress/fuzz) & **86/86 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

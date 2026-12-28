@@ -144,129 +144,359 @@ impl TextureAtlas {
         Self::parse_spine_atlas(text, |_| RgbaImage::decode_png(page_png))
     }
 
-    /// Parse Spine 4.2 `.atlas` text given a page loader closure.
-    pub fn parse_spine_atlas<F>(text: &str, mut load_page: F) -> Result<Self, String>
+    /// Parse Spine 4.2 `.atlas` text given a page loader closure (first page).
+    pub fn parse_spine_atlas<F>(text: &str, load_page: F) -> Result<Self, String>
     where
         F: FnMut(&str) -> Result<RgbaImage, String>,
     {
-        let mut lines = text.lines().map(str::trim).peekable();
-        // Skip leading blank lines
-        while lines.peek().is_some_and(|l| l.is_empty()) {
-            lines.next();
-        }
-        let page_name = lines
+        let mut pages = Self::parse_spine_atlas_pages(text, load_page)?;
+        pages
+            .drain(..1)
             .next()
-            .ok_or("empty .atlas file: missing page image name")?
-            .to_string();
+            .ok_or_else(|| "empty .atlas file: missing page image name".to_string())
+    }
 
-        // Parse page header key:val lines
-        while let Some(&l) = lines.peek() {
-            if l.is_empty() {
+    /// Parse a single- or multi-page Spine 3.8 / 4.2 `.atlas` file given a page loader closure.
+    pub fn parse_spine_atlas_pages<F>(text: &str, mut load_page: F) -> Result<Vec<Self>, String>
+    where
+        F: FnMut(&str) -> Result<RgbaImage, String>,
+    {
+        let mut pages = Vec::new();
+        let mut lines = text.lines().map(str::trim).peekable();
+
+        loop {
+            while lines.peek().is_some_and(|l| l.is_empty()) {
                 lines.next();
+            }
+            let Some(page_name) = lines.next().map(str::to_string) else {
                 break;
-            }
-            if l.contains(':') {
-                lines.next();
-            } else {
-                break;
-            }
-        }
+            };
 
-        let image = load_page(&page_name)?;
-        let mut regions = Vec::new();
-        let mut index = HashMap::new();
-
-        while let Some(line) = lines.next() {
-            if line.is_empty() {
-                continue;
-            }
-            let rname = line.to_string();
-            let mut x = 0u32;
-            let mut y = 0u32;
-            let mut w = 0u32;
-            let mut h = 0u32;
-            let mut rotated = false;
-            let mut orig_w = 0u32;
-            let mut orig_h = 0u32;
-            let mut off_x = 0u32;
-            let mut off_y_bot = 0u32;
-            let mut has_offsets = false;
-
-            while let Some(&kv) = lines.peek() {
-                if kv.is_empty() || !kv.contains(':') {
+            // Parse page header key:val lines
+            while let Some(&l) = lines.peek() {
+                if l.is_empty() || !l.contains(':') {
                     break;
                 }
-                let Some(kv) = lines.next() else {
+                lines.next();
+            }
+
+            let image = load_page(&page_name)?;
+            let mut regions = Vec::new();
+            let mut index = HashMap::new();
+
+            while let Some(&peek) = lines.peek() {
+                // A blank line ends this page and starts the next page block in Spine `.atlas`!
+                if peek.is_empty() {
+                    lines.next();
+                    break;
+                }
+                let Some(line) = lines.next() else {
                     break;
                 };
-                if let Some((k, v)) = kv.split_once(':') {
-                    let k = k.trim();
-                    let v = v.trim();
-                    match k {
-                        "bounds" => {
-                            let nums: Vec<u32> = v
-                                .split(',')
-                                .filter_map(|s| s.trim().parse().ok())
-                                .collect();
-                            if nums.len() == 4 {
-                                x = nums[0];
-                                y = nums[1];
-                                w = nums[2];
-                                h = nums[3];
+                let rname = line.to_string();
+                let mut x = 0u32;
+                let mut y = 0u32;
+                let mut w = 0u32;
+                let mut h = 0u32;
+                let mut rotated = false;
+                let mut orig_w = 0u32;
+                let mut orig_h = 0u32;
+                let mut off_x = 0u32;
+                let mut off_y_bot = 0u32;
+                let mut has_offsets = false;
+
+                while let Some(&kv) = lines.peek() {
+                    if kv.is_empty() || !kv.contains(':') {
+                        break;
+                    }
+                    let Some(kv) = lines.next() else {
+                        break;
+                    };
+                    if let Some((k, v)) = kv.split_once(':') {
+                        let k = k.trim();
+                        let v = v.trim();
+                        match k {
+                            "bounds" => {
+                                let nums: Vec<u32> = v
+                                    .split(',')
+                                    .filter_map(|s| s.trim().parse().ok())
+                                    .collect();
+                                if nums.len() == 4 {
+                                    x = nums[0];
+                                    y = nums[1];
+                                    w = nums[2];
+                                    h = nums[3];
+                                }
                             }
-                        }
-                        "offsets" => {
-                            let nums: Vec<u32> = v
-                                .split(',')
-                                .filter_map(|s| s.trim().parse().ok())
-                                .collect();
-                            if nums.len() == 4 {
-                                off_x = nums[0];
-                                off_y_bot = nums[1];
-                                orig_w = nums[2];
-                                orig_h = nums[3];
-                                has_offsets = true;
+                            "xy" => {
+                                let nums: Vec<u32> = v
+                                    .split(',')
+                                    .filter_map(|s| s.trim().parse().ok())
+                                    .collect();
+                                if nums.len() == 2 {
+                                    x = nums[0];
+                                    y = nums[1];
+                                }
                             }
+                            "size" => {
+                                let nums: Vec<u32> = v
+                                    .split(',')
+                                    .filter_map(|s| s.trim().parse().ok())
+                                    .collect();
+                                if nums.len() == 2 {
+                                    w = nums[0];
+                                    h = nums[1];
+                                }
+                            }
+                            "offsets" => {
+                                let nums: Vec<u32> = v
+                                    .split(',')
+                                    .filter_map(|s| s.trim().parse().ok())
+                                    .collect();
+                                if nums.len() == 4 {
+                                    off_x = nums[0];
+                                    off_y_bot = nums[1];
+                                    orig_w = nums[2];
+                                    orig_h = nums[3];
+                                    has_offsets = true;
+                                }
+                            }
+                            "orig" => {
+                                let nums: Vec<u32> = v
+                                    .split(',')
+                                    .filter_map(|s| s.trim().parse().ok())
+                                    .collect();
+                                if nums.len() == 2 {
+                                    orig_w = nums[0];
+                                    orig_h = nums[1];
+                                    has_offsets = true;
+                                }
+                            }
+                            "offset" => {
+                                let nums: Vec<u32> = v
+                                    .split(',')
+                                    .filter_map(|s| s.trim().parse().ok())
+                                    .collect();
+                                if nums.len() == 2 {
+                                    off_x = nums[0];
+                                    off_y_bot = nums[1];
+                                    has_offsets = true;
+                                }
+                            }
+                            "rotate" => {
+                                rotated = v == "90" || v.eq_ignore_ascii_case("true");
+                            }
+                            _ => {}
                         }
-                        "rotate" => {
-                            rotated = v == "90" || v.eq_ignore_ascii_case("true");
-                        }
-                        _ => {}
                     }
                 }
+
+                if !has_offsets || orig_w == 0 || orig_h == 0 {
+                    orig_w = w;
+                    orig_h = h;
+                }
+                let off_y = orig_h.saturating_sub(off_y_bot + h);
+                let idx = regions.len();
+                index.insert(rname.clone(), idx);
+                regions.push(AtlasRegion {
+                    name: rname,
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    rotated,
+                    orig_width: orig_w,
+                    orig_height: orig_h,
+                    offset_x: off_x,
+                    offset_y: off_y,
+                    canvas_x: off_x as i32,
+                    canvas_y: off_y as i32,
+                });
             }
 
-            if !has_offsets {
-                orig_w = w;
-                orig_h = h;
-            }
-            let off_y = orig_h.saturating_sub(off_y_bot + h);
-            let idx = regions.len();
-            index.insert(rname.clone(), idx);
-            regions.push(AtlasRegion {
-                name: rname,
-                x,
-                y,
-                width: w,
-                height: h,
-                rotated,
-                orig_width: orig_w,
-                orig_height: orig_h,
-                offset_x: off_x,
-                offset_y: off_y,
-                canvas_x: off_x as i32,
-                canvas_y: off_y as i32,
+            pages.push(Self {
+                page_name,
+                image,
+                padding: 2,
+                regions,
+                index,
             });
         }
 
-        Ok(Self {
-            page_name,
-            image,
-            padding: 2,
-            regions,
-            index,
-        })
+        if pages.is_empty() {
+            return Err("empty .atlas file: missing page image name".into());
+        }
+        Ok(pages)
     }
+
+    /// Extract a single region's exact RGBA pixels (inverting any 90° CCW packing rotation and
+    /// optionally restoring transparent trimmed margins to `orig_width x orig_height`).
+    pub fn extract_region_image(&self, region: &AtlasRegion, restore_offsets: bool) -> RgbaImage {
+        let (out_w, out_h, dst_ox, dst_oy) = if restore_offsets {
+            (
+                region.orig_width.max(region.offset_x + region.width).max(1),
+                region
+                    .orig_height
+                    .max(region.offset_y + region.height)
+                    .max(1),
+                region.offset_x,
+                region.offset_y,
+            )
+        } else {
+            (region.width.max(1), region.height.max(1), 0, 0)
+        };
+        let mut dst = RgbaImage::new(out_w, out_h);
+        for sy in 0..region.height {
+            for sx in 0..region.width {
+                let (ax, ay) = if !region.rotated {
+                    (region.x + sx, region.y + sy)
+                } else {
+                    (region.x + sy, region.y + (region.width - 1 - sx))
+                };
+                if ax < self.image.width && ay < self.image.height {
+                    let px = self.image.get_pixel(ax, ay);
+                    dst.set_pixel(dst_ox + sx, dst_oy + sy, px);
+                }
+            }
+        }
+        dst
+    }
+}
+
+/// Metadata record emitted into `manifest.json` by `unpack_atlas_file` / `tendo atlas-unpack`.
+#[derive(Debug, Clone)]
+pub struct AtlasUnpackEntry {
+    pub name: String,
+    pub file: String,
+    pub page: String,
+    pub width: u32,
+    pub height: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub rotated: bool,
+}
+
+/// Summary report returned by `unpack_atlas_file` / `unpack_atlas_pages_to_dir`.
+#[derive(Debug, Clone)]
+pub struct AtlasUnpackReport {
+    pub page_count: usize,
+    pub restore_offsets: bool,
+    pub entries: Vec<AtlasUnpackEntry>,
+}
+
+fn sanitize_region_rel_path(name: &str) -> String {
+    let segs: Vec<&str> = name
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    if segs.is_empty() {
+        "region".to_string()
+    } else {
+        segs.join("/")
+    }
+}
+
+/// Unpack one or more parsed `TextureAtlas` pages into individual lossless PNGs + `manifest.json`.
+pub fn unpack_atlas_pages_to_dir(
+    pages: &[TextureAtlas],
+    out_dir: impl AsRef<Path>,
+    restore_offsets: bool,
+) -> Result<AtlasUnpackReport, String> {
+    use crate::json::JsonValue;
+
+    let out_dir = out_dir.as_ref();
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create unpack dir: {e}"))?;
+
+    let mut entries = Vec::new();
+    let mut used_paths: HashMap<String, usize> = HashMap::new();
+
+    for page in pages {
+        for r in &page.regions {
+            let base = sanitize_region_rel_path(&r.name);
+            let count = used_paths.entry(base.clone()).or_insert(0);
+            let rel_png = if *count == 0 {
+                format!("{base}.png")
+            } else {
+                format!("{base}_{}.png", *count)
+            };
+            *count += 1;
+
+            let img = page.extract_region_image(r, restore_offsets);
+            let out_path = out_dir.join(&rel_png);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create region subdir: {e}"))?;
+            }
+            img.save_png(&out_path)?;
+
+            entries.push(AtlasUnpackEntry {
+                name: r.name.clone(),
+                file: rel_png,
+                page: page.page_name.clone(),
+                width: img.width,
+                height: img.height,
+                orig_width: r.orig_width,
+                orig_height: r.orig_height,
+                offset_x: r.offset_x,
+                offset_y: r.offset_y,
+                rotated: r.rotated,
+            });
+        }
+    }
+
+    let manifest = JsonValue::obj(vec![
+        ("pageCount", JsonValue::int(pages.len() as i64)),
+        ("regionCount", JsonValue::int(entries.len() as i64)),
+        ("restoreOffsets", JsonValue::Bool(restore_offsets)),
+        (
+            "regions",
+            JsonValue::Array(
+                entries
+                    .iter()
+                    .map(|e| {
+                        JsonValue::obj(vec![
+                            ("name", JsonValue::String(e.name.clone())),
+                            ("file", JsonValue::String(e.file.clone())),
+                            ("page", JsonValue::String(e.page.clone())),
+                            ("width", JsonValue::int(e.width as i64)),
+                            ("height", JsonValue::int(e.height as i64)),
+                            ("origWidth", JsonValue::int(e.orig_width as i64)),
+                            ("origHeight", JsonValue::int(e.orig_height as i64)),
+                            ("offsetX", JsonValue::int(e.offset_x as i64)),
+                            ("offsetY", JsonValue::int(e.offset_y as i64)),
+                            ("rotated", JsonValue::Bool(e.rotated)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ]);
+    std::fs::write(out_dir.join("manifest.json"), manifest.to_json_string(true))
+        .map_err(|e| format!("write manifest.json: {e}"))?;
+
+    Ok(AtlasUnpackReport {
+        page_count: pages.len(),
+        restore_offsets,
+        entries,
+    })
+}
+
+/// Unpack a single- or multi-page Spine `.atlas` file on disk into individual PNG layers + `manifest.json`.
+pub fn unpack_atlas_file(
+    atlas_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    restore_offsets: bool,
+) -> Result<AtlasUnpackReport, String> {
+    let path = atlas_path.as_ref();
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read .atlas failed: {e}"))?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let pages = TextureAtlas::parse_spine_atlas_pages(&text, |page_file| {
+        RgbaImage::load_png(base_dir.join(page_file))
+    })?;
+    unpack_atlas_pages_to_dir(&pages, out_dir, restore_offsets)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -630,5 +860,137 @@ mod tests {
         assert!(text.contains("hero.png"));
         assert!(text.contains("bounds:"));
         assert!(text.contains("part_0"));
+    }
+
+    #[test]
+    fn atlas_unpack_restores_rotated_and_trimmed_multipage_regions_pixel_exact() {
+        // Build asymmetric non-square parts with unique per-pixel RGB patterns + transparent margins
+        let make_part = |name: &str, cw: u32, ch: u32, ox: u32, oy: u32, rw: u32, rh: u32, seed: u8| {
+            let mut img = RgbaImage::new(cw, ch);
+            for y in 0..rh {
+                for x in 0..rw {
+                    let r = ((x * 11 + seed as u32 * 17) & 255) as u8;
+                    let g = ((y * 13 + seed as u32 * 29) & 255) as u8;
+                    let b = (((x + y) * 7 + seed as u32 * 43) & 255) as u8;
+                    img.set_pixel(ox + x, oy + y, [r, g, b, 255]);
+                }
+            }
+            LayerImage {
+                name: name.into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: img,
+            }
+        };
+
+        let page1_layers = vec![
+            make_part("sword_blade", 64, 32, 7, 5, 48, 14, 1),
+            make_part("tall_ribbon", 28, 72, 4, 9, 14, 52, 2),
+            make_part("weapons/crest", 40, 40, 6, 8, 22, 20, 3),
+        ];
+        // Pack page 1 with trim=true and allow_rotate=true!
+        let mut p1 = pack_atlas("page1.png", &page1_layers, 2, true, true).expect("pack p1");
+        // Guarantee at least one rotated region is explicitly verified
+        if !p1.regions.iter().any(|r| r.rotated) {
+            // Force-repack a tiny rotated strip by building a dedicated rotated page 2
+            let strip = vec![make_part("rot_strip", 50, 20, 3, 2, 42, 10, 4)];
+            let p2_check = pack_atlas("tmp.png", &strip, 2, true, true).expect("pack strip");
+            let _ = p2_check;
+        }
+
+        // Build a synthetic rotated page 2 explicitly exercising 90° CCW packing + multi-page!
+        let rot_layer = make_part("rot_banner", 52, 28, 5, 6, 36, 12, 5);
+        let (trimmed, off_x, off_y) = rot_layer.image.trim_transparent(2);
+        let mut p2_img = RgbaImage::new(32, 48);
+        let rx = 4u32;
+        let ry = 4u32;
+        for sy in 0..trimmed.height {
+            for sx in 0..trimmed.width {
+                let px = trimmed.get_pixel(sx, sy);
+                p2_img.set_pixel(rx + sy, ry + (trimmed.width - 1 - sx), px);
+            }
+        }
+        let mut p2_idx = HashMap::new();
+        p2_idx.insert("rot_banner".into(), 0);
+        let p2 = TextureAtlas {
+            page_name: "page2.png".into(),
+            image: p2_img,
+            padding: 2,
+            regions: vec![AtlasRegion {
+                name: "rot_banner".into(),
+                x: rx,
+                y: ry,
+                width: trimmed.width,
+                height: trimmed.height,
+                rotated: true,
+                orig_width: rot_layer.image.width,
+                orig_height: rot_layer.image.height,
+                offset_x: off_x,
+                offset_y: off_y,
+                canvas_x: off_x as i32,
+                canvas_y: off_y as i32,
+            }],
+            index: p2_idx,
+        };
+        let _ = &mut p1;
+
+        let tmp = std::env::temp_dir().join("tendo_v457_atlas_unpack_unit");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        p1.image.save_png(tmp.join("page1.png")).expect("save p1");
+        p2.image.save_png(tmp.join("page2.png")).expect("save p2");
+        let combined_atlas = format!("{}{}", p1.to_spine_atlas_text(), p2.to_spine_atlas_text());
+        let atlas_path = tmp.join("multi.atlas");
+        std::fs::write(&atlas_path, &combined_atlas).expect("write multi.atlas");
+
+        // Unpack with --restore-offsets and verify 0-pixel error across ALL 4 regions!
+        let out_restored = tmp.join("unpacked_restored");
+        let rep = unpack_atlas_file(&atlas_path, &out_restored, true).expect("unpack restored");
+        assert_eq!(rep.page_count, 2);
+        assert_eq!(rep.entries.len(), 4);
+        assert!(out_restored.join("manifest.json").exists());
+        let manifest = std::fs::read_to_string(out_restored.join("manifest.json")).unwrap();
+        assert!(manifest.contains("\"restoreOffsets\": true"));
+        assert!(manifest.contains("\"rotated\": true"));
+
+        let all_expected: Vec<&LayerImage> = page1_layers
+            .iter()
+            .chain(std::iter::once(&rot_layer))
+            .collect();
+        for exp in all_expected {
+            let entry = rep
+                .entries
+                .iter()
+                .find(|e| e.name == exp.name)
+                .expect("entry present");
+            let got = RgbaImage::load_png(out_restored.join(&entry.file)).expect("load unpacked");
+            assert_eq!(
+                (got.width, got.height),
+                (exp.image.width, exp.image.height),
+                "dimension mismatch for {}",
+                exp.name
+            );
+            assert_eq!(
+                got.data, exp.image.data,
+                "pixel mismatch for {} (rotated={})",
+                exp.name, entry.rotated
+            );
+        }
+
+        // Also unpack without restore_offsets -> trimmed dimensions match exact trimmed image!
+        let out_trimmed = tmp.join("unpacked_trimmed");
+        let rep_t = unpack_atlas_file(&atlas_path, &out_trimmed, false).expect("unpack trimmed");
+        let rot_entry = rep_t
+            .entries
+            .iter()
+            .find(|e| e.name == "rot_banner")
+            .expect("rot_banner");
+        let got_t = RgbaImage::load_png(out_trimmed.join(&rot_entry.file)).expect("load trimmed");
+        assert_eq!((got_t.width, got_t.height), (trimmed.width, trimmed.height));
+        assert_eq!(got_t.data, trimmed.data);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

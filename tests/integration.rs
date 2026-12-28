@@ -922,3 +922,174 @@ fn cli_mirror_roundtrip_and_onion_skin_contact_html5_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_path_timelines_roundtrip_inspect_diff_and_atlas_unpack_end_to_end() {
+    use std::process::Command;
+    use tendo::atlas::pack_atlas;
+    use tendo::image::{LayerImage, RgbaImage};
+    use tendo::json::parse_json;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_v457_e2e");
+    let _ = fs::remove_dir_all(&dir);
+    let layers_dir = dir.join("layers");
+    fs::create_dir_all(&layers_dir).unwrap();
+
+    // Create 2 distinct non-square layers with transparent margins
+    let mut seg_img = RgbaImage::new(40, 24);
+    for y in 4..18 {
+        for x in 6..34 {
+            seg_img.set_pixel(x, y, [((x * 7) & 255) as u8, ((y * 11) & 255) as u8, 210, 255]);
+        }
+    }
+    seg_img.save_png(layers_dir.join("seg.png")).unwrap();
+
+    let mut tail_img = RgbaImage::new(20, 44);
+    for y in 5..39 {
+        for x in 3..15 {
+            tail_img.set_pixel(x, y, [240, ((x * 15) & 255) as u8, ((y * 5) & 255) as u8, 255]);
+        }
+    }
+    tail_img.save_png(layers_dir.join("tail.png")).unwrap();
+
+    // 1. DSL with path, path_constraint, and animated path position/spacing/mix timelines
+    let dsl_with_path_tl = format!(
+        "rig serpent 128x128 fps=24 source={}
+bone root 0,0
+bone s0 parent=root 0,0 len=20
+bone s1 parent=s0 20,0 len=20
+slot seg bone=s0 layer=seg bind=s0,s1
+path rail bone=root closed=false pts=0,0;40,25;80,-25;120,0
+path_constraint slither bones=s0,s1 target=rail pos=0.0 spacing=20.0
+anim glide duration=1.0 loop=false
+  key slither.position 0=0.05 1.0=0.80 curve=ease_in_out
+  key slither.spacing 0=18.0 0.5=26.0 curve=stepped
+  key slither.mix 0=(1.0,1.0,1.0) 1.0=(0.5,0.7,0.9) curve=linear
+",
+        layers_dir.to_string_lossy().replace('\\', "/")
+    );
+    let dsl_no_path_tl = format!(
+        "rig serpent 128x128 fps=24 source={}
+bone root 0,0
+bone s0 parent=root 0,0 len=20
+bone s1 parent=s0 20,0 len=20
+slot seg bone=s0 layer=seg bind=s0,s1
+path rail bone=root closed=false pts=0,0;40,25;80,-25;120,0
+path_constraint slither bones=s0,s1 target=rail pos=0.0 spacing=20.0
+anim glide duration=1.0 loop=false
+  key s0.rotate 0=0 1.0=10
+",
+        layers_dir.to_string_lossy().replace('\\', "/")
+    );
+    let dsl1 = dir.join("serpent_v1.tendo");
+    let dsl2 = dir.join("serpent_v2.tendo");
+    fs::write(&dsl1, dsl_no_path_tl).unwrap();
+    fs::write(&dsl2, dsl_with_path_tl).unwrap();
+
+    // Build v2 to Spine 4.2 JSON + .skel
+    let build_dir = dir.join("dist");
+    let b_out = Command::new(bin)
+        .args([
+            "build",
+            dsl2.to_str().unwrap(),
+            "--out",
+            build_dir.to_str().unwrap(),
+            "--formats",
+            "spine,skel",
+        ])
+        .output()
+        .expect("run build");
+    assert!(b_out.status.success(), "build failed: {}", String::from_utf8_lossy(&b_out.stderr));
+
+    let json_path = build_dir.join("serpent.json");
+    let skel_path = build_dir.join("serpent.skel");
+    assert!(json_path.exists() && skel_path.exists());
+
+    // Inspect both JSON and .skel -> pathTimelines == 3!
+    for p in [&json_path, &skel_path] {
+        let ins = Command::new(bin)
+            .args(["inspect", p.to_str().unwrap(), "--json"])
+            .output()
+            .expect("run inspect");
+        assert!(ins.status.success(), "inspect failed: {}", String::from_utf8_lossy(&ins.stderr));
+        let iv = parse_json(&String::from_utf8_lossy(&ins.stdout)).expect("parse inspect json");
+        assert_eq!(iv.get("pathTimelines").and_then(|v| v.as_i64()), Some(3), "pathTimelines mismatch in {p:?}: {iv:?}");
+    }
+
+    // Diff v1 (0 path timelines) -> v2 .skel (3 path timelines) -> pathTimelinesDelta == +3!
+    let diff_out = Command::new(bin)
+        .args(["diff", dsl1.to_str().unwrap(), skel_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run diff");
+    assert!(diff_out.status.success(), "diff failed: {}", String::from_utf8_lossy(&diff_out.stderr));
+    let dv = parse_json(&String::from_utf8_lossy(&diff_out.stdout)).expect("parse diff json");
+    assert_eq!(dv.get("pathTimelinesDelta").and_then(|v| v.as_i64()), Some(3));
+    assert_eq!(dv.get("identical").and_then(|v| v.as_bool()), Some(false));
+
+    // Verify re-imported .skel actually slides bone s0 forward along the Bezier rail!
+    let skel_bytes = fs::read(&skel_path).unwrap();
+    let rt = tendo::spine_skel::import_spine_skel(&skel_bytes, "serpent_rt").unwrap();
+    let mut st = tendo::animation::AnimationState::default();
+    st.set_track(tendo::animation::TrackEntry::new(0, 0));
+    let (poses, _) = rt.bake_sequence(&st, 1.0, 5, 0, false);
+    let s0_idx = rt.skeleton.find_bone("s0").unwrap();
+    let x0 = poses[0].bones[s0_idx].world_origin().x;
+    let x4 = poses[4].bones[s0_idx].world_origin().x;
+    assert!(x4 > x0 + 40.0, "expected .skel path slide: x0={x0:.2}, x4={x4:.2}");
+
+    // 2. CLI `tendo atlas-unpack --restore-offsets` pixel-exact verification (0 pixel error!)
+    let packed = pack_atlas(
+        "pack.png",
+        &[
+            LayerImage {
+                name: "seg".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: seg_img.clone(),
+            },
+            LayerImage {
+                name: "tail".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: tail_img.clone(),
+            },
+        ],
+        2,
+        true,
+        true,
+    )
+    .unwrap();
+    let atlas_dir = dir.join("atlas_src");
+    packed.save(&atlas_dir, "pack.atlas").unwrap();
+
+    let unpack_dir = dir.join("atlas_unpacked");
+    let u_out = Command::new(bin)
+        .args([
+            "atlas-unpack",
+            atlas_dir.join("pack.atlas").to_str().unwrap(),
+            "--out",
+            unpack_dir.to_str().unwrap(),
+            "--restore-offsets",
+        ])
+        .output()
+        .expect("run atlas-unpack");
+    assert!(u_out.status.success(), "atlas-unpack failed: {}", String::from_utf8_lossy(&u_out.stderr));
+    let m_text = fs::read_to_string(unpack_dir.join("manifest.json")).unwrap();
+    let mv = parse_json(&m_text).expect("parse manifest.json");
+    assert_eq!(mv.get("regionCount").and_then(|v| v.as_i64()), Some(2));
+    assert_eq!(mv.get("restoreOffsets").and_then(|v| v.as_bool()), Some(true));
+
+    let got_seg = RgbaImage::load_png(unpack_dir.join("seg.png")).unwrap();
+    let got_tail = RgbaImage::load_png(unpack_dir.join("tail.png")).unwrap();
+    assert_eq!((got_seg.width, got_seg.height), (seg_img.width, seg_img.height));
+    assert_eq!(got_seg.data, seg_img.data);
+    assert_eq!((got_tail.width, got_tail.height), (tail_img.width, tail_img.height));
+    assert_eq!(got_tail.data, tail_img.data);
+
+    let _ = fs::remove_dir_all(&dir);
+}

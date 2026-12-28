@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tendo::animation::{AnimationState, TrackEntry, mirror_rig_x};
+use tendo::atlas::unpack_atlas_file;
 use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use tendo::eval::{diff_rigs, evaluate_and_autofix, evaluate_rig, inspect_rig_with_atlas};
@@ -49,6 +50,7 @@ USAGE:
   tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
   tendo diff         <old.tendo|json|skel> <new.tendo|json|skel> [--json]
   tendo mirror       <in.tendo|json|skel> --out <out.json|skel> [--source <layers_or_psd>]
+  tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]
   tendo psd-unpack   <in.psd> --out <dir>
   tendo psd-pack     <png_dir> --out <out.psd>
   tendo showcase     <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
@@ -1145,6 +1147,23 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_atlas_unpack(args: &[String]) -> Result<(), String> {
+    let atlas_path = args
+        .first()
+        .ok_or("usage: tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]")?;
+    let out_dir = flag_value(args, "--out").unwrap_or("./atlas_layers");
+    let restore_offsets = has_flag(args, "--restore-offsets");
+    let report = unpack_atlas_file(atlas_path, out_dir, restore_offsets)?;
+    println!(
+        "unpacked {} regions across {} page(s) (restore_offsets={}) -> {} (+ manifest.json)",
+        report.entries.len(),
+        report.page_count,
+        report.restore_offsets,
+        out_dir
+    );
+    Ok(())
+}
+
 #[cfg(feature = "psd")]
 fn run_psd_unpack(args: &[String]) -> Result<(), String> {
     let psd_path = args
@@ -1224,6 +1243,7 @@ fn main() -> ExitCode {
         "inspect" => run_inspect(&args[1..]),
         "diff" => run_diff(&args[1..]),
         "mirror" => run_mirror(&args[1..]),
+        "atlas-unpack" => run_atlas_unpack(&args[1..]),
         #[cfg(feature = "psd")]
         "psd-unpack" => run_psd_unpack(&args[1..]),
         #[cfg(feature = "psd")]

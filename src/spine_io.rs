@@ -7,7 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::animation::{AnimationClip, Curve, DrawOrderKeyframe, RigAsset, sample_scalar};
+use crate::animation::{
+    AnimationClip, Curve, DrawOrderKeyframe, PathMixKeyframe, RigAsset, sample_scalar,
+};
 use crate::atlas::TextureAtlas;
 use crate::constraints::{PositionMode, RotateMode, SpacingMode};
 use crate::json::{JsonValue, parse_json};
@@ -867,6 +869,108 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
             }
         }
         anim_obj.push(("ik".into(), JsonValue::Object(ik_entries)));
+    }
+
+    // 4b. Path constraint timelines (Spine 4.2 "path": { "<name>": { position, spacing, mix } })
+    if !clip.path_position.is_empty()
+        || !clip.path_spacing.is_empty()
+        || !clip.path_mix.is_empty()
+    {
+        let mut p_idxs: Vec<usize> = clip
+            .path_position
+            .iter()
+            .map(|t| t.path_index)
+            .chain(clip.path_spacing.iter().map(|t| t.path_index))
+            .chain(clip.path_mix.iter().map(|t| t.path_index))
+            .collect();
+        p_idxs.sort_unstable();
+        p_idxs.dedup();
+        let mut path_entries = Vec::new();
+        for pi in p_idxs {
+            let Some(pc) = rig.constraints.path.get(pi) else {
+                continue;
+            };
+            let pos_tl = clip.path_position.iter().find(|t| t.path_index == pi);
+            let sp_tl = clip.path_spacing.iter().find(|t| t.path_index == pi);
+            let mix_tl = clip.path_mix.iter().find(|t| t.path_index == pi);
+            let mut sub: Vec<(String, JsonValue)> = Vec::new();
+            if let Some(tl) = pos_tl {
+                let mut keys = Vec::with_capacity(tl.frames.len());
+                for (i, k) in tl.frames.iter().enumerate() {
+                    let mut e = vec![
+                        ("time", JsonValue::num(k.time)),
+                        ("value", JsonValue::num(k.value)),
+                    ];
+                    if let Some(nxt) = tl.frames.get(i + 1) {
+                        push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
+                    }
+                    keys.push(JsonValue::obj(e));
+                }
+                sub.push(("position".into(), JsonValue::Array(keys)));
+            }
+            if let Some(tl) = sp_tl {
+                let mut keys = Vec::with_capacity(tl.frames.len());
+                for (i, k) in tl.frames.iter().enumerate() {
+                    let mut e = vec![
+                        ("time", JsonValue::num(k.time)),
+                        ("value", JsonValue::num(k.value)),
+                    ];
+                    if let Some(nxt) = tl.frames.get(i + 1) {
+                        push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
+                    }
+                    keys.push(JsonValue::obj(e));
+                }
+                sub.push(("spacing".into(), JsonValue::Array(keys)));
+            }
+            if let Some(tl) = mix_tl {
+                let mut keys = Vec::with_capacity(tl.frames.len());
+                for (i, k) in tl.frames.iter().enumerate() {
+                    let mut e = vec![
+                        ("time", JsonValue::num(k.time)),
+                        ("mixRotate", JsonValue::num(k.mix_rotate)),
+                        ("mixX", JsonValue::num(k.mix_x)),
+                        ("mixY", JsonValue::num(k.mix_y)),
+                    ];
+                    if let Some(nxt) = tl.frames.get(i + 1) {
+                        match k.curve {
+                            Curve::Linear => {}
+                            Curve::Stepped => e.push(("curve", JsonValue::String("stepped".into()))),
+                            Curve::Bezier(c1, c2, c3, c4) => {
+                                let dt = nxt.time - k.time;
+                                let dr = nxt.mix_rotate - k.mix_rotate;
+                                let dx = nxt.mix_x - k.mix_x;
+                                let dy = nxt.mix_y - k.mix_y;
+                                e.push((
+                                    "curve",
+                                    JsonValue::Array(vec![
+                                        JsonValue::num(k.time + c1 * dt),
+                                        JsonValue::num(k.mix_rotate + c2 * dr),
+                                        JsonValue::num(k.time + c3 * dt),
+                                        JsonValue::num(k.mix_rotate + c4 * dr),
+                                        JsonValue::num(k.time + c1 * dt),
+                                        JsonValue::num(k.mix_x + c2 * dx),
+                                        JsonValue::num(k.time + c3 * dt),
+                                        JsonValue::num(k.mix_x + c4 * dx),
+                                        JsonValue::num(k.time + c1 * dt),
+                                        JsonValue::num(k.mix_y + c2 * dy),
+                                        JsonValue::num(k.time + c3 * dt),
+                                        JsonValue::num(k.mix_y + c4 * dy),
+                                    ]),
+                                ));
+                            }
+                        }
+                    }
+                    keys.push(JsonValue::obj(e));
+                }
+                sub.push(("mix".into(), JsonValue::Array(keys)));
+            }
+            if !sub.is_empty() {
+                path_entries.push((pc.name.clone(), JsonValue::Object(sub)));
+            }
+        }
+        if !path_entries.is_empty() {
+            anim_obj.push(("path".into(), JsonValue::Object(path_entries)));
+        }
     }
 
     // 5. DrawOrder keyframes (Spine 4.2 "drawOrder")
@@ -1894,6 +1998,83 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                 }
             }
 
+            // Path constraint timelines (Spine 4.2 "path": { "<name>": { position, spacing, mix } })
+            if let Some(path_obj) = aval.get("path").and_then(|v| v.as_object()) {
+                for (pname, ptl) in path_obj {
+                    let Some(pi) = constraints.path.iter().position(|c| c.name == *pname) else {
+                        continue;
+                    };
+                    if let Some(pos_arr) = ptl.get("position").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::with_capacity(pos_arr.len());
+                        for (i, k) in pos_arr.iter().enumerate() {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let v = k
+                                .get("value")
+                                .or_else(|| k.get("position"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0) as f32;
+                            duration = duration.max(t);
+                            let curve = parse_spine_scalar_curve(k, pos_arr.get(i + 1), t, v);
+                            frames.push(ScalarKeyframe::new(t, v, curve));
+                        }
+                        if !frames.is_empty() {
+                            clip.add_path_position(pi, frames);
+                        }
+                    }
+                    if let Some(sp_arr) = ptl.get("spacing").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::with_capacity(sp_arr.len());
+                        for (i, k) in sp_arr.iter().enumerate() {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let v = k
+                                .get("value")
+                                .or_else(|| k.get("spacing"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0) as f32;
+                            duration = duration.max(t);
+                            let curve = parse_spine_scalar_curve(k, sp_arr.get(i + 1), t, v);
+                            frames.push(ScalarKeyframe::new(t, v, curve));
+                        }
+                        if !frames.is_empty() {
+                            clip.add_path_spacing(pi, frames);
+                        }
+                    }
+                    if let Some(mix_arr) = ptl.get("mix").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::with_capacity(mix_arr.len());
+                        for (i, k) in mix_arr.iter().enumerate() {
+                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let mr = k
+                                .get("mixRotate")
+                                .or_else(|| k.get("rotateMix"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(1.0) as f32;
+                            let mx = k
+                                .get("mixX")
+                                .or_else(|| k.get("mixTranslate"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(1.0) as f32;
+                            let my = k
+                                .get("mixY")
+                                .or_else(|| k.get("mixTranslate"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(mx as f64) as f32;
+                            duration = duration.max(t);
+                            let curve = parse_spine_path_mix_curve(
+                                k,
+                                mix_arr.get(i + 1),
+                                t,
+                                mr,
+                                mx,
+                                my,
+                            );
+                            frames.push(PathMixKeyframe::new(t, mr, mx, my, curve));
+                        }
+                        if !frames.is_empty() {
+                            clip.add_path_mix(pi, frames);
+                        }
+                    }
+                }
+            }
+
             // DrawOrder keyframes (Spine 4.2 "drawOrder")
             if let Some(do_arr) = aval
                 .get("drawOrder")
@@ -2040,6 +2221,66 @@ fn parse_spine_vec2_curve(cur: &JsonValue, next: Option<&JsonValue>, t0: f32, x0
             (arr[3].as_f64().unwrap_or(0.0) as f32 - x0) / dx
         } else {
             cx2
+        };
+        return Curve::Bezier(cx1, cy1, cx2, cy2);
+    }
+    Curve::Linear
+}
+
+fn parse_spine_path_mix_curve(
+    cur: &JsonValue,
+    next: Option<&JsonValue>,
+    t0: f32,
+    r0: f32,
+    x0: f32,
+    y0: f32,
+) -> Curve {
+    let Some(c) = cur.get("curve") else {
+        return Curve::Linear;
+    };
+    if c.as_str() == Some("stepped") {
+        return Curve::Stepped;
+    }
+    if let (Some(arr), Some(nxt)) = (c.as_array(), next)
+        && arr.len() >= 4
+    {
+        let t1 = nxt.get("time").and_then(|v| v.as_f64()).unwrap_or(t0 as f64) as f32;
+        let r1 = nxt
+            .get("mixRotate")
+            .or_else(|| nxt.get("rotateMix"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(r0 as f64) as f32;
+        let x1 = nxt
+            .get("mixX")
+            .or_else(|| nxt.get("mixTranslate"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(x0 as f64) as f32;
+        let y1 = nxt
+            .get("mixY")
+            .or_else(|| nxt.get("mixTranslate"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(y0 as f64) as f32;
+        let dt = (t1 - t0).max(1e-5);
+        let cx1 = ((arr[0].as_f64().unwrap_or(0.0) as f32 - t0) / dt).clamp(0.0, 1.0);
+        let cx2 = ((arr[2].as_f64().unwrap_or(0.0) as f32 - t0) / dt).clamp(0.0, 1.0);
+        let (dr, dx, dy) = (r1 - r0, x1 - x0, y1 - y0);
+        let (cy1, cy2) = if dr.abs() > 1e-5 {
+            (
+                (arr[1].as_f64().unwrap_or(0.0) as f32 - r0) / dr,
+                (arr[3].as_f64().unwrap_or(0.0) as f32 - r0) / dr,
+            )
+        } else if arr.len() >= 8 && dx.abs() > 1e-5 {
+            (
+                (arr[5].as_f64().unwrap_or(0.0) as f32 - x0) / dx,
+                (arr[7].as_f64().unwrap_or(0.0) as f32 - x0) / dx,
+            )
+        } else if arr.len() >= 12 && dy.abs() > 1e-5 {
+            (
+                (arr[9].as_f64().unwrap_or(0.0) as f32 - y0) / dy,
+                (arr[11].as_f64().unwrap_or(0.0) as f32 - y0) / dy,
+            )
+        } else {
+            (cx1, cx2)
         };
         return Curve::Bezier(cx1, cy1, cx2, cy2);
     }
@@ -2501,5 +2742,95 @@ mod tests {
             }
             other => panic!("expected PointAttachment, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn spine_4_2_path_timelines_json_roundtrip_and_runtime_slide() {
+        use crate::animation::{AnimationState, ScalarKeyframe, TrackEntry};
+        use crate::constraints::{ConstraintRig, PathConstraintData};
+        use crate::skeleton::{BoneData, PathAttachment, SlotData};
+
+        let mut skel = SkeletonData::new("snake_json");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let seg0 = skel.add_bone(BoneData::new("seg0", Some(root)).with_length(20.0));
+        let seg1 = skel.add_bone(BoneData::new("seg1", Some(seg0)).with_length(20.0));
+        skel.add_slot(SlotData::new("rail", root));
+        skel.default_skin.insert(
+            "rail",
+            Attachment::Path(PathAttachment {
+                name: "rail".into(),
+                closed: false,
+                constant_speed: true,
+                vertices: vec![
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(40.0, 20.0),
+                    Vec2::new(80.0, 20.0),
+                    Vec2::new(120.0, 0.0),
+                    Vec2::new(120.0, 0.0),
+                ],
+                lengths: vec![125.0],
+            }),
+        );
+        skel.compute_bind_poses();
+
+        let mut constraints = ConstraintRig::default();
+        let mut pc = PathConstraintData::new("slither_path", vec![seg0, seg1], "rail");
+        pc.position = 0.0;
+        pc.spacing = 20.0;
+        constraints.path.push(pc);
+
+        let mut clip = AnimationClip::new("slither", 1.0, false);
+        clip.add_path_position(
+            0,
+            vec![
+                ScalarKeyframe::new(0.0, 0.05, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.0, 0.75, Curve::Linear),
+            ],
+        );
+        clip.add_path_spacing(
+            0,
+            vec![
+                ScalarKeyframe::new(0.0, 18.0, Curve::Stepped),
+                ScalarKeyframe::new(0.5, 28.0, Curve::Linear),
+            ],
+        );
+        clip.add_path_mix(
+            0,
+            vec![
+                PathMixKeyframe::new(0.0, 1.0, 1.0, 1.0, Curve::EASE_OUT),
+                PathMixKeyframe::new(1.0, 0.4, 0.6, 0.8, Curve::Linear),
+            ],
+        );
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let json_str = export_spine_json_value(&rig).to_json_string(true);
+        assert!(json_str.contains("\"path\""));
+        assert!(json_str.contains("\"mixRotate\""));
+        validate_spine_json(&json_str).expect("validate path timeline json");
+
+        let rt = import_spine_json(&json_str, "snake_rt").expect("import path timeline json");
+        let rt_clip = &rt.animations[0];
+        assert_eq!(rt_clip.path_position.len(), 1);
+        assert_eq!(rt_clip.path_spacing.len(), 1);
+        assert_eq!(rt_clip.path_mix.len(), 1);
+        assert_eq!(rt_clip.path_spacing[0].frames[0].curve, Curve::Stepped);
+        assert!((rt_clip.path_position[0].frames[1].value - 0.75).abs() < 1e-4);
+        assert!((rt_clip.path_mix[0].frames[1].mix_rotate - 0.4).abs() < 1e-4);
+        assert!((rt_clip.path_mix[0].frames[1].mix_y - 0.8).abs() < 1e-4);
+
+        // Verify runtime sliding displacement along the Bezier path
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, 0));
+        let (poses, _) = rt.bake_sequence(&st, 1.0, 5, 0, false);
+        let x0 = poses[0].bones[seg0].world_origin().x;
+        let x4 = poses[4].bones[seg0].world_origin().x;
+        assert!(x4 > x0 + 35.0, "expected path bone to slide forward: x0={x0}, x4={x4}");
     }
 }

@@ -252,6 +252,18 @@ pub enum DslKeyTrack {
         shape: String,
         frames: Vec<ScalarKeyframe>,
     },
+    PathPosition {
+        constraint: String,
+        frames: Vec<ScalarKeyframe>,
+    },
+    PathSpacing {
+        constraint: String,
+        frames: Vec<ScalarKeyframe>,
+    },
+    PathMix {
+        constraint: String,
+        frames: Vec<crate::animation::PathMixKeyframe>,
+    },
 }
 
 /// Parse a declarative `.tendo` DSL script into a typed `DslRigSpec`.
@@ -1006,6 +1018,78 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                         shape: shape.to_string(),
                         frames,
                     });
+                } else if prop == "position"
+                    || prop == "path_position"
+                    || prop == "spacing"
+                    || prop == "path_spacing"
+                {
+                    let mut frames = Vec::new();
+                    for tok in key_tokens {
+                        let Some((ts, vs)) = tok.split_once('=') else {
+                            return Err(format!(
+                                "line {line_no}: expected time=value keyframe, got '{tok}'"
+                            ));
+                        };
+                        frames.push(ScalarKeyframe::new(
+                            parse_f32(ts, line_no)?,
+                            parse_f32(vs, line_no)?,
+                            curve,
+                        ));
+                    }
+                    if prop == "position" || prop == "path_position" {
+                        anim.keys.push(DslKeyTrack::PathPosition {
+                            constraint: obj.to_string(),
+                            frames,
+                        });
+                    } else {
+                        anim.keys.push(DslKeyTrack::PathSpacing {
+                            constraint: obj.to_string(),
+                            frames,
+                        });
+                    }
+                } else if prop == "mix" || prop == "path_mix" {
+                    let mut frames = Vec::new();
+                    for tok in key_tokens {
+                        let Some((ts, vs)) = tok.split_once('=') else {
+                            return Err(format!(
+                                "line {line_no}: expected time=(rot,x,y) keyframe, got '{tok}'"
+                            ));
+                        };
+                        let clean = vs.trim_matches(|c| c == '(' || c == ')');
+                        let parts: Vec<&str> = clean.split(',').map(str::trim).collect();
+                        let (mr, mx, my) = match parts.as_slice() {
+                            [a] => {
+                                let v = parse_f32(a, line_no)?;
+                                (v, v, v)
+                            }
+                            [a, b] => {
+                                let r = parse_f32(a, line_no)?;
+                                let xy = parse_f32(b, line_no)?;
+                                (r, xy, xy)
+                            }
+                            [a, b, c] => (
+                                parse_f32(a, line_no)?,
+                                parse_f32(b, line_no)?,
+                                parse_f32(c, line_no)?,
+                            ),
+                            _ => {
+                                return Err(format!(
+                                    "line {line_no}: expected 1..3 comma-separated floats for path mix, got '{vs}'"
+                                ));
+                            }
+                        };
+                        frames.push(crate::animation::PathMixKeyframe::new(
+                            parse_f32(ts, line_no)?,
+                            mr,
+                            mx,
+                            my,
+                            curve,
+                        ));
+                    }
+                    anim.keys.push(DslKeyTrack::PathMix {
+                        constraint: obj.to_string(),
+                        frames,
+                    });
                 } else {
                     return Err(format!("line {line_no}: unknown key property '{prop}'"));
                 }
@@ -1740,6 +1824,36 @@ pub fn compile_dsl(
                     frames,
                 } => {
                     clip.add_blendshape(slot, slot, shape, frames.clone());
+                }
+                DslKeyTrack::PathPosition { constraint, frames } => {
+                    if let Some(pi) = constraints.path.iter().position(|c| c.name == *constraint) {
+                        clip.add_path_position(pi, frames.clone());
+                    } else {
+                        return Err(format!(
+                            "anim '{}' references unknown path constraint '{}'",
+                            da.name, constraint
+                        ));
+                    }
+                }
+                DslKeyTrack::PathSpacing { constraint, frames } => {
+                    if let Some(pi) = constraints.path.iter().position(|c| c.name == *constraint) {
+                        clip.add_path_spacing(pi, frames.clone());
+                    } else {
+                        return Err(format!(
+                            "anim '{}' references unknown path constraint '{}'",
+                            da.name, constraint
+                        ));
+                    }
+                }
+                DslKeyTrack::PathMix { constraint, frames } => {
+                    if let Some(pi) = constraints.path.iter().position(|c| c.name == *constraint) {
+                        clip.add_path_mix(pi, frames.clone());
+                    } else {
+                        return Err(format!(
+                            "anim '{}' references unknown path constraint '{}'",
+                            da.name, constraint
+                        ));
+                    }
                 }
             }
         }

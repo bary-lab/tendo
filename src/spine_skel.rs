@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::animation::{
     AnimationClip, AttachmentKeyframe, ColorKeyframe, Curve, DeformKeyframe, DeformTimeline,
-    DrawOrderKeyframe, EventKeyframe, IkMixTimeline, RigAsset, ScalarKeyframe,
+    DrawOrderKeyframe, EventKeyframe, IkMixTimeline, PathMixKeyframe, RigAsset, ScalarKeyframe,
     SlotAttachmentTimeline, SlotColorTimeline, SlotTwoColorTimeline, TwoColorKeyframe,
     Vec2Keyframe, sample_scalar,
 };
@@ -52,6 +52,11 @@ const BONE_ROTATE: u8 = 0;
 const BONE_TRANSLATE: u8 = 1;
 const BONE_SCALE: u8 = 4;
 const BONE_SHEAR: u8 = 7;
+
+// Path constraint timeline type tags (official Spine 4.2 SkeletonBinary constants)
+const PATH_POSITION: u8 = 0;
+const PATH_SPACING: u8 = 1;
+const PATH_MIX: u8 = 2;
 
 // Curve tags
 const CURVE_LINEAR: u8 = 0;
@@ -820,6 +825,31 @@ fn write_curve_2d(w: &mut SkelWriter, curve: Curve, t0: f32, t1: f32, p0: Vec2, 
     }
 }
 
+fn write_curve_3d(
+    w: &mut SkelWriter,
+    curve: Curve,
+    t0: f32,
+    t1: f32,
+    v0: [f32; 3],
+    v1: [f32; 3],
+) {
+    match curve {
+        Curve::Linear => w.write_u8(CURVE_LINEAR),
+        Curve::Stepped => w.write_u8(CURVE_STEPPED),
+        Curve::Bezier(cx1, cy1, cx2, cy2) => {
+            let dt = t1 - t0;
+            w.write_u8(CURVE_BEZIER);
+            for ch in 0..3 {
+                let d = v1[ch] - v0[ch];
+                w.write_f32(t0 + cx1 * dt);
+                w.write_f32(v0[ch] + cy1 * d);
+                w.write_f32(t0 + cx2 * dt);
+                w.write_f32(v0[ch] + cy2 * d);
+            }
+        }
+    }
+}
+
 fn write_animation(
     w: &mut SkelWriter,
     rig: &RigAsset,
@@ -992,6 +1022,70 @@ fn write_animation(
         for k in &tl.frames {
             w.write_f32(k.time);
             w.write_f32(k.value);
+        }
+    }
+
+    // 3b. Path constraint timelines (`PATH_POSITION=0`, `PATH_SPACING=1`, `PATH_MIX=2`)
+    let mut p_idxs: Vec<usize> = clip
+        .path_position
+        .iter()
+        .map(|t| t.path_index)
+        .chain(clip.path_spacing.iter().map(|t| t.path_index))
+        .chain(clip.path_mix.iter().map(|t| t.path_index))
+        .collect();
+    p_idxs.sort_unstable();
+    p_idxs.dedup();
+    w.write_varint(p_idxs.len() as i32, true);
+    for pi in p_idxs {
+        let pos = clip.path_position.iter().find(|t| t.path_index == pi);
+        let sp = clip.path_spacing.iter().find(|t| t.path_index == pi);
+        let mix = clip.path_mix.iter().find(|t| t.path_index == pi);
+        let tl_cnt = usize::from(pos.is_some())
+            + usize::from(sp.is_some())
+            + usize::from(mix.is_some());
+        w.write_varint(pi as i32, true);
+        w.write_varint(tl_cnt as i32, true);
+        if let Some(tl) = pos {
+            w.write_u8(PATH_POSITION);
+            w.write_varint(tl.frames.len() as i32, true);
+            for (i, k) in tl.frames.iter().enumerate() {
+                w.write_f32(k.time);
+                w.write_f32(k.value);
+                if let Some(nxt) = tl.frames.get(i + 1) {
+                    write_curve_1d(w, k.curve, k.time, nxt.time, k.value, nxt.value);
+                }
+            }
+        }
+        if let Some(tl) = sp {
+            w.write_u8(PATH_SPACING);
+            w.write_varint(tl.frames.len() as i32, true);
+            for (i, k) in tl.frames.iter().enumerate() {
+                w.write_f32(k.time);
+                w.write_f32(k.value);
+                if let Some(nxt) = tl.frames.get(i + 1) {
+                    write_curve_1d(w, k.curve, k.time, nxt.time, k.value, nxt.value);
+                }
+            }
+        }
+        if let Some(tl) = mix {
+            w.write_u8(PATH_MIX);
+            w.write_varint(tl.frames.len() as i32, true);
+            for (i, k) in tl.frames.iter().enumerate() {
+                w.write_f32(k.time);
+                w.write_f32(k.mix_rotate);
+                w.write_f32(k.mix_x);
+                w.write_f32(k.mix_y);
+                if let Some(nxt) = tl.frames.get(i + 1) {
+                    write_curve_3d(
+                        w,
+                        k.curve,
+                        k.time,
+                        nxt.time,
+                        [k.mix_rotate, k.mix_x, k.mix_y],
+                        [nxt.mix_rotate, nxt.mix_x, nxt.mix_y],
+                    );
+                }
+            }
         }
     }
 
@@ -1873,6 +1967,125 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
         clip.ik_mix.push(IkMixTimeline { ik_index, frames });
     }
 
+    // 3b. Path constraint timelines (`PATH_POSITION=0`, `PATH_SPACING=1`, `PATH_MIX=2`)
+    let path_cnt = r.read_count(1024, "path timelines")?;
+    for _ in 0..path_cnt {
+        let pi = r.read_count(1024, "path timeline index")?;
+        let tl_cnt = r.read_count(8, "path timeline tracks")?;
+        for _ in 0..tl_cnt {
+            let tag = r.read_u8()?;
+            let frame_cnt = r.read_count(65_536, "path frames")?;
+            match tag {
+                PATH_POSITION | PATH_SPACING => {
+                    let mut raw: Vec<(f32, f32, Option<[f32; 4]>, bool)> =
+                        Vec::with_capacity(frame_cnt.min(1024));
+                    for i in 0..frame_cnt {
+                        let t = r.read_f32()?;
+                        let v = r.read_f32()?;
+                        duration = duration.max(t);
+                        let mut bez = None;
+                        let mut stepped = false;
+                        if i + 1 < frame_cnt {
+                            match r.read_u8()? {
+                                CURVE_STEPPED => stepped = true,
+                                CURVE_BEZIER => {
+                                    bez = Some([
+                                        r.read_f32()?,
+                                        r.read_f32()?,
+                                        r.read_f32()?,
+                                        r.read_f32()?,
+                                    ]);
+                                }
+                                _ => {}
+                            }
+                        }
+                        raw.push((t, v, bez, stepped));
+                    }
+                    let mut frames = Vec::with_capacity(raw.len());
+                    for i in 0..raw.len() {
+                        let (t0, v0, bez, stepped) = raw[i];
+                        let curve = if stepped {
+                            Curve::Stepped
+                        } else if let (Some(c), Some(&(t1, v1, _, _))) = (bez, raw.get(i + 1)) {
+                            let dt = (t1 - t0).max(1e-5);
+                            let dv = v1 - v0;
+                            let cx1 = ((c[0] - t0) / dt).clamp(0.0, 1.0);
+                            let cx2 = ((c[2] - t0) / dt).clamp(0.0, 1.0);
+                            let (cy1, cy2) = if dv.abs() > 1e-5 {
+                                ((c[1] - v0) / dv, (c[3] - v0) / dv)
+                            } else {
+                                (cx1, cx2)
+                            };
+                            Curve::Bezier(cx1, cy1, cx2, cy2)
+                        } else {
+                            Curve::Linear
+                        };
+                        frames.push(ScalarKeyframe::new(t0, v0, curve));
+                    }
+                    if tag == PATH_POSITION {
+                        clip.add_path_position(pi, frames);
+                    } else {
+                        clip.add_path_spacing(pi, frames);
+                    }
+                }
+                PATH_MIX => {
+                    type RawPathMix = (f32, [f32; 3], Option<[f32; 12]>, bool);
+                    let mut raw: Vec<RawPathMix> = Vec::with_capacity(frame_cnt.min(1024));
+                    for i in 0..frame_cnt {
+                        let t = r.read_f32()?;
+                        let vals = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+                        duration = duration.max(t);
+                        let mut bez = None;
+                        let mut stepped = false;
+                        if i + 1 < frame_cnt {
+                            match r.read_u8()? {
+                                CURVE_STEPPED => stepped = true,
+                                CURVE_BEZIER => {
+                                    let mut arr = [0.0f32; 12];
+                                    for slot in &mut arr {
+                                        *slot = r.read_f32()?;
+                                    }
+                                    bez = Some(arr);
+                                }
+                                _ => {}
+                            }
+                        }
+                        raw.push((t, vals, bez, stepped));
+                    }
+                    let mut frames = Vec::with_capacity(raw.len());
+                    for i in 0..raw.len() {
+                        let (t0, v0, bez, stepped) = raw[i];
+                        let curve = if stepped {
+                            Curve::Stepped
+                        } else if let (Some(c), Some(&(t1, v1, _, _))) = (bez, raw.get(i + 1)) {
+                            let dt = (t1 - t0).max(1e-5);
+                            let cx1 = ((c[0] - t0) / dt).clamp(0.0, 1.0);
+                            let cx2 = ((c[2] - t0) / dt).clamp(0.0, 1.0);
+                            let (cy1, cy2) = if (v1[0] - v0[0]).abs() > 1e-5 {
+                                let d = v1[0] - v0[0];
+                                ((c[1] - v0[0]) / d, (c[3] - v0[0]) / d)
+                            } else if (v1[1] - v0[1]).abs() > 1e-5 {
+                                let d = v1[1] - v0[1];
+                                ((c[5] - v0[1]) / d, (c[7] - v0[1]) / d)
+                            } else if (v1[2] - v0[2]).abs() > 1e-5 {
+                                let d = v1[2] - v0[2];
+                                ((c[9] - v0[2]) / d, (c[11] - v0[2]) / d)
+                            } else {
+                                (cx1, cx2)
+                            };
+                            Curve::Bezier(cx1, cy1, cx2, cy2)
+                        } else {
+                            Curve::Linear
+                        };
+                        frames.push(PathMixKeyframe::new(t0, v0[0], v0[1], v0[2], curve));
+                    }
+                    clip.add_path_mix(pi, frames);
+                }
+                other => return Err(format!("unknown path timeline tag {other} in .skel")),
+            }
+        }
+    }
+
     // 4. Deform timelines
     let def_cnt = r.read_count(4096, "deform timelines")?;
     for _ in 0..def_cnt {
@@ -2526,6 +2739,90 @@ mod tests {
                 assert!((pt.rotation - (-75.0)).abs() < 1e-5);
             }
             other => panic!("expected PointAttachment, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_spine_skel_path_timelines_roundtrip() {
+        let mut skel = SkeletonData::new("ribbon_skel");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let b0 = skel.add_bone(BoneData::new("b0", Some(root)).with_length(24.0));
+        let b1 = skel.add_bone(BoneData::new("b1", Some(b0)).with_length(24.0));
+        skel.add_slot(SlotData::new("curve_slot", root));
+        skel.default_skin.insert(
+            "curve_slot",
+            Attachment::Path(PathAttachment {
+                name: "curve_slot".into(),
+                closed: false,
+                constant_speed: true,
+                vertices: vec![
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(30.0, 40.0),
+                    Vec2::new(70.0, -40.0),
+                    Vec2::new(100.0, 0.0),
+                    Vec2::new(100.0, 0.0),
+                ],
+                lengths: vec![120.0],
+            }),
+        );
+        skel.compute_bind_poses();
+
+        let mut constraints = ConstraintRig::default();
+        constraints
+            .path
+            .push(PathConstraintData::new("ribbon_pc", vec![b0, b1], "curve_slot"));
+
+        let mut clip = AnimationClip::new("flow", 1.2, true);
+        clip.add_path_position(
+            0,
+            vec![
+                ScalarKeyframe::new(0.0, 0.1, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.6, 0.85, Curve::Stepped),
+                ScalarKeyframe::new(1.2, 0.1, Curve::Linear),
+            ],
+        );
+        clip.add_path_spacing(
+            0,
+            vec![
+                ScalarKeyframe::new(0.0, 16.0, Curve::Linear),
+                ScalarKeyframe::new(1.2, 32.0, Curve::Linear),
+            ],
+        );
+        clip.add_path_mix(
+            0,
+            vec![
+                PathMixKeyframe::new(0.0, 1.0, 1.0, 0.9, Curve::EASE_OUT),
+                PathMixKeyframe::new(1.2, 0.25, 0.5, 0.75, Curve::Linear),
+            ],
+        );
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let bytes = export_spine_skel(&rig);
+        let rt = import_spine_skel(&bytes, "ribbon_rt").expect("import path skel");
+        let rc = &rt.animations[0];
+        assert_eq!(rc.path_position.len(), 1);
+        assert_eq!(rc.path_spacing.len(), 1);
+        assert_eq!(rc.path_mix.len(), 1);
+        assert_eq!(rc.path_position[0].frames.len(), 3);
+        assert_eq!(rc.path_position[0].frames[1].curve, Curve::Stepped);
+        assert!((rc.path_position[0].frames[1].value - 0.85).abs() < 1e-5);
+        assert!((rc.path_spacing[0].frames[1].value - 32.0).abs() < 1e-5);
+        assert!((rc.path_mix[0].frames[0].mix_y - 0.9).abs() < 1e-5);
+        assert!((rc.path_mix[0].frames[1].mix_rotate - 0.25).abs() < 1e-5);
+        assert!((rc.path_mix[0].frames[1].mix_x - 0.5).abs() < 1e-5);
+        assert!((rc.path_mix[0].frames[1].mix_y - 0.75).abs() < 1e-5);
+        if let Curve::Bezier(cx1, cy1, cx2, cy2) = rc.path_mix[0].frames[0].curve {
+            assert!((cx1 - 0.0).abs() < 1e-3 && (cy1 - 0.0).abs() < 1e-3);
+            assert!((cx2 - 0.35).abs() < 1e-3 && (cy2 - 1.0).abs() < 1e-3);
+        } else {
+            panic!("expected Bezier curve on path_mix frame 0");
         }
     }
 }
