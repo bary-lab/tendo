@@ -632,6 +632,10 @@ pub struct MasterSheetConfig {
     /// Grid columns (`0` chooses a balanced near-square column count).
     pub cols: usize,
     pub autocrop: bool,
+    /// Optional alpha-edge RGB bleed radius in pixels (`0` = disabled).
+    pub bleed: usize,
+    /// Optional conversion to GPU premultiplied alpha (`rgb' = round(rgb * a / 255)`).
+    pub premultiply: bool,
     pub format: MasterSheetFormat,
 }
 
@@ -644,6 +648,8 @@ impl Default for MasterSheetConfig {
             ssaa: 1,
             cols: 0,
             autocrop: false,
+            bleed: 0,
+            premultiply: false,
             format: MasterSheetFormat::All,
         }
     }
@@ -794,8 +800,14 @@ pub fn export_master_sprite_sheet(
     } else {
         (all_frames.len() as f32).sqrt().ceil().max(1.0) as usize
     };
-    let (sheet, rects, crop_x, crop_y, src_w, src_h, fw, fh) =
+    let (mut sheet, rects, crop_x, crop_y, src_w, src_h, fw, fh) =
         pack_sprite_sheet_grid(&all_frames, cols, cfg.autocrop)?;
+    if cfg.bleed > 0 {
+        sheet.bleed_alpha_edges(cfg.bleed);
+    }
+    if cfg.premultiply {
+        sheet.premultiply_alpha();
+    }
     let (sw, sh) = (sheet.width, sheet.height);
 
     let out_p = out_dir.as_ref();
@@ -3531,6 +3543,7 @@ mod html_tests {
             cols: 4,
             autocrop: true,
             format: MasterSheetFormat::All,
+            ..Default::default()
         };
         let rep = export_master_sprite_sheet(&rig, &atlas, &cfg, &dir).unwrap();
         // idle: 3f [0..=2], walk: 6f [3..=8], attack: 3f [9..=11] -> total 12 frames
@@ -3659,6 +3672,7 @@ mod html_tests {
             cols: 0,
             autocrop: false,
             format: MasterSheetFormat::Godot,
+            ..Default::default()
         };
         let rep = export_master_sprite_sheet(&rig, &atlas, &cfg, &dir).unwrap();
         assert_eq!(rep.total_frames, 3);
@@ -3742,6 +3756,7 @@ mod html_tests {
             cols: 2,
             autocrop: true,
             format: MasterSheetFormat::Unity,
+            ..Default::default()
         };
         let rep = export_master_sprite_sheet(&rig, &atlas, &cfg, &dir).unwrap();
         assert_eq!(rep.total_frames, 4);

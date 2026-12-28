@@ -5,12 +5,12 @@ use std::process::ExitCode;
 
 use tendo::animation::{
     AnimationState, ApplyParams, MixBlend, ProceduralAnimConfig, ProceduralAnimKind, PruneOptions,
-    RenameSpec, TrackEntry, add_procedural_clip, bake_ik_to_fk, bake_physics_to_keyframes,
-    bake_transition_clip, compose_skins, concat_clips, count_clip_keyframes,
-    event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet, extract_frame_hitboxes,
-    extract_pose_clip, filter_clips, format_event_cue_sheet_csv, heal_loop_seam, merge_clips,
-    mirror_rig_x, optimize_rig, prune_rig_assets, rename_rig_symbols, retarget_animation,
-    retime_clip, scale_rig, slice_clip,
+    RenameSpec, TrackEntry, add_procedural_clip, bake_all_constraints, bake_ik_to_fk,
+    bake_physics_to_keyframes, bake_transition_clip, compose_skins, concat_clips,
+    count_clip_keyframes, event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet,
+    extract_frame_hitboxes, extract_pose_clip, filter_clips, format_event_cue_sheet_csv,
+    heal_loop_seam, merge_clips, mirror_rig_x, optimize_rig, prune_rig_assets, rename_rig_symbols,
+    retarget_animation, retime_clip, scale_rig, slice_clip,
 };
 use tendo::atlas::{scale_atlas, unpack_atlas_file};
 use tendo::autorig::infer_auto_rig_from_path;
@@ -76,6 +76,7 @@ USAGE:
   tendo scale        <in.tendo|json|skel> --factor <0.5> [--atlas <in.atlas>] --out <out.json|skel>
   tendo bake-physics <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out.json|skel> [--json]
   tendo bake-ik      <in.tendo|json|skel> [--clip <name>] [--fps 30] [--tolerance 0.05] [--strip-ik] --out <out.json|skel> [--json]
+  tendo bake-all     <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] --out <out.json|skel> [--json]
   tendo merge-clips  <base> --from <extra1> [--from <extra2>...] [--overwrite] [--keep <a,b>] [--drop <c>] --out <out.json|skel> [--json]
   tendo auto-weight  <in.tendo|json|skel> --slot <slot> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] --out <out.json|skel> [--json]
   tendo auto-anim    <in.tendo|json|skel> --kind idle|walk|run|jump|attack|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out.json|skel> [--json]
@@ -83,9 +84,10 @@ USAGE:
   tendo slice        <in.tendo|json|skel> --clip <name> --start <sec> --end <sec> --name <new_clip> [--only] --out <out.json|skel>
   tendo concat       <in.tendo|json|skel> --clips <a,b,c> [--crossfade 0.0] --name <combo> [--only] --out <out.json|skel>
   tendo pose         <in.tendo|json|skel> --clip <name> --time <sec> [--name <pose>] [--out <out.json|skel>] [--png <portrait.png> --autocrop]
-  tendo sheet        <in.tendo|json|skel> [--clips a,b,c] [--fps 24] [--size 256] [--autocrop] [--format all|aseprite|texturepacker|godot|unity] --out <dir>
+  tendo sheet        <in.tendo|json|skel> [--clips a,b,c] [--fps 24] [--size 256] [--autocrop] [--bleed <px>] [--premultiply] [--format all|aseprite|texturepacker|godot|unity] --out <dir>
   tendo rename       <in.tendo|json|skel> [--bones a=b] [--slots a=b] [--clips a=b] [--skins a=b] --out <out.json|skel>
   tendo batch        <input_dir> --out <out_dir> [--prune] [--optimize <tol>] [--scale <f>] [--format json|skel] [--json]
+  tendo atlas-fix    <in.png> --out <out.png> [--bleed 2] [--premultiply]
   tendo budget       <file_or_dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]
   tendo codegen      <in.tendo|json|skel> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]
   tendo convert      <in.tendo|json|skel> --out <out.json|skel> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
@@ -1435,6 +1437,8 @@ fn run_sheet(args: &[String]) -> Result<(), String> {
     let ssaa = flag_usize(args, "--ssaa", 1) as u32;
     let cols = flag_usize(args, "--cols", 0);
     let autocrop = has_flag(args, "--autocrop");
+    let bleed = flag_usize(args, "--bleed", 0);
+    let premultiply = has_flag(args, "--premultiply");
     let format = MasterSheetFormat::parse(flag_value(args, "--format").unwrap_or("all"))?;
     let as_json = has_flag(args, "--json");
 
@@ -1449,6 +1453,8 @@ fn run_sheet(args: &[String]) -> Result<(), String> {
         ssaa,
         cols,
         autocrop,
+        bleed,
+        premultiply,
         format,
     };
     let rep = export_master_sprite_sheet(&rig, &atlas, &cfg, out_dir)?;
@@ -1538,6 +1544,80 @@ fn run_bake_ik(args: &[String]) -> Result<(), String> {
             first.format_human()
         );
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_bake_all(args: &[String]) -> Result<(), String> {
+    let input_path = req_input(args, "bake-all")?;
+    let out_path = flag_req(args, "--out")?;
+    let clip_filter = flag_value(args, "--clip");
+    let fps = flag_f32(args, "--fps", 30.0);
+    let warmup = flag_usize(args, "--warmup", 2);
+    let tol = flag_f32(args, "--tolerance", 0.05);
+    let strip = !has_flag(args, "--keep-constraints");
+    let as_json = has_flag(args, "--json");
+    let v38 = parse_spine_v38(args)?;
+
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let names: Vec<String> = if let Some(cn) = clip_filter {
+        vec![cn.to_string()]
+    } else {
+        rig.animations.iter().map(|a| a.name.clone()).collect()
+    };
+    if names.is_empty() {
+        return Err("rig contains no animations to bake".into());
+    }
+    let mut reports = Vec::with_capacity(names.len());
+    for (i, cn) in names.iter().enumerate() {
+        let do_strip = strip && i + 1 == names.len();
+        let (next, rep) = bake_all_constraints(&rig, cn, fps, warmup, tol, do_strip)?;
+        rig = next;
+        reports.push(rep);
+    }
+    let sz = write_rig_output_ver(&rig, out_path, v38)?;
+    if as_json {
+        let val = if reports.len() == 1 {
+            reports[0].to_json()
+        } else {
+            tendo::json::JsonValue::Array(reports.iter().map(|r| r.to_json()).collect())
+        };
+        println!("{}", val.to_json_string(true));
+    } else if let Some(first) = reports.first() {
+        println!(
+            "bake-all -> {out_path} ({} clip(s), {}, {sz} B)",
+            reports.len(),
+            first.format_human()
+        );
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_atlas_fix(args: &[String]) -> Result<(), String> {
+    let in_png = req_input(args, "atlas-fix")?;
+    let out_png = flag_req(args, "--out")?;
+    let premul = has_flag(args, "--premultiply");
+    let bleed_opt = flag_value(args, "--bleed");
+    let bleed: usize = match bleed_opt {
+        Some(v) => v
+            .parse()
+            .map_err(|_| format!("invalid --bleed value '{v}'"))?,
+        None => if premul { 0 } else { 2 },
+    };
+
+    let mut img = tendo::image::RgbaImage::load_png(in_png)?;
+    if bleed > 0 {
+        img.bleed_alpha_edges(bleed);
+    }
+    if premul {
+        img.premultiply_alpha();
+    }
+    img.save_png(out_png)?;
+    println!(
+        "atlas-fix -> {out_png} ({}x{}, bleed={bleed}, premultiply={premul})",
+        img.width, img.height
+    );
     Ok(())
 }
 
@@ -2417,6 +2497,7 @@ fn main() -> ExitCode {
         "scale" => run_scale(&args[1..]),
         "bake-physics" => run_bake_physics(&args[1..]),
         "bake-ik" => run_bake_ik(&args[1..]),
+        "bake-all" => run_bake_all(&args[1..]),
         "merge-clips" => run_merge_clips(&args[1..]),
         "auto-weight" => run_auto_weight(&args[1..]),
         "auto-anim" => run_auto_anim(&args[1..]),
@@ -2427,6 +2508,7 @@ fn main() -> ExitCode {
         "sheet" => run_sheet(&args[1..]),
         "rename" => run_rename(&args[1..]),
         "batch" => run_batch(&args[1..]),
+        "atlas-fix" => run_atlas_fix(&args[1..]),
         "budget" => run_budget(&args[1..]),
         "codegen" => run_codegen(&args[1..]),
         "convert" => run_convert(&args[1..]),

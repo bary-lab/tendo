@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "tendo"
-version = "4.5.25"
+version = "4.5.26"
 dependencies = [
  "miniz_oxide",
 ]

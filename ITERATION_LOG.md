@@ -674,3 +674,16 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **962 KB** (`985,104 B`, `<= 975 KB`), `release` (full): **1,126 KB** (`1,152,816 B`, **`0 KB` growth** vs `v4.5.24`, `<= 1.15 MB`!).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
   - **185/185 full tests** (140 unit + 36 E2E integration + 9 stress/fuzz) & **140/140 lite tests** (132 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.26 — Universal All-Constraint Baker (`tendo bake-all`) & GPU Anti-Fringe Alpha Bleed / PMA (`tendo atlas-fix`) — **191 Full / 144 Lite Milestone!**
+- **Universal All-Constraint-to-FK Baker (`BakeAllReport`, `bake_all_constraints` + `tendo bake-all`) (`src/animation.rs`, `src/main.rs`)**:
+  - Evaluates ALL live constraints simultaneously (1/2-Bone IK, FABRIK, Transform, Path, and Physics with periodic `warmup_loops` convergence), records shortest-arc unwrapped local bone TRS+Shear deltas, simplifies with lossless RDP decimation, and strips all live constraints & constraint timelines (`ik_mix`, `path_*`, `physics`) to produce 0-constraint 100% deterministic pure-FK assets (verified `< 0.2°` / `< 0.05 px` parity on mixed IK+Transform+Path rigs, compatible with Spine 4.2 `.skel` & `--spine-version 3.8`).
+  - Wired CLI `tendo bake-all <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--keep-constraints] [--spine-version 3.8|4.2] --out <out.json|skel> [--json]`.
+- **GPU Anti-Fringe Alpha-Edge RGB Bleed & Premultiplied-Alpha Processor (`RgbaImage::bleed_alpha_edges`, `RgbaImage::premultiply_alpha` + `tendo atlas-fix` + `tendo sheet --bleed --premultiply`) (`src/image.rs`, `src/export.rs`, `src/main.rs`)**:
+  - `bleed_alpha_edges(radius)` dilates opaque/semi-transparent RGB colors outward into `alpha == 0` neighbor rings by `radius` pixels while strictly preserving `alpha == 0` and leaving opaque pixels 100% untouched (eliminating dark bilinear-filtering halos on GPUs).
+  - `premultiply_alpha()` performs exact rounded PMA conversion (`rgb' = round(rgb * a / 255)`) matching Spine runtime default PMA pipelines.
+  - Wired standalone CLI `tendo atlas-fix <in.png> --out <out.png> [--bleed 2] [--premultiply]` and optional `--bleed <px>` / `--premultiply` flags on `tendo sheet`.
+- **Verified Footprint & Tests (191 Full / 144 Lite Milestone!)**:
+  - `release-lite`: **962 KB** (`985,184 B`, **`0 KB` growth** vs `v4.5.25`, `<= 985 KB`), `release` (full): **1,142 KB** (`1,169,408 B`, `1.12 MB <= 1.16 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
+  - **191/191 full tests** (144 unit + 38 E2E integration + 9 stress/fuzz) & **144/144 lite tests** (136 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

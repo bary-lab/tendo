@@ -3550,3 +3550,230 @@ fn cli_batch_processes_directory_writes_batch_report_and_handles_corrupt_file_gr
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_bake_all_exports_zero_constraint_fk_skel_and_spine_38_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, ApplyParams, Curve, MixBlend, RigAsset, ScalarKeyframe, Vec2Keyframe};
+    use tendo::constraints::{ConstraintRig, IkConstraintData, PathConstraintData, TransformConstraintData};
+    use tendo::math::{Vec2, shortest_angle_delta_deg};
+    use tendo::skeleton::{Attachment, BoneData, PathAttachment, SkeletonData, SkeletonPose, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4526_bake_all");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("all_c");
+    let root = s.add_bone(BoneData::new("root", None));
+    let upper = s.add_bone(BoneData::new("upper", Some(root)).with_length(40.0));
+    let lower = s.add_bone(BoneData::new("lower", Some(upper)).with_pos(40.0, 0.0).with_length(35.0));
+    let target = s.add_bone(BoneData::new("target", Some(root)).with_pos(55.0, 15.0));
+    let follower = s.add_bone(BoneData::new("follower", Some(root)).with_pos(-20.0, 10.0).with_length(25.0));
+    let slider = s.add_bone(BoneData::new("slider", Some(root)).with_length(20.0));
+    s.add_slot(SlotData::new("track", root));
+    s.default_skin.insert(
+        "track",
+        Attachment::Path(PathAttachment {
+            name: "track".into(),
+            closed: false,
+            constant_speed: true,
+            vertices: vec![
+                Vec2::new(0.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(20.0, 10.0),
+                Vec2::new(40.0, 10.0), Vec2::new(60.0, 0.0), Vec2::new(80.0, 0.0),
+            ],
+            lengths: vec![62.0],
+        }),
+    );
+    s.compute_bind_poses();
+
+    let mut clip = AnimationClip::new("act", 0.5, false);
+    clip.add_translate(target, vec![Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear), Vec2Keyframe::new(0.5, -10.0, 20.0, Curve::Linear)]);
+    clip.add_rotate(target, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(0.5, 40.0, Curve::Linear)]);
+    clip.add_path_position(0, vec![ScalarKeyframe::new(0.0, 0.1, Curve::Linear), ScalarKeyframe::new(0.5, 0.8, Curve::Linear)]);
+
+    let mut constraints = ConstraintRig::default();
+    constraints.ik.push(IkConstraintData::two_bone("arm_ik", upper, lower, target, true));
+    let mut xf = TransformConstraintData::new("xf", vec![follower], target);
+    xf.translate_mix_x = 0.0;
+    xf.translate_mix_y = 0.0;
+    constraints.transform.push(xf);
+    constraints.path.push(PathConstraintData::new("pth", vec![slider], "track"));
+
+    let rig = RigAsset {
+        skeleton: s,
+        constraints,
+        physics_chains: Vec::new(),
+        animations: vec![clip],
+    };
+
+    let in_json = dir.join("in.json");
+    let out_skel = dir.join("pure_fk.skel");
+    let out_38 = dir.join("pure_fk_38.json");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let o1 = Command::new(bin)
+        .args(["bake-all", in_json.to_str().unwrap(), "--fps", "60", "--tolerance", "0.01", "--out", out_skel.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run tendo bake-all skel");
+    assert!(o1.status.success(), "bake-all failed: {}", String::from_utf8_lossy(&o1.stderr));
+
+    let baked = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "rt").unwrap();
+    assert!(baked.constraints.ik.is_empty());
+    assert!(baked.constraints.transform.is_empty());
+    assert!(baked.constraints.path.is_empty());
+
+    let mut p_live = SkeletonPose::from_data(&rig.skeleton);
+    let mut c_live = rig.constraints.clone();
+    rig.animations[0].apply(&rig.skeleton, &mut p_live, Some(&mut c_live), ApplyParams { time: 0.25, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+    p_live.update_world_transforms(&rig.skeleton);
+    c_live.apply_all(&rig.skeleton, &mut p_live);
+
+    let mut p_fk = SkeletonPose::from_data(&baked.skeleton);
+    baked.animations[0].apply(&baked.skeleton, &mut p_fk, None, ApplyParams { time: 0.25, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+    p_fk.update_world_transforms(&baked.skeleton);
+
+    for &bi in &[upper, lower, follower, slider] {
+        let d_rot = shortest_angle_delta_deg(p_live.bones[bi].world.world_rotation_x_deg(), p_fk.bones[bi].world.world_rotation_x_deg()).abs();
+        let d_pos = p_live.bones[bi].world_origin().distance(p_fk.bones[bi].world_origin());
+        assert!(d_rot < 0.2 && d_pos < 0.05, "bone {bi}: rot={d_rot} pos={d_pos}");
+    }
+
+    // Also verify `--spine-version 3.8` pure-FK export
+    let o2 = Command::new(bin)
+        .args(["bake-all", in_json.to_str().unwrap(), "--spine-version", "3.8", "--out", out_38.to_str().unwrap()])
+        .output()
+        .expect("run tendo bake-all 3.8");
+    assert!(o2.status.success());
+    let s38 = fs::read_to_string(&out_38).unwrap();
+    assert!(s38.contains("3.8.99"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_atlas_fix_and_sheet_bleed_premultiply_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, RigAsset};
+    use tendo::atlas::pack_atlas;
+    use tendo::constraints::ConstraintRig;
+    use tendo::image::{LayerImage, RgbaImage};
+    use tendo::math::Color;
+    use tendo::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4526_atlas_fix");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Standalone `tendo atlas-fix --bleed 2` & `--premultiply`
+    let mut raw = RgbaImage::new(11, 11);
+    raw.set_pixel(5, 5, [200, 100, 50, 255]);
+    raw.set_pixel(6, 5, [200, 100, 50, 128]);
+    let in_png = dir.join("sprite.png");
+    let bled_png = dir.join("sprite_bled.png");
+    let pma_png = dir.join("sprite_pma.png");
+    raw.save_png(&in_png).unwrap();
+
+    let o_bleed = Command::new(bin)
+        .args(["atlas-fix", in_png.to_str().unwrap(), "--out", bled_png.to_str().unwrap(), "--bleed", "2"])
+        .output()
+        .expect("run tendo atlas-fix bleed");
+    assert!(o_bleed.status.success(), "atlas-fix failed: {}", String::from_utf8_lossy(&o_bleed.stderr));
+    let bled = RgbaImage::load_png(&bled_png).unwrap();
+    assert_eq!(bled.get_pixel(5, 5), [200, 100, 50, 255]);
+    assert_eq!(bled.get_pixel(4, 5), [200, 100, 50, 0]);
+    assert_eq!(bled.get_pixel(3, 5), [200, 100, 50, 0]);
+    assert_eq!(bled.get_pixel(2, 5), [0, 0, 0, 0]);
+
+    let o_pma = Command::new(bin)
+        .args(["atlas-fix", in_png.to_str().unwrap(), "--out", pma_png.to_str().unwrap(), "--premultiply"])
+        .output()
+        .expect("run tendo atlas-fix pma");
+    assert!(o_pma.status.success());
+    let pma = RgbaImage::load_png(&pma_png).unwrap();
+    assert_eq!(pma.get_pixel(5, 5), [200, 100, 50, 255]);
+    assert_eq!(pma.get_pixel(6, 5), [100, 50, 25, 128]);
+    assert_eq!(pma.get_pixel(0, 0), [0, 0, 0, 0]);
+
+    // 2. `tendo sheet --bleed 2` produces transparent halo with non-zero bled RGB
+    let mut tex = RgbaImage::new(24, 24);
+    for y in 6..18 {
+        for x in 6..18 {
+            tex.set_pixel(x, y, [220, 60, 180, 255]);
+        }
+    }
+    let atlas = pack_atlas(
+        "bleed_rig.png",
+        &[LayerImage {
+            name: "gem".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: tex,
+        }],
+        2,
+        true,
+        true,
+    )
+    .unwrap();
+    atlas.save(&dir, "bleed_rig.atlas").unwrap();
+    let mut s = SkeletonData::new("bleed_rig");
+    s.width = 64.0;
+    s.height = 64.0;
+    let r = s.add_bone(BoneData::new("root", None));
+    s.add_slot(SlotData::new("gem", r));
+    s.default_skin.insert(
+        "gem",
+        Attachment::Region(RegionAttachment {
+            name: "gem".into(),
+            region_name: "gem".into(),
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 24.0,
+            height: 24.0,
+            color: Color::WHITE,
+        }),
+    );
+    s.compute_bind_poses();
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![AnimationClip::new("idle", 0.2, true)],
+    };
+    let rig_json = dir.join("bleed_rig.json");
+    fs::write(&rig_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+    let sheet_out = dir.join("sheet_bled");
+    let o_sh = Command::new(bin)
+        .args([
+            "sheet",
+            rig_json.to_str().unwrap(),
+            "--fps",
+            "10",
+            "--size",
+            "64",
+            "--bleed",
+            "2",
+            "--format",
+            "unity",
+            "--out",
+            sheet_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tendo sheet --bleed");
+    assert!(o_sh.status.success(), "sheet --bleed failed: {}", String::from_utf8_lossy(&o_sh.stderr));
+    let sh_img = RgbaImage::load_png(sheet_out.join("master_sheet.png")).unwrap();
+    assert!(
+        sh_img.data.chunks_exact(4).any(|px| px[3] == 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0)),
+        "master_sheet.png with --bleed 2 must contain alpha==0 pixels with bled RGB"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

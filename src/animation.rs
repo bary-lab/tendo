@@ -6650,6 +6650,311 @@ pub fn bake_ik_to_fk(
     ))
 }
 
+/// Report returned by [`bake_all_constraints`] / `tendo bake-all`.
+#[derive(Debug, Clone)]
+pub struct BakeAllReport {
+    pub clip_name: String,
+    pub baked_bones: Vec<String>,
+    pub sampled_frames: usize,
+    pub keyframes_before_simplify: usize,
+    pub keyframes_after_simplify: usize,
+    pub stripped_constraints: usize,
+}
+
+impl BakeAllReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        JsonValue::obj(vec![
+            ("clip", JsonValue::String(self.clip_name.clone())),
+            (
+                "bakedBones",
+                JsonValue::Array(
+                    self.baked_bones
+                        .iter()
+                        .map(|n| JsonValue::String(n.clone()))
+                        .collect(),
+                ),
+            ),
+            ("sampledFrames", JsonValue::int(self.sampled_frames as i64)),
+            (
+                "keyframesBefore",
+                JsonValue::int(self.keyframes_before_simplify as i64),
+            ),
+            (
+                "keyframesAfter",
+                JsonValue::int(self.keyframes_after_simplify as i64),
+            ),
+            (
+                "strippedConstraints",
+                JsonValue::int(self.stripped_constraints as i64),
+            ),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "clip='{}' bones={} frames={} keys={}->{} stripped_constraints={}",
+            self.clip_name,
+            self.baked_bones.len(),
+            self.sampled_frames,
+            self.keyframes_before_simplify,
+            self.keyframes_after_simplify,
+            self.stripped_constraints
+        )
+    }
+}
+
+/// Universal constraint baker: evaluates ALL live constraints (1/2-Bone IK, FABRIK, Transform,
+/// Path, and Physics with `warmup_loops` convergence), bakes solved local bone TRS+Shear deltas
+/// (with shortest-arc rotation unwrapping) into deterministic pure-FK Spine 4.2 keyframes with
+/// lossless RDP decimation, and optionally strips ALL constraints + constraint timelines for
+/// zero-constraint 100% deterministic playback in any runtime (including Spine 3.8).
+pub fn bake_all_constraints(
+    rig: &RigAsset,
+    clip_name: &str,
+    fps: f32,
+    warmup_loops: usize,
+    simplify_tolerance: f32,
+    strip_constraints: bool,
+) -> Result<(RigAsset, BakeAllReport), String> {
+    let clip_idx = rig
+        .find_animation(clip_name)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    let skel = &rig.skeleton;
+    let n_bones = skel.bones.len();
+
+    let total_constraints = rig.constraints.ik.len()
+        + rig.constraints.fabrik.len()
+        + rig.constraints.transform.len()
+        + rig.constraints.path.len()
+        + rig.constraints.physics.len()
+        + rig.physics_chains.len();
+
+    let mut ctrl_bones: Vec<usize> = Vec::new();
+    for c in &rig.constraints.ik {
+        ctrl_bones.extend(c.bones.iter().copied().filter(|&b| b < n_bones));
+    }
+    for c in &rig.constraints.fabrik {
+        ctrl_bones.extend(c.bones.iter().copied().filter(|&b| b < n_bones));
+    }
+    for c in &rig.constraints.transform {
+        ctrl_bones.extend(c.bones.iter().copied().filter(|&b| b < n_bones));
+    }
+    for c in &rig.constraints.path {
+        ctrl_bones.extend(c.bones.iter().copied().filter(|&b| b < n_bones));
+    }
+    for c in &rig.constraints.physics {
+        if c.bone_index < n_bones {
+            ctrl_bones.push(c.bone_index);
+        }
+    }
+    for ch in &rig.physics_chains {
+        ctrl_bones.extend(ch.bones.iter().copied().filter(|&b| b < n_bones));
+    }
+    crate::math::compact_sort(&mut ctrl_bones);
+    ctrl_bones.dedup();
+
+    let mut out = rig.clone();
+    let Some(src_clip) = rig.animations.get(clip_idx) else {
+        return Err(format!("animation '{clip_name}' not found"));
+    };
+    let clip_dur = src_clip.duration.max(1e-4);
+    let clip_looped = src_clip.looped;
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let n_steps = ((clip_dur * fps).round() as usize).max(2);
+    let dt = clip_dur / n_steps as f32;
+
+    let has_phys = !rig.physics_chains.is_empty() || !rig.constraints.physics.is_empty();
+    let mut samples: Vec<(f32, SkeletonPose)> = Vec::with_capacity(n_steps + 1);
+    if !ctrl_bones.is_empty() {
+        if has_phys {
+            let mut st = AnimationState::default();
+            st.set_track(TrackEntry::new(0, clip_idx));
+            let (poses, _) = rig.bake_sequence(&st, clip_dur, n_steps, warmup_loops, false);
+            for (fi, p) in poses.iter().enumerate() {
+                samples.push((fi as f32 * dt, p.clone()));
+            }
+            if let Some(close_p) = if clip_looped { poses.first() } else { poses.last() } {
+                samples.push((clip_dur, close_p.clone()));
+            }
+        } else {
+            let mut eval_clip = src_clip.clone();
+            eval_clip.looped = false;
+            for fi in 0..=n_steps {
+                let t = if fi == n_steps {
+                    clip_dur
+                } else {
+                    fi as f32 * dt
+                };
+                let mut pose = SkeletonPose::from_data(skel);
+                let mut constraints = rig.constraints.clone();
+                eval_clip.apply(
+                    skel,
+                    &mut pose,
+                    Some(&mut constraints),
+                    ApplyParams {
+                        time: t,
+                        alpha: 1.0,
+                        blend: MixBlend::Replace,
+                        bone_mask: None,
+                    },
+                );
+                pose.update_world_transforms(skel);
+                constraints.apply_all(skel, &mut pose);
+                samples.push((t, pose));
+            }
+        }
+    }
+
+    let tol = simplify_tolerance.max(0.0);
+    let mut keys_before = 0usize;
+    let mut keys_after = 0usize;
+    let mut baked_names = Vec::with_capacity(ctrl_bones.len());
+
+    if let Some(dst_clip) = out.animations.get_mut(clip_idx) {
+        for &bi in &ctrl_bones {
+            let Some(setup_b) = skel.bones.get(bi) else {
+                continue;
+            };
+            baked_names.push(setup_b.name.clone());
+
+            let mut rot_frames = Vec::with_capacity(samples.len());
+            let mut tr_frames = Vec::with_capacity(samples.len());
+            let mut sc_frames = Vec::with_capacity(samples.len());
+            let mut sh_frames = Vec::with_capacity(samples.len());
+            let mut has_tr = false;
+            let mut has_sc = false;
+            let mut has_sh = false;
+            let mut prev_rot = 0.0f32;
+
+            for (fi, (t, pose)) in samples.iter().enumerate() {
+                let Some(bp) = pose.bones.get(bi) else {
+                    continue;
+                };
+                let raw = shortest_angle_delta_deg(setup_b.rotation, bp.rotation);
+                let val = if fi == 0 {
+                    raw
+                } else {
+                    prev_rot + shortest_angle_delta_deg(prev_rot, raw)
+                };
+                prev_rot = val;
+                rot_frames.push(ScalarKeyframe::new(*t, val, Curve::Linear));
+
+                let dx = bp.x - setup_b.x;
+                let dy = bp.y - setup_b.y;
+                if dx.abs().max(dy.abs()) > 1e-4 {
+                    has_tr = true;
+                }
+                tr_frames.push(Vec2Keyframe::new(*t, dx, dy, Curve::Linear));
+
+                let sx = if setup_b.scale_x.abs() > 1e-5 {
+                    bp.scale_x / setup_b.scale_x
+                } else {
+                    bp.scale_x
+                };
+                let sy = if setup_b.scale_y.abs() > 1e-5 {
+                    bp.scale_y / setup_b.scale_y
+                } else {
+                    bp.scale_y
+                };
+                if (sx - 1.0).abs().max((sy - 1.0).abs()) > 1e-4 {
+                    has_sc = true;
+                }
+                sc_frames.push(Vec2Keyframe::new(*t, sx, sy, Curve::Linear));
+
+                let shx = wrap_angle_deg(bp.shear_x - setup_b.shear_x);
+                let shy = wrap_angle_deg(bp.shear_y - setup_b.shear_y);
+                if shx.abs().max(shy.abs()) > 1e-4 {
+                    has_sh = true;
+                }
+                sh_frames.push(Vec2Keyframe::new(*t, shx, shy, Curve::Linear));
+            }
+
+            keys_before += rot_frames.len();
+            if tol > 0.0 {
+                decimate_scalar_frames(&mut rot_frames, tol);
+            }
+            keys_after += rot_frames.len();
+            dst_clip.bone_rotate.retain(|tl| tl.bone_index != bi);
+            dst_clip.bone_rotate.push(BoneRotateTimeline {
+                bone_index: bi,
+                frames: rot_frames,
+            });
+
+            if has_tr {
+                keys_before += tr_frames.len();
+                if tol > 0.0 {
+                    decimate_vec2_frames(&mut tr_frames, tol);
+                }
+                keys_after += tr_frames.len();
+                dst_clip.bone_translate.retain(|tl| tl.bone_index != bi);
+                dst_clip.bone_translate.push(BoneTranslateTimeline {
+                    bone_index: bi,
+                    frames: tr_frames,
+                });
+            }
+            if has_sc {
+                keys_before += sc_frames.len();
+                if tol > 0.0 {
+                    decimate_vec2_frames(&mut sc_frames, tol * 0.01);
+                }
+                keys_after += sc_frames.len();
+                dst_clip.bone_scale.retain(|tl| tl.bone_index != bi);
+                dst_clip.bone_scale.push(BoneScaleTimeline {
+                    bone_index: bi,
+                    frames: sc_frames,
+                });
+            }
+            if has_sh {
+                keys_before += sh_frames.len();
+                if tol > 0.0 {
+                    decimate_vec2_frames(&mut sh_frames, tol);
+                }
+                keys_after += sh_frames.len();
+                dst_clip.bone_shear.retain(|tl| tl.bone_index != bi);
+                dst_clip.bone_shear.push(BoneShearTimeline {
+                    bone_index: bi,
+                    frames: sh_frames,
+                });
+            }
+        }
+    }
+
+    let mut stripped = 0usize;
+    if strip_constraints {
+        stripped = total_constraints;
+        out.constraints.ik.clear();
+        out.constraints.fabrik.clear();
+        out.constraints.transform.clear();
+        out.constraints.path.clear();
+        out.constraints.physics.clear();
+        out.physics_chains.clear();
+        for clip in &mut out.animations {
+            clip.ik_mix.clear();
+            clip.path_position.clear();
+            clip.path_spacing.clear();
+            clip.path_mix.clear();
+            clip.physics.clear();
+        }
+    }
+
+    Ok((
+        out,
+        BakeAllReport {
+            clip_name: clip_name.to_string(),
+            baked_bones: baked_names,
+            sampled_frames: samples.len(),
+            keyframes_before_simplify: keys_before,
+            keyframes_after_simplify: keys_after,
+            stripped_constraints: stripped,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9158,5 +9463,156 @@ mod tests {
         assert!(bake_ik_to_fk(&rig, "missing", 30.0, 0.01, true).is_err());
         let (_, noop) = bake_ik_to_fk(&baked, "whip", 30.0, 0.01, true).unwrap();
         assert_eq!(noop.baked_bones.len(), 0);
+    }
+
+    #[test]
+    fn bake_all_constraints_bakes_mixed_ik_transform_path_under_02_deg_and_strips_all() {
+        use crate::constraints::{IkConstraintData, PathConstraintData, TransformConstraintData};
+        use crate::skeleton::{Attachment, PathAttachment, SlotData};
+
+        let mut s = SkeletonData::new("mixed_rig");
+        let root = s.add_bone(BoneData::new("root", None));
+        let upper = s.add_bone(BoneData::new("upper", Some(root)).with_length(40.0));
+        let lower = s.add_bone(BoneData::new("lower", Some(upper)).with_pos(40.0, 0.0).with_length(35.0));
+        let target = s.add_bone(BoneData::new("target", Some(root)).with_pos(55.0, 15.0));
+        let follower = s.add_bone(BoneData::new("follower", Some(root)).with_pos(-20.0, 10.0).with_length(25.0));
+        let slider = s.add_bone(BoneData::new("slider", Some(root)).with_length(20.0));
+        s.add_slot(SlotData::new("track", root));
+        s.default_skin.insert(
+            "track",
+            Attachment::Path(PathAttachment {
+                name: "track".into(),
+                closed: false,
+                constant_speed: true,
+                vertices: vec![
+                    Vec2::new(0.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(20.0, 15.0),
+                    Vec2::new(40.0, 15.0), Vec2::new(60.0, 0.0), Vec2::new(80.0, 0.0),
+                ],
+                lengths: vec![65.0],
+            }),
+        );
+        s.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("combo", 1.0, false);
+        clip.add_translate(
+            target,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(1.0, -15.0, 25.0, Curve::Linear),
+            ],
+        );
+        clip.add_rotate(
+            target,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+                ScalarKeyframe::new(1.0, 50.0, Curve::Linear),
+            ],
+        );
+        clip.add_path_position(
+            0,
+            vec![
+                ScalarKeyframe::new(0.0, 0.1, Curve::Linear),
+                ScalarKeyframe::new(1.0, 0.85, Curve::Linear),
+            ],
+        );
+
+        let mut constraints = ConstraintRig::default();
+        constraints.ik.push(IkConstraintData::two_bone("arm_ik", upper, lower, target, true));
+        let mut xf = TransformConstraintData::new("copy_rot", vec![follower], target);
+        xf.translate_mix_x = 0.0;
+        xf.translate_mix_y = 0.0;
+        xf.rotate_mix = 0.75;
+        constraints.transform.push(xf);
+        constraints.path.push(PathConstraintData::new("slide", vec![slider], "track"));
+
+        let rig = RigAsset {
+            skeleton: s,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let (baked, rep) = bake_all_constraints(&rig, "combo", 60.0, 0, 0.01, true).unwrap();
+        assert_eq!(rep.baked_bones.len(), 4);
+        assert_eq!(rep.stripped_constraints, 3);
+        assert!(baked.constraints.ik.is_empty());
+        assert!(baked.constraints.transform.is_empty());
+        assert!(baked.constraints.path.is_empty());
+        assert!(baked.animations[0].path_position.is_empty());
+
+        for i in 0..=20 {
+            let t = i as f32 / 20.0;
+            let mut p_live = SkeletonPose::from_data(&rig.skeleton);
+            let mut c_live = rig.constraints.clone();
+            rig.animations[0].apply(&rig.skeleton, &mut p_live, Some(&mut c_live), ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p_live.update_world_transforms(&rig.skeleton);
+            c_live.apply_all(&rig.skeleton, &mut p_live);
+
+            let mut p_fk = SkeletonPose::from_data(&baked.skeleton);
+            baked.animations[0].apply(&baked.skeleton, &mut p_fk, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p_fk.update_world_transforms(&baked.skeleton);
+
+            for &bi in &[upper, lower, follower, slider] {
+                let d_rot = shortest_angle_delta_deg(
+                    p_live.bones[bi].world.world_rotation_x_deg(),
+                    p_fk.bones[bi].world.world_rotation_x_deg(),
+                ).abs();
+                let d_pos = p_live.bones[bi].world_origin().distance(p_fk.bones[bi].world_origin());
+                assert!(d_rot < 0.2, "t={t} bone={bi} rot err={d_rot}");
+                assert!(d_pos < 0.05, "t={t} bone={bi} pos err={d_pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn bake_all_constraints_bakes_physics_plus_ik_and_rejects_missing_clip() {
+        use crate::constraints::IkConstraintData;
+        use crate::physics::PhysicsChainData;
+
+        let mut s = SkeletonData::new("phys_ik");
+        let root = s.add_bone(BoneData::new("root", None));
+        let torso = s.add_bone(BoneData::new("torso", Some(root)).with_length(30.0));
+        let cape = s.add_bone(BoneData::new("cape", Some(torso)).with_rotation(-90.0).with_length(25.0));
+        let arm = s.add_bone(BoneData::new("arm", Some(torso)).with_length(30.0));
+        let tgt = s.add_bone(BoneData::new("tgt", Some(root)).with_pos(30.0, 20.0));
+        s.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("run", 0.6, true);
+        clip.add_translate(
+            torso,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(0.3, 12.0, 4.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(0.6, 0.0, 0.0, Curve::Linear),
+            ],
+        );
+        let mut constraints = ConstraintRig::default();
+        constraints.ik.push(IkConstraintData {
+            name: "aim".into(),
+            order: 0,
+            bones: vec![arm],
+            target_bone: tgt,
+            mix: 1.0,
+            softness: 0.0,
+            bend_positive: true,
+            compress: false,
+            stretch: false,
+        });
+        let mut ch = PhysicsChainData::new("cape_ch", vec![cape]);
+        ch.wind_x = 60.0;
+
+        let rig = RigAsset {
+            skeleton: s,
+            constraints,
+            physics_chains: vec![ch],
+            animations: vec![clip],
+        };
+
+        let (baked, rep) = bake_all_constraints(&rig, "run", 30.0, 2, 0.05, true).unwrap();
+        assert_eq!(rep.baked_bones.len(), 2);
+        assert_eq!(rep.stripped_constraints, 2);
+        assert!(baked.constraints.ik.is_empty());
+        assert!(baked.physics_chains.is_empty());
+        assert!(bake_all_constraints(&rig, "nope", 30.0, 2, 0.05, true).is_err());
     }
 }

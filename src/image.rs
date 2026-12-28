@@ -276,6 +276,96 @@ impl RgbaImage {
         Self::decode_png(&bytes)
     }
 
+    /// Dilate RGB color from opaque/semi-transparent pixels outward into fully transparent
+    /// (`alpha == 0`) neighbors by `radius` pixels while keeping `alpha == 0` strictly intact
+    /// and never modifying pixels with `alpha > 0`. Eliminates dark-halo fringing under GPU
+    /// bilinear texture filtering.
+    pub fn bleed_alpha_edges(&mut self, radius: usize) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if radius == 0 || w == 0 || h == 0 || self.data.len() < w * h * 4 {
+            return;
+        }
+        let n = w * h;
+        let mut filled = vec![false; n];
+        for (i, px) in self.data.chunks_exact(4).take(n).enumerate() {
+            if px[3] > 0
+                && let Some(slot) = filled.get_mut(i)
+            {
+                *slot = true;
+            }
+        }
+        let mut updates: Vec<(usize, [u8; 3])> = Vec::new();
+        for _ in 0..radius {
+            updates.clear();
+            for y in 0..h {
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(h - 1);
+                for x in 0..w {
+                    let idx = y * w + x;
+                    if filled.get(idx).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    let x0 = x.saturating_sub(1);
+                    let x1 = (x + 1).min(w - 1);
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    let mut cnt = 0u32;
+                    for ny in y0..=y1 {
+                        for nx in x0..=x1 {
+                            let ni = ny * w + nx;
+                            if filled.get(ni).copied().unwrap_or(false)
+                                && let Some(px) = self.data.get(ni * 4..ni * 4 + 4)
+                            {
+                                sr += px[0] as u32;
+                                sg += px[1] as u32;
+                                sb += px[2] as u32;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    if cnt > 0 {
+                        let half = cnt / 2;
+                        updates.push((
+                            idx,
+                            [
+                                ((sr + half) / cnt) as u8,
+                                ((sg + half) / cnt) as u8,
+                                ((sb + half) / cnt) as u8,
+                            ],
+                        ));
+                    }
+                }
+            }
+            if updates.is_empty() {
+                break;
+            }
+            for &(idx, rgb) in &updates {
+                if let Some(dst) = self.data.get_mut(idx * 4..idx * 4 + 4) {
+                    dst[0] = rgb[0];
+                    dst[1] = rgb[1];
+                    dst[2] = rgb[2];
+                    dst[3] = 0;
+                }
+                if let Some(slot) = filled.get_mut(idx) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+
+    /// Convert straight-alpha RGBA8 pixels in place to GPU premultiplied-alpha (PMA):
+    /// `rgb' = round(rgb * a / 255)` for every pixel.
+    pub fn premultiply_alpha(&mut self) {
+        for px in self.data.chunks_exact_mut(4) {
+            let a = px[3] as u16;
+            px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+        }
+    }
+
     /// Resize image in premultiplied-alpha space (area box filter when downscaling, bilinear when upscaling).
     pub fn resize_premul(&self, new_w: u32, new_h: u32) -> Self {
         let nw = new_w.max(1);
@@ -812,5 +902,43 @@ mod tests {
         // First frame must also decode cleanly as a standard PNG
         let first = RgbaImage::decode_png(&apng).expect("fallback png");
         assert_eq!(first, f0);
+    }
+
+    #[test]
+    fn bleed_alpha_edges_fills_transparent_halo_preserving_alpha_zero_and_opaque_pixels() {
+        let mut img = RgbaImage::new(9, 9);
+        img.set_pixel(4, 4, [240, 120, 60, 255]);
+        img.bleed_alpha_edges(2);
+
+        // Opaque center untouched
+        assert_eq!(img.get_pixel(4, 4), [240, 120, 60, 255]);
+        // Ring 1 & ring 2 transparent neighbors inherit RGB while keeping alpha == 0
+        assert_eq!(img.get_pixel(3, 4), [240, 120, 60, 0]);
+        assert_eq!(img.get_pixel(5, 5), [240, 120, 60, 0]);
+        assert_eq!(img.get_pixel(2, 4), [240, 120, 60, 0]);
+        assert_eq!(img.get_pixel(6, 6), [240, 120, 60, 0]);
+        // Beyond radius (distance 3) remains [0, 0, 0, 0]
+        assert_eq!(img.get_pixel(1, 4), [0, 0, 0, 0]);
+        assert_eq!(img.get_pixel(0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn premultiply_alpha_exact_rounding_across_all_alpha_values() {
+        let cases: [([u8; 4], [u8; 4]); 6] = [
+            ([200, 100, 50, 0], [0, 0, 0, 0]),
+            ([255, 128, 64, 1], [1, 1, 0, 1]),
+            ([255, 200, 100, 127], [127, 100, 50, 127]),
+            ([255, 200, 100, 128], [128, 100, 50, 128]),
+            ([200, 150, 50, 200], [157, 118, 39, 200]),
+            ([213, 147, 89, 255], [213, 147, 89, 255]),
+        ];
+        let mut img = RgbaImage::new(cases.len() as u32, 1);
+        for (x, &(src, _)) in cases.iter().enumerate() {
+            img.set_pixel(x as u32, 0, src);
+        }
+        img.premultiply_alpha();
+        for (x, &(_, expected)) in cases.iter().enumerate() {
+            assert_eq!(img.get_pixel(x as u32, 0), expected, "pixel x={x}");
+        }
     }
 }
