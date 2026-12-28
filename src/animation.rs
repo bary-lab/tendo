@@ -6409,6 +6409,247 @@ pub fn rename_rig_symbols(
     ))
 }
 
+/// Report returned by [`bake_ik_to_fk`] / `tendo bake-ik`.
+#[derive(Debug, Clone)]
+pub struct BakeIkReport {
+    pub clip_name: String,
+    pub baked_bones: Vec<String>,
+    pub sampled_frames: usize,
+    pub keyframes_before_simplify: usize,
+    pub keyframes_after_simplify: usize,
+    pub stripped_ik: bool,
+}
+
+impl BakeIkReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        JsonValue::obj(vec![
+            ("clip", JsonValue::String(self.clip_name.clone())),
+            (
+                "bakedBones",
+                JsonValue::Array(
+                    self.baked_bones
+                        .iter()
+                        .map(|n| JsonValue::String(n.clone()))
+                        .collect(),
+                ),
+            ),
+            ("sampledFrames", JsonValue::int(self.sampled_frames as i64)),
+            (
+                "keyframesBefore",
+                JsonValue::int(self.keyframes_before_simplify as i64),
+            ),
+            (
+                "keyframesAfter",
+                JsonValue::int(self.keyframes_after_simplify as i64),
+            ),
+            ("strippedIk", JsonValue::Bool(self.stripped_ik)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "clip='{}' bones={} frames={} keys={}->{} stripped_ik={}",
+            self.clip_name,
+            self.baked_bones.len(),
+            self.sampled_frames,
+            self.keyframes_before_simplify,
+            self.keyframes_after_simplify,
+            self.stripped_ik
+        )
+    }
+}
+
+/// Evaluate all 1/2-Bone IK and multi-segment FABRIK constraints across `clip_name` at `fps`,
+/// bake solved local bone rotations (and IK stretch/compress scale when active) into deterministic
+/// pure-FK Spine 4.2 keyframes with shortest-arc unwrapping & lossless RDP decimation
+/// (`simplify_tolerance`), and optionally strip live IK/FABRIK constraints + `ik_mix` timelines.
+pub fn bake_ik_to_fk(
+    rig: &RigAsset,
+    clip_name: &str,
+    fps: f32,
+    simplify_tolerance: f32,
+    strip_ik: bool,
+) -> Result<(RigAsset, BakeIkReport), String> {
+    let clip_idx = rig
+        .find_animation(clip_name)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    let skel = &rig.skeleton;
+    let n_bones = skel.bones.len();
+
+    let mut ik_bones: Vec<usize> = Vec::new();
+    for c in &rig.constraints.ik {
+        for &bi in &c.bones {
+            if bi < n_bones {
+                ik_bones.push(bi);
+            }
+        }
+    }
+    for c in &rig.constraints.fabrik {
+        for &bi in &c.bones {
+            if bi < n_bones {
+                ik_bones.push(bi);
+            }
+        }
+    }
+    crate::math::compact_sort(&mut ik_bones);
+    ik_bones.dedup();
+
+    let mut out = rig.clone();
+    if ik_bones.is_empty() {
+        if strip_ik {
+            out.constraints.ik.clear();
+            out.constraints.fabrik.clear();
+            for clip in &mut out.animations {
+                clip.ik_mix.clear();
+            }
+        }
+        return Ok((
+            out,
+            BakeIkReport {
+                clip_name: clip_name.to_string(),
+                baked_bones: Vec::new(),
+                sampled_frames: 0,
+                keyframes_before_simplify: 0,
+                keyframes_after_simplify: 0,
+                stripped_ik: strip_ik,
+            },
+        ));
+    }
+
+    let Some(src_clip) = rig.animations.get(clip_idx) else {
+        return Err(format!("animation '{clip_name}' not found"));
+    };
+    let clip_dur = src_clip.duration.max(1e-4);
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let n_steps = ((clip_dur * fps).round() as usize).max(2);
+    let dt = clip_dur / n_steps as f32;
+
+    // Sample non-looped [0..=n_steps] directly so exact t=0 and t=clip_dur endpoints are preserved!
+    let mut eval_clip = src_clip.clone();
+    eval_clip.looped = false;
+    let mut poses = Vec::with_capacity(n_steps + 1);
+    for fi in 0..=n_steps {
+        let t = if fi == n_steps {
+            clip_dur
+        } else {
+            fi as f32 * dt
+        };
+        let mut pose = SkeletonPose::from_data(skel);
+        let mut constraints = rig.constraints.clone();
+        eval_clip.apply(
+            skel,
+            &mut pose,
+            Some(&mut constraints),
+            ApplyParams {
+                time: t,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            },
+        );
+        pose.update_world_transforms(skel);
+        constraints.apply_all(skel, &mut pose);
+        poses.push((t, pose));
+    }
+
+    let tol = simplify_tolerance.max(0.0);
+    let mut keys_before = 0usize;
+    let mut keys_after = 0usize;
+    let mut baked_names = Vec::with_capacity(ik_bones.len());
+
+    if let Some(dst_clip) = out.animations.get_mut(clip_idx) {
+        for &bi in &ik_bones {
+            let Some(setup_b) = skel.bones.get(bi) else {
+                continue;
+            };
+            baked_names.push(setup_b.name.clone());
+
+            let mut rot_frames: Vec<ScalarKeyframe> = Vec::with_capacity(poses.len());
+            let mut sc_frames: Vec<Vec2Keyframe> = Vec::with_capacity(poses.len());
+            let mut has_scale = false;
+            let mut prev_rot = 0.0f32;
+
+            for (fi, (t, pose)) in poses.iter().enumerate() {
+                let Some(bp) = pose.bones.get(bi) else {
+                    continue;
+                };
+                let raw = shortest_angle_delta_deg(setup_b.rotation, bp.rotation);
+                let val = if fi == 0 {
+                    raw
+                } else {
+                    prev_rot + shortest_angle_delta_deg(prev_rot, raw)
+                };
+                prev_rot = val;
+                rot_frames.push(ScalarKeyframe::new(*t, val, Curve::Linear));
+
+                let sx = if setup_b.scale_x.abs() > 1e-5 {
+                    bp.scale_x / setup_b.scale_x
+                } else {
+                    bp.scale_x
+                };
+                let sy = if setup_b.scale_y.abs() > 1e-5 {
+                    bp.scale_y / setup_b.scale_y
+                } else {
+                    bp.scale_y
+                };
+                if (sx - 1.0).abs().max((sy - 1.0).abs()) > 1e-4 {
+                    has_scale = true;
+                }
+                sc_frames.push(Vec2Keyframe::new(*t, sx, sy, Curve::Linear));
+            }
+
+            keys_before += rot_frames.len();
+            if tol > 0.0 {
+                decimate_scalar_frames(&mut rot_frames, tol);
+            }
+            keys_after += rot_frames.len();
+            dst_clip.bone_rotate.retain(|tl| tl.bone_index != bi);
+            dst_clip.bone_rotate.push(BoneRotateTimeline {
+                bone_index: bi,
+                frames: rot_frames,
+            });
+
+            if has_scale {
+                keys_before += sc_frames.len();
+                if tol > 0.0 {
+                    decimate_vec2_frames(&mut sc_frames, tol * 0.01);
+                }
+                keys_after += sc_frames.len();
+                dst_clip.bone_scale.retain(|tl| tl.bone_index != bi);
+                dst_clip.bone_scale.push(BoneScaleTimeline {
+                    bone_index: bi,
+                    frames: sc_frames,
+                });
+            }
+        }
+    }
+
+    if strip_ik {
+        out.constraints.ik.clear();
+        out.constraints.fabrik.clear();
+        for clip in &mut out.animations {
+            clip.ik_mix.clear();
+        }
+    }
+
+    Ok((
+        out,
+        BakeIkReport {
+            clip_name: clip_name.to_string(),
+            baked_bones: baked_names,
+            sampled_frames: poses.len(),
+            keyframes_before_simplify: keys_before,
+            keyframes_after_simplify: keys_after,
+            stripped_ik: strip_ik,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8791,5 +9032,131 @@ mod tests {
                 ..Default::default()
             },
         ).is_err());
+    }
+
+    #[test]
+    fn bake_ik_to_fk_2bone_ik_matches_live_solver_under_01_deg_and_strips_ik() {
+        use crate::constraints::IkConstraintData;
+
+        let mut s = SkeletonData::new("ik_arm");
+        let root = s.add_bone(BoneData::new("root", None));
+        let upper = s.add_bone(BoneData::new("upper", Some(root)).with_length(50.0));
+        let lower = s.add_bone(BoneData::new("lower", Some(upper)).with_pos(50.0, 0.0).with_length(45.0));
+        let target = s.add_bone(BoneData::new("target", Some(root)).with_pos(70.0, 20.0));
+        s.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("reach", 1.0, false);
+        clip.add_translate(
+            target,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(0.5, -25.0, 35.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(1.0, 5.0, -30.0, Curve::Linear),
+            ],
+        );
+        clip.ik_mix.push(IkMixTimeline {
+            ik_index: 0,
+            frames: vec![ScalarKeyframe::new(0.0, 1.0, Curve::Linear)],
+        });
+
+        let mut constraints = ConstraintRig::default();
+        constraints.ik.push(IkConstraintData::two_bone("arm_ik", upper, lower, target, true));
+        let rig = RigAsset {
+            skeleton: s,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let (baked, rep) = bake_ik_to_fk(&rig, "reach", 60.0, 0.02, true).unwrap();
+        assert_eq!(rep.baked_bones.len(), 2);
+        assert!(rep.stripped_ik);
+        assert!(baked.constraints.ik.is_empty());
+        assert!(baked.animations[0].ik_mix.is_empty());
+
+        // Compare baked pure-FK pose vs live IK solver at 21 sample points (< 0.1 deg, < 1e-2 px)
+        for i in 0..=20 {
+            let t = i as f32 / 20.0;
+            let mut p_ik = SkeletonPose::from_data(&rig.skeleton);
+            let mut c_ik = rig.constraints.clone();
+            rig.animations[0].apply(&rig.skeleton, &mut p_ik, Some(&mut c_ik), ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p_ik.update_world_transforms(&rig.skeleton);
+            c_ik.apply_all(&rig.skeleton, &mut p_ik);
+
+            let mut p_fk = SkeletonPose::from_data(&baked.skeleton);
+            baked.animations[0].apply(&baked.skeleton, &mut p_fk, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p_fk.update_world_transforms(&baked.skeleton);
+
+            for &bi in &[upper, lower] {
+                let d_rot = shortest_angle_delta_deg(
+                    p_ik.bones[bi].world.world_rotation_x_deg(),
+                    p_fk.bones[bi].world.world_rotation_x_deg(),
+                ).abs();
+                let d_pos = p_ik.bones[bi].world_origin().distance(p_fk.bones[bi].world_origin());
+                assert!(d_rot < 0.1, "t={t} bone={bi} rot err={d_rot}");
+                assert!(d_pos < 0.05, "t={t} bone={bi} pos err={d_pos}");
+            }
+            let tip_err = p_ik.bones[lower].world_tip(45.0).distance(p_fk.bones[lower].world_tip(45.0));
+            assert!(tip_err < 0.1, "t={t} tip err={tip_err}");
+        }
+    }
+
+    #[test]
+    fn bake_ik_to_fk_fabrik_chain_matches_live_solver_under_01_deg_and_handles_errors() {
+        use crate::constraints::FabrikConstraintData;
+
+        let mut s = SkeletonData::new("tentacle");
+        let root = s.add_bone(BoneData::new("root", None));
+        let b0 = s.add_bone(BoneData::new("b0", Some(root)).with_length(30.0));
+        let b1 = s.add_bone(BoneData::new("b1", Some(b0)).with_pos(30.0, 0.0).with_length(30.0));
+        let b2 = s.add_bone(BoneData::new("b2", Some(b1)).with_pos(30.0, 0.0).with_length(30.0));
+        let tgt = s.add_bone(BoneData::new("tgt", Some(root)).with_pos(70.0, 25.0));
+        s.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("whip", 0.5, false);
+        clip.add_translate(
+            tgt,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear),
+                Vec2Keyframe::new(0.5, -20.0, 20.0, Curve::Linear),
+            ],
+        );
+        let mut constraints = ConstraintRig::default();
+        constraints.fabrik.push(FabrikConstraintData::new("fab", vec![b0, b1, b2], tgt));
+        let rig = RigAsset {
+            skeleton: s,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let (baked, rep) = bake_ik_to_fk(&rig, "whip", 30.0, 0.01, true).unwrap();
+        assert_eq!(rep.baked_bones.len(), 3);
+        assert!(baked.constraints.fabrik.is_empty());
+
+        for &t in &[0.0f32, 0.1, 0.25, 0.4, 0.5] {
+            let mut p_ik = SkeletonPose::from_data(&rig.skeleton);
+            let mut c_ik = rig.constraints.clone();
+            rig.animations[0].apply(&rig.skeleton, &mut p_ik, Some(&mut c_ik), ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p_ik.update_world_transforms(&rig.skeleton);
+            c_ik.apply_all(&rig.skeleton, &mut p_ik);
+
+            let mut p_fk = SkeletonPose::from_data(&baked.skeleton);
+            baked.animations[0].apply(&baked.skeleton, &mut p_fk, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p_fk.update_world_transforms(&baked.skeleton);
+
+            for &bi in &[b0, b1, b2] {
+                let d_rot = shortest_angle_delta_deg(
+                    p_ik.bones[bi].world.world_rotation_x_deg(),
+                    p_fk.bones[bi].world.world_rotation_x_deg(),
+                ).abs();
+                assert!(d_rot < 0.1, "fabrik t={t} bone={bi} rot err={d_rot}");
+            }
+        }
+
+        // Missing clip -> Err; already-stripped rig -> no-op Ok
+        assert!(bake_ik_to_fk(&rig, "missing", 30.0, 0.01, true).is_err());
+        let (_, noop) = bake_ik_to_fk(&baked, "whip", 30.0, 0.01, true).unwrap();
+        assert_eq!(noop.baked_bones.len(), 0);
     }
 }

@@ -661,3 +661,16 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **946 KB** (`968,480 B`, `<= 960 KB`), `release` (full): **1,126 KB** (`1,152,784 B`, `1.10 MB <= 1.13 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
   - **179/179 full tests** (136 unit + 34 E2E integration + 9 stress/fuzz) & **136/136 lite tests** (128 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.25 — Deterministic IK→FK Baker (`tendo bake-ik`), 4-Engine `tendo sheet` Unity Meta Grand Slam & Studio Batch Pipeline (`tendo batch`) — **185 Full / 140 Lite Milestone!**
+- **Deterministic IK/FABRIK to Pure-FK Keyframe Baker (`BakeIkReport`, `bake_ik_to_fk` + `tendo bake-ik`) (`src/animation.rs`, `src/main.rs`)**:
+  - Evaluates all 1/2-Bone Analytic IK & multi-segment FABRIK constraints across `[0..=duration]` at `fps`, unwraps local bone rotations via shortest-arc deltas (plus IK stretch/compress scale when active), simplifies with lossless RDP (`simplify_tolerance`), and optionally strips live IK/FABRIK constraints + `ik_mix` timelines (`--strip-ik`) — verified within **`< 0.1°`** rotation parity against the live IK solver!
+  - Wired CLI `tendo bake-ik <in.tendo|json|skel> [--clip <name>] [--fps 30] [--tolerance 0.05] [--strip-ik] [--spine-version 3.8|4.2] --out <out.json|skel> [--json]`.
+- **4-Engine Grand Slam Master Sheet (`MasterSheetFormat::Unity` + `generate_unity_sprite_meta_named`) (`src/export.rs`, `src/main.rs`)**:
+  - Upgraded `tendo sheet --format all|aseprite|texturepacker|godot|unity` to emit `master_sheet.png.meta` with named per-clip slices (`idle_0000`, `walk_0000`, ...) in exact Unity bottom-left Y-up coordinates & `--autocrop` pivots — delivering **Aseprite + TexturePacker (PixiJS/Phaser 3/Cocos) + Godot 4 `.tres` + Unity 2D `.png.meta`** from one shared `master_sheet.png`!
+- **Studio Batch Character Pipeline (`tendo batch`) (`src/main.rs`)**:
+  - Added `tendo batch <input_dir> --out <out_dir> [--prune] [--optimize <tol>] [--scale <f>] [--format json|skel] [--spine-version 3.8|4.2] [--json]` processing all `.tendo`/`.json`/`.skel` assets in deterministic sorted order, aggregating per-rig elapsed time, keyframe compression, pruned bones, Draw-Call / RAM / RGBA8 VRAM budget & `motionQa` issue counts into `batch_report.json` while isolating corrupt inputs with zero panics and non-zero CI exit status.
+- **Verified Footprint & Tests (185 Full / 140 Lite Milestone!)**:
+  - `release-lite`: **962 KB** (`985,104 B`, `<= 975 KB`), `release` (full): **1,126 KB** (`1,152,816 B`, **`0 KB` growth** vs `v4.5.24`, `<= 1.15 MB`!).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
+  - **185/185 full tests** (140 unit + 36 E2E integration + 9 stress/fuzz) & **140/140 lite tests** (132 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

@@ -598,6 +598,7 @@ pub enum MasterSheetFormat {
     Aseprite,
     TexturePacker,
     Godot,
+    Unity,
 }
 
 impl MasterSheetFormat {
@@ -610,9 +611,11 @@ impl MasterSheetFormat {
             Ok(Self::TexturePacker)
         } else if s.eq_ignore_ascii_case("godot") {
             Ok(Self::Godot)
+        } else if s.eq_ignore_ascii_case("unity") {
+            Ok(Self::Unity)
         } else {
             Err(format!(
-                "unknown --format '{s}' (expected all|aseprite|texturepacker|godot)"
+                "unknown --format '{s}' (expected all|aseprite|texturepacker|godot|unity)"
             ))
         }
     }
@@ -833,6 +836,20 @@ pub fn export_master_sprite_sheet(
         write_file_bytes(&out_p.join(f), tres.as_bytes())?;
         files.push(f.to_string());
     }
+    if want_all || cfg.format == MasterSheetFormat::Unity {
+        let f = "master_sheet.png.meta";
+        let px = (src_w as f32 * 0.5 - crop_x as f32) / fw.max(1) as f32;
+        let py_unity = 1.0 - (src_h as f32 * 0.5 - crop_y as f32) / fh.max(1) as f32;
+        let mut names = Vec::with_capacity(rects.len());
+        for t in &tags {
+            for fi in t.from..=t.to {
+                names.push(format!("{}_{:04}", t.name, fi - t.from));
+            }
+        }
+        let yaml = generate_unity_sprite_meta_named("master_sheet", sh, &rects, &names, (px, py_unity));
+        write_file_bytes(&out_p.join(f), yaml.as_bytes())?;
+        files.push(f.to_string());
+    }
 
     Ok(MasterSheetReport {
         sheet_width: sw,
@@ -900,12 +917,13 @@ fn deterministic_guid(seed: &str) -> String {
     format!("{hi:016x}{lo:016x}")
 }
 
-/// Generate a zero-plugin Unity 2D `TextureImporter` `.png.meta` YAML slicing every frame
-/// in Unity bottom-left Y-up coordinates (`spriteMode: 2`, `alignment: 9`, exact `pivot`).
-pub fn generate_unity_sprite_meta(
+/// Generate a zero-plugin Unity 2D `TextureImporter` `.png.meta` YAML slicing frames with
+/// custom per-frame slice names (`names`) in Unity bottom-left Y-up coordinates.
+pub fn generate_unity_sprite_meta_named(
     base_name: &str,
     sheet_height: u32,
     frame_rects: &[(u32, u32, u32, u32)],
+    names: &[String],
     pivot: (f32, f32),
 ) -> String {
     use std::fmt::Write as _;
@@ -918,13 +936,32 @@ pub fn generate_unity_sprite_meta(
     for (i, &(ox, oy, fw, fh)) in frame_rects.iter().enumerate() {
         let uy = sheet_height.saturating_sub(oy.saturating_add(fh));
         let sid = deterministic_guid(&format!("unity_sprite:{base_name}:{i}"));
+        let fallback;
+        let sname: &str = match names.get(i) {
+            Some(n) if !n.is_empty() => n.as_str(),
+            _ => {
+                fallback = format!("{base_name}_{i:04}");
+                &fallback
+            }
+        };
         let _ = write!(
             s,
-            "    - serializedVersion: 2\n      name: {base_name}_{i:04}\n      rect:\n        serializedVersion: 2\n        x: {ox}\n        y: {uy}\n        width: {fw}\n        height: {fh}\n      alignment: 9\n      pivot: {{x: {:.6}, y: {:.6}}}\n      border: {{x: 0, y: 0, z: 0, w: 0}}\n      spriteID: {sid}\n",
+            "    - serializedVersion: 2\n      name: {sname}\n      rect:\n        serializedVersion: 2\n        x: {ox}\n        y: {uy}\n        width: {fw}\n        height: {fh}\n      alignment: 9\n      pivot: {{x: {:.6}, y: {:.6}}}\n      border: {{x: 0, y: 0, z: 0, w: 0}}\n      spriteID: {sid}\n",
             pivot.0, pivot.1
         );
     }
     s
+}
+
+/// Generate a zero-plugin Unity 2D `TextureImporter` `.png.meta` YAML slicing every frame
+/// in Unity bottom-left Y-up coordinates (`spriteMode: 2`, `alignment: 9`, exact `pivot`).
+pub fn generate_unity_sprite_meta(
+    base_name: &str,
+    sheet_height: u32,
+    frame_rects: &[(u32, u32, u32, u32)],
+    pivot: (f32, f32),
+) -> String {
+    generate_unity_sprite_meta_named(base_name, sheet_height, frame_rects, &[], pivot)
 }
 
 /// Export a zero-plugin Unity 2D sprite sheet PNG + auto-sliced `.png.meta` YAML,
@@ -3631,6 +3668,108 @@ mod html_tests {
         assert!(!dir.join("master_sheet_aseprite.json").exists());
         assert!(!dir.join("master_sheet_texturepacker.json").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn master_sheet_unity_meta_emits_named_per_clip_slices_with_y_up_and_autocrop_pivot() {
+        use crate::animation::{AnimationClip, RigAsset};
+        use crate::atlas::pack_atlas;
+        use crate::constraints::ConstraintRig;
+        use crate::image::LayerImage;
+        use crate::math::Color;
+        use crate::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, SlotData};
+
+        assert_eq!(MasterSheetFormat::parse("unity").unwrap(), MasterSheetFormat::Unity);
+        let mut tex = RgbaImage::new(24, 24);
+        for y in 4..20 {
+            for x in 4..20 {
+                tex.set_pixel(x, y, [80, 160, 255, 255]);
+            }
+        }
+        let atlas = pack_atlas(
+            "u.png",
+            &[LayerImage {
+                name: "dot".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: tex,
+            }],
+            2,
+            true,
+            true,
+        )
+        .unwrap();
+        let mut s = SkeletonData::new("u");
+        s.width = 64.0;
+        s.height = 64.0;
+        let r = s.add_bone(BoneData::new("root", None));
+        s.add_slot(SlotData::new("dot", r));
+        s.default_skin.insert(
+            "dot",
+            Attachment::Region(RegionAttachment {
+                name: "dot".into(),
+                region_name: "dot".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 20.0,
+                height: 20.0,
+                color: Color::WHITE,
+            }),
+        );
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![
+                AnimationClip::new("idle", 0.2, true),
+                AnimationClip::new("run", 0.2, true),
+            ],
+        };
+
+        let dir = std::env::temp_dir().join("tendo_unit_v4525_unity_sheet");
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = MasterSheetConfig {
+            clips: Vec::new(),
+            fps: 10.0,
+            size: 64,
+            ssaa: 1,
+            cols: 2,
+            autocrop: true,
+            format: MasterSheetFormat::Unity,
+        };
+        let rep = export_master_sprite_sheet(&rig, &atlas, &cfg, &dir).unwrap();
+        assert_eq!(rep.total_frames, 4);
+        assert!(dir.join("master_sheet.png.meta").exists());
+        assert!(!dir.join("master_sheet_godot.tres").exists());
+        let meta = fs::read_to_string(dir.join("master_sheet.png.meta")).unwrap();
+        assert!(meta.contains("spriteMode: 2"));
+        assert!(meta.contains("name: idle_0000"));
+        assert!(meta.contains("name: idle_0001"));
+        assert!(meta.contains("name: run_0000"));
+        assert!(meta.contains("name: run_0001"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_unity_sprite_meta_named_validates_guids_and_y_up_rects() {
+        let rects = vec![(0, 0, 32, 32), (32, 0, 32, 32), (0, 32, 32, 32)];
+        let names = vec!["slash_0000".into(), "slash_0001".into(), "idle_0000".into()];
+        let a = generate_unity_sprite_meta_named("hero", 64, &rects, &names, (0.5, 0.25));
+        let b = generate_unity_sprite_meta_named("hero", 64, &rects, &names, (0.5, 0.25));
+        assert_eq!(a, b);
+        assert!(a.contains("name: slash_0000"));
+        assert!(a.contains("name: idle_0000"));
+        // Top row (oy=0, fh=32) in 64px sheet -> Unity bottom-left y = 64 - 32 = 32
+        assert!(a.contains("y: 32"));
+        // Bottom row (oy=32, fh=32) -> Unity bottom-left y = 0
+        assert!(a.contains("y: 0"));
+        assert!(a.contains("pivot: {x: 0.500000, y: 0.250000}"));
     }
 }
 

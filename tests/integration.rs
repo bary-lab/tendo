@@ -3308,3 +3308,245 @@ fn cli_rename_refactors_symbols_passes_validate_and_rejects_conflicts_end_to_end
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_bake_ik_exports_deterministic_fk_skel_and_sheet_unity_grand_slam_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, ApplyParams, Curve, MixBlend, RigAsset, Vec2Keyframe};
+    use tendo::atlas::pack_atlas;
+    use tendo::constraints::{ConstraintRig, IkConstraintData};
+    use tendo::image::{LayerImage, RgbaImage};
+    use tendo::math::{Color, shortest_angle_delta_deg};
+    use tendo::skeleton::{
+        Attachment, BoneData, RegionAttachment, SkeletonData, SkeletonPose, SlotData,
+    };
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4525_bake_ik_sheet");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut tex = RgbaImage::new(28, 28);
+    for y in 4..24 {
+        for x in 4..24 {
+            tex.set_pixel(x, y, [70, 210, 255, 255]);
+        }
+    }
+    let atlas = pack_atlas(
+        "ik_hero.png",
+        &[LayerImage {
+            name: "arm".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: tex,
+        }],
+        2,
+        true,
+        true,
+    )
+    .unwrap();
+    atlas.save(&dir, "ik_hero.atlas").unwrap();
+
+    let mut s = SkeletonData::new("ik_hero");
+    s.width = 160.0;
+    s.height = 160.0;
+    let root = s.add_bone(BoneData::new("root", None));
+    let upper = s.add_bone(BoneData::new("upper", Some(root)).with_length(40.0));
+    let lower = s.add_bone(BoneData::new("lower", Some(upper)).with_pos(40.0, 0.0).with_length(35.0));
+    let target = s.add_bone(BoneData::new("target", Some(root)).with_pos(55.0, 20.0));
+    s.add_slot(SlotData::new("arm", lower));
+    s.default_skin.insert(
+        "arm",
+        Attachment::Region(RegionAttachment {
+            name: "arm".into(),
+            region_name: "arm".into(),
+            x: 15.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 28.0,
+            height: 28.0,
+            color: Color::WHITE,
+        }),
+    );
+    s.compute_bind_poses();
+
+    let mut clip = AnimationClip::new("aim", 0.5, false);
+    clip.add_translate(
+        target,
+        vec![
+            Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear),
+            Vec2Keyframe::new(0.5, -15.0, 25.0, Curve::Linear),
+        ],
+    );
+    let mut constraints = ConstraintRig::default();
+    constraints.ik.push(IkConstraintData::two_bone("arm_ik", upper, lower, target, true));
+    let rig = RigAsset {
+        skeleton: s,
+        constraints,
+        physics_chains: Vec::new(),
+        animations: vec![clip],
+    };
+
+    let in_json = dir.join("ik_hero.json");
+    let out_skel = dir.join("ik_baked.skel");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let o = Command::new(bin)
+        .args([
+            "bake-ik",
+            in_json.to_str().unwrap(),
+            "--fps",
+            "60",
+            "--tolerance",
+            "0.02",
+            "--strip-ik",
+            "--out",
+            out_skel.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tendo bake-ik");
+    assert!(o.status.success(), "bake-ik failed: {}", String::from_utf8_lossy(&o.stderr));
+
+    let baked = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "rt").unwrap();
+    assert!(baked.constraints.ik.is_empty());
+
+    let mut p_ik = SkeletonPose::from_data(&rig.skeleton);
+    let mut c_ik = rig.constraints.clone();
+    rig.animations[0].apply(&rig.skeleton, &mut p_ik, Some(&mut c_ik), ApplyParams { time: 0.25, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+    p_ik.update_world_transforms(&rig.skeleton);
+    c_ik.apply_all(&rig.skeleton, &mut p_ik);
+
+    let mut p_fk = SkeletonPose::from_data(&baked.skeleton);
+    baked.animations[0].apply(&baked.skeleton, &mut p_fk, None, ApplyParams { time: 0.25, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+    p_fk.update_world_transforms(&baked.skeleton);
+    for &bi in &[upper, lower] {
+        let err = shortest_angle_delta_deg(
+            p_ik.bones[bi].world.world_rotation_x_deg(),
+            p_fk.bones[bi].world.world_rotation_x_deg(),
+        ).abs();
+        assert!(err < 0.1, "CLI bake-ik angle drift={err}");
+    }
+
+    // 4-Engine Grand Slam `tendo sheet --format all` (Aseprite + TexturePacker + Godot + Unity!)
+    let sheet_dir = dir.join("grand_slam");
+    let sh = Command::new(bin)
+        .args([
+            "sheet",
+            in_json.to_str().unwrap(),
+            "--fps",
+            "10",
+            "--size",
+            "96",
+            "--autocrop",
+            "--format",
+            "all",
+            "--out",
+            sheet_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tendo sheet grand slam");
+    assert!(sh.status.success(), "sheet failed: {}", String::from_utf8_lossy(&sh.stderr));
+    assert!(sheet_dir.join("master_sheet.png").exists());
+    assert!(sheet_dir.join("master_sheet_aseprite.json").exists());
+    assert!(sheet_dir.join("master_sheet_texturepacker.json").exists());
+    assert!(sheet_dir.join("master_sheet_godot.tres").exists());
+    let meta = fs::read_to_string(sheet_dir.join("master_sheet.png.meta")).unwrap();
+    assert!(meta.contains("spriteMode: 2") && meta.contains("name: aim_0000"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_batch_processes_directory_writes_batch_report_and_handles_corrupt_file_gracefully_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::skeleton::{BoneData, SkeletonData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4525_batch");
+    let _ = fs::remove_dir_all(&dir);
+    let in_clean = dir.join("clean_in");
+    let out_clean = dir.join("clean_out");
+    fs::create_dir_all(&in_clean).unwrap();
+
+    for name in ["alpha", "beta"] {
+        let mut s = SkeletonData::new(name);
+        let root = s.add_bone(BoneData::new("root", None));
+        let torso = s.add_bone(BoneData::new("torso", Some(root)).with_length(20.0));
+        let _dead = s.add_bone(BoneData::new("unused_leaf", Some(root)));
+        s.compute_bind_poses();
+        let mut c = AnimationClip::new("idle", 1.0, true);
+        let mut frames = Vec::new();
+        for i in 0..=10 {
+            let t = i as f32 * 0.1;
+            frames.push(ScalarKeyframe::new(t, if t <= 0.5 { t * 20.0 } else { (1.0 - t) * 20.0 }, Curve::Linear));
+        }
+        c.add_rotate(torso, frames);
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![c],
+        };
+        fs::write(
+            in_clean.join(format!("{name}.json")),
+            export_spine_json_value(&rig).to_json_string(true),
+        )
+        .unwrap();
+    }
+
+    // 1. Clean directory -> exits 0, prunes dead bones, optimizes keyframes, writes batch_report.json
+    let o1 = Command::new(bin)
+        .args([
+            "batch",
+            in_clean.to_str().unwrap(),
+            "--out",
+            out_clean.to_str().unwrap(),
+            "--prune",
+            "--optimize",
+            "0.01",
+            "--scale",
+            "0.5",
+            "--format",
+            "skel",
+            "--json",
+        ])
+        .output()
+        .expect("run tendo batch clean");
+    assert!(o1.status.success(), "clean batch failed: {}", String::from_utf8_lossy(&o1.stderr));
+    let rep1 = parse_json(&fs::read_to_string(out_clean.join("batch_report.json")).unwrap()).unwrap();
+    assert_eq!(rep1.get("passed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(rep1.get("succeeded").and_then(|v| v.as_i64()), Some(2));
+    assert!(out_clean.join("alpha.skel").exists() && out_clean.join("beta.skel").exists());
+
+    // 2. Inject corrupt .skel file -> batch must NOT panic, processes valid rigs, records error, exits non-zero
+    fs::write(in_clean.join("corrupt.skel"), b"\xFF\xFF\x00bad_binary").unwrap();
+    let out_mixed = dir.join("mixed_out");
+    let o2 = Command::new(bin)
+        .args([
+            "batch",
+            in_clean.to_str().unwrap(),
+            "--out",
+            out_mixed.to_str().unwrap(),
+            "--format",
+            "skel",
+        ])
+        .output()
+        .expect("run tendo batch mixed");
+    assert!(!o2.status.success(), "mixed batch with corrupt file must exit non-zero");
+    let rep2 = parse_json(&fs::read_to_string(out_mixed.join("batch_report.json")).unwrap()).unwrap();
+    assert_eq!(rep2.get("passed").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(rep2.get("succeeded").and_then(|v| v.as_i64()), Some(2));
+    assert_eq!(rep2.get("failed").and_then(|v| v.as_i64()), Some(1));
+
+    let _ = fs::remove_dir_all(&dir);
+}
