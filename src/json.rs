@@ -38,6 +38,31 @@ impl JsonValue {
         }
     }
 
+    #[inline(never)]
+    pub fn get_f32_or(&self, key: &str, default: f32) -> f32 {
+        self.get(key).and_then(|v| v.as_f64()).map(|n| n as f32).unwrap_or(default)
+    }
+
+    #[inline(never)]
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(|v| v.as_str())
+    }
+
+    #[inline(never)]
+    pub fn get_arr(&self, key: &str) -> Option<&[JsonValue]> {
+        self.get(key).and_then(|v| v.as_array())
+    }
+
+    #[inline(never)]
+    pub fn get_obj(&self, key: &str) -> Option<&[(String, JsonValue)]> {
+        self.get(key).and_then(|v| v.as_object())
+    }
+
+    #[inline(never)]
+    pub fn get_bool_or(&self, key: &str, default: bool) -> bool {
+        self.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),

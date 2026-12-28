@@ -5,16 +5,18 @@ use std::process::ExitCode;
 
 use tendo::animation::{
     AnimationState, ApplyParams, MixBlend, ProceduralAnimConfig, ProceduralAnimKind, PruneOptions,
-    RenameSpec, TrackEntry, add_procedural_clip, bake_all_constraints, bake_ik_to_fk,
-    bake_physics_to_keyframes, bake_transition_clip, compose_skins, concat_clips,
-    count_clip_keyframes, event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet,
-    extract_frame_hitboxes, extract_pose_clip, filter_clips, format_event_cue_sheet_csv,
-    heal_loop_seam, merge_clips, mirror_rig_x, optimize_rig, prune_rig_assets, rename_rig_symbols,
-    retarget_animation, retime_clip, scale_rig, slice_clip,
+    RenameSpec, TrackEntry, add_procedural_clip, apply_additive_clip, bake_all_constraints,
+    bake_ik_to_fk, bake_physics_to_keyframes, bake_transition_clip, compose_skins, concat_clips,
+    count_clip_keyframes, event_cue_sheet_to_json, export_hitboxes_json, extract_additive_clip,
+    extract_event_cue_sheet, extract_frame_hitboxes, extract_pose_clip, filter_clips,
+    format_event_cue_sheet_csv, heal_loop_seam, merge_clips, mirror_rig_x, optimize_rig,
+    prune_rig_assets, rename_rig_symbols, retarget_animation, retime_clip, scale_rig, slice_clip,
 };
 use tendo::atlas::{RepackAtlasConfig, repack_rig_atlas, scale_atlas, unpack_atlas_file};
 use tendo::autorig::infer_auto_rig_from_path;
-use tendo::dsl::{compile_dsl, export_tendo_dsl, load_layers_from_source, parse_dsl};
+use tendo::dsl::{
+    compile_dsl, export_tendo_dsl, format_tendo_dsl, load_layers_from_source, parse_dsl,
+};
 use tendo::eval::{
     audit_draw_calls, audit_motion_qa, diff_rigs, estimate_rig_budget, evaluate_and_autofix,
     evaluate_rig, inspect_rig_with_atlas,
@@ -85,6 +87,8 @@ USAGE:
   tendo prune        <in> [--keep-dead-bones] [--keep-empty-slots] [--keep-unused-events] --out <out>
   tendo slice        <in> --clip <n> --start <s> --end <s> --name <new> [--only] --out <out>
   tendo concat       <in> --clips <a,b,c> [--crossfade 0.0] --name <combo> [--only] --out <out>
+  tendo additive     <in> --base <clip> --overlay <clip> [--weight 1.0] [--ref-time <s>] [--fps 30] --name <n> [--only] --out <out>
+  tendo fmt          <file.tendo> [--check] [-w|--write]
   tendo pose         <in> --clip <n> --time <s> [--name <p>] [--out <out>] [--png <p.png> --autocrop]
   tendo sheet        <in> [--clips a,b] [--fps 24] [--size 256] [--autocrop] [--bleed <px>] [--premultiply] [--format all|aseprite|texturepacker|godot|unity] --out <dir>
   tendo rename       <in> [--bones a=b] [--slots a=b] [--clips a=b] [--skins a=b] --out <out>
@@ -1364,6 +1368,23 @@ fn run_prune(args: &[String]) -> Result<(), String> {
     )
 }
 
+#[inline(never)]
+fn finish_clip_cmd(
+    cmd: &str,
+    rig: &mut tendo::animation::RigAsset,
+    clip: tendo::animation::AnimationClip,
+    only: bool,
+    out_path: &str,
+    v38: bool,
+) -> Result<(), String> {
+    let name = clip.name.clone();
+    let dur = clip.duration;
+    upsert_clip(rig, clip, only);
+    let sz = write_rig_output_ver(rig, out_path, v38)?;
+    println!("{cmd} -> {out_path} ({name}, {dur:.3}s, {sz} B)");
+    Ok(())
+}
+
 fn run_slice(args: &[String]) -> Result<(), String> {
     let input_path = req_input(args, "slice")?;
     let clip_name = flag_req(args, "--clip")?;
@@ -1376,11 +1397,7 @@ fn run_slice(args: &[String]) -> Result<(), String> {
 
     let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
     let sliced = slice_clip(&rig, clip_name, start_s, end_s, out_name)?;
-    let dur = sliced.duration;
-    upsert_clip(&mut rig, sliced, only);
-    let sz = write_rig_output_ver(&rig, out_path, v38)?;
-    println!("slice -> {out_path} ({out_name}, {dur:.3}s, {sz} B)");
-    Ok(())
+    finish_clip_cmd("slice", &mut rig, sliced, only, out_path, v38)
 }
 
 fn run_concat(args: &[String]) -> Result<(), String> {
@@ -1395,11 +1412,63 @@ fn run_concat(args: &[String]) -> Result<(), String> {
     let names = split_csv(clips_raw);
     let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
     let combined = concat_clips(&rig, &names, crossfade, out_name)?;
-    let dur = combined.duration;
-    upsert_clip(&mut rig, combined, only);
-    let sz = write_rig_output_ver(&rig, out_path, v38)?;
-    println!("concat -> {out_path} ({out_name}, {dur:.3}s, {sz} B)");
-    Ok(())
+    finish_clip_cmd("concat", &mut rig, combined, only, out_path, v38)
+}
+
+fn run_additive(args: &[String]) -> Result<(), String> {
+    let input_path = req_input(args, "additive")?;
+    let base_name = flag_req(args, "--base")?;
+    let overlay_name = flag_req(args, "--overlay")?;
+    let out_path = flag_req(args, "--out")?;
+    let weight = flag_f32(args, "--weight", 1.0);
+    let ref_time = flag_opt_f32(args, "--ref-time");
+    let fps = flag_f32(args, "--fps", 30.0);
+    let default_name = format!("{base_name}_plus_{overlay_name}");
+    let out_name = flag_value(args, "--name").unwrap_or(&default_name);
+    let only = has_flag(args, "--only");
+    let v38 = parse_spine_v38(args)?;
+
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let eff_overlay = if let Some(rt) = ref_time {
+        let tmp_name = format!("__add_{overlay_name}");
+        let extracted = extract_additive_clip(&rig, overlay_name, Some(rt), &tmp_name)?;
+        upsert_clip(&mut rig, extracted, false);
+        tmp_name
+    } else {
+        overlay_name.to_string()
+    };
+    let layered = apply_additive_clip(&rig, base_name, &eff_overlay, weight, fps, out_name)?;
+    if ref_time.is_some() {
+        rig.animations.retain(|a| a.name != eff_overlay);
+    }
+    finish_clip_cmd("additive", &mut rig, layered, only, out_path, v38)
+}
+
+fn run_fmt(args: &[String]) -> Result<(), String> {
+    let path = req_input(args, "fmt")?;
+    let check = has_flag(args, "--check");
+    let write = has_flag(args, "-w") || has_flag(args, "--write");
+    let orig = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let formatted = format_tendo_dsl(&orig)?;
+    if check {
+        if orig == formatted {
+            println!("ok: {path}");
+            Ok(())
+        } else {
+            Err(format!("needs formatting: {path}"))
+        }
+    } else if write {
+        if orig != formatted {
+            write_text_file(path, &formatted)?;
+            println!("formatted: {path}");
+        } else {
+            println!("unchanged: {path}");
+        }
+        Ok(())
+    } else {
+        print!("{formatted}");
+        Ok(())
+    }
 }
 
 fn run_pose(args: &[String]) -> Result<(), String> {
@@ -2565,6 +2634,8 @@ fn main() -> ExitCode {
         "prune" => run_prune(&args[1..]),
         "slice" => run_slice(&args[1..]),
         "concat" => run_concat(&args[1..]),
+        "additive" => run_additive(&args[1..]),
+        "fmt" => run_fmt(&args[1..]),
         "pose" => run_pose(&args[1..]),
         "sheet" => run_sheet(&args[1..]),
         "rename" => run_rename(&args[1..]),

@@ -522,11 +522,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     .get("blend")
                     .map(|b| BlendMode::from_str_loose(b))
                     .unwrap_or(BlendMode::Normal);
-                let mesh_spacing = kv
-                    .get("spacing")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?
-                    .unwrap_or(16.0);
+                let mesh_spacing = kv.f32_or("spacing", 16.0, line_no)?;
                 let at = if let Some(v) = kv.get("at") {
                     let (ax, ay) = parse_pair(v, line_no)?;
                     Some(Vec2::new(ax, ay))
@@ -551,28 +547,12 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
-                let bones: Vec<String> = kv
-                    .get("bones")
-                    .ok_or_else(|| line_err(line_no, "ik missing bones=..."))?
-                    .split(',')
-                    .map(String::from)
-                    .collect();
-                let target = kv
-                    .get("target")
-                    .ok_or_else(|| line_err(line_no, "ik missing target=..."))?
-                    .to_string();
+                let bones = kv.csv_req("bones", "ik missing bones=...", line_no)?;
+                let target = kv.str_req("target", "ik missing target=...", line_no)?;
                 let bend_positive = kv.get("bend").copied().unwrap_or("+") != "-";
-                let softness = kv
-                    .get("softness")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?
-                    .unwrap_or(0.0);
+                let softness = kv.f32_or("softness", 0.0, line_no)?;
                 let stretch = kv.get("stretch").copied() == Some("true");
-                let mix = kv
-                    .get("mix")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?
-                    .unwrap_or(1.0);
+                let mix = kv.f32_or("mix", 1.0, line_no)?;
                 spec.iks.push(DslIk {
                     name,
                     bones,
@@ -589,25 +569,10 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
-                let bones: Vec<String> = kv
-                    .get("bones")
-                    .ok_or_else(|| line_err(line_no, "fabrik missing bones=..."))?
-                    .split(',')
-                    .map(String::from)
-                    .collect();
-                let target = kv
-                    .get("target")
-                    .ok_or_else(|| line_err(line_no, "fabrik missing target=..."))?
-                    .to_string();
-                let max_angle_deg = kv
-                    .get("max_angle")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?;
-                let mix = kv
-                    .get("mix")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?
-                    .unwrap_or(1.0);
+                let bones = kv.csv_req("bones", "fabrik missing bones=...", line_no)?;
+                let target = kv.str_req("target", "fabrik missing target=...", line_no)?;
+                let max_angle_deg = kv.opt_f32("max_angle", line_no)?;
+                let mix = kv.f32_or("mix", 1.0, line_no)?;
                 spec.fabriks.push(DslFabrik {
                     name,
                     bones,
@@ -622,26 +587,10 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
-                let bones: Vec<String> = kv
-                    .get("bones")
-                    .ok_or_else(|| line_err(line_no, "transform missing bones=..."))?
-                    .split(',')
-                    .map(String::from)
-                    .collect();
-                let target = kv
-                    .get("target")
-                    .ok_or_else(|| line_err(line_no, "transform missing target=..."))?
-                    .to_string();
-                let rotate_mix = kv
-                    .get("rot_mix")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?
-                    .unwrap_or(1.0);
-                let translate_mix = kv
-                    .get("trans_mix")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?
-                    .unwrap_or(1.0);
+                let bones = kv.csv_req("bones", "transform missing bones=...", line_no)?;
+                let target = kv.str_req("target", "transform missing target=...", line_no)?;
+                let rotate_mix = kv.f32_or("rot_mix", 1.0, line_no)?;
+                let translate_mix = kv.f32_or("trans_mix", 1.0, line_no)?;
                 spec.transforms.push(DslTransform {
                     name,
                     bones,
@@ -682,18 +631,10 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
-                let bones: Vec<String> = kv
-                    .get("bones")
-                    .ok_or_else(|| line_err(line_no, "path_constraint missing bones=..."))?
-                    .split(',')
-                    .map(String::from)
-                    .collect();
-                let target = kv
-                    .get("target")
-                    .ok_or_else(|| line_err(line_no, "path_constraint missing target=..."))?
-                    .to_string();
-                let position = kv.get("pos").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0);
-                let spacing = kv.get("spacing").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0);
+                let bones = kv.csv_req("bones", "path_constraint missing bones=...", line_no)?;
+                let target = kv.str_req("target", "path_constraint missing target=...", line_no)?;
+                let position = kv.f32_or("pos", 0.0, line_no)?;
+                let spacing = kv.f32_or("spacing", 0.0, line_no)?;
                 spec.path_constraints.push(DslPathConstraint {
                     name,
                     bones,
@@ -765,11 +706,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                         .ok_or_else(|| line_err(line_no, "capsule missing b=x,y"))?,
                     line_no,
                 )?;
-                let radius = kv
-                    .get("r")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?
-                    .unwrap_or(16.0);
+                let radius = kv.f32_or("r", 16.0, line_no)?;
                 spec.capsules.push(DslCapsule {
                     physics_name,
                     bone,
@@ -784,12 +721,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
-                let bones: Vec<String> = kv
-                    .get("bones")
-                    .ok_or_else(|| line_err(line_no, "physics missing bones=..."))?
-                    .split(',')
-                    .map(String::from)
-                    .collect();
+                let bones = kv.csv_req("bones", "physics missing bones=...", line_no)?;
                 let solver = match kv.get("solver").copied().unwrap_or("verlet") {
                     "spring" => PhysicsSolver::Spring,
                     _ => PhysicsSolver::Verlet,
@@ -798,14 +730,14 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     name,
                     bones,
                     solver,
-                    inertia: kv.get("inertia").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.85),
-                    stiffness: kv.get("stiffness").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(14.0),
-                    damping: kv.get("damping").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.14),
-                    gravity: kv.get("gravity").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(220.0),
-                    wind_x: kv.get("wind").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0),
-                    wind_gust: kv.get("gust").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0),
-                    wind_freq: kv.get("freq").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(1.6),
-                    max_angle_deg: kv.get("max_angle").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(65.0),
+                    inertia: kv.f32_or("inertia", 0.85, line_no)?,
+                    stiffness: kv.f32_or("stiffness", 14.0, line_no)?,
+                    damping: kv.f32_or("damping", 0.14, line_no)?,
+                    gravity: kv.f32_or("gravity", 220.0, line_no)?,
+                    wind_x: kv.f32_or("wind", 0.0, line_no)?,
+                    wind_gust: kv.f32_or("gust", 0.0, line_no)?,
+                    wind_freq: kv.f32_or("freq", 1.6, line_no)?,
+                    max_angle_deg: kv.f32_or("max_angle", 65.0, line_no)?,
                 });
             }
             "hitbox" => {
@@ -867,11 +799,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     .get("subdivide")
                     .map(|s| parse_subdivide_spec(s).map_err(|e| line_err_arg(line_no, &e, s)))
                     .transpose()?;
-                let falloff = kv
-                    .get("falloff")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?
-                    .unwrap_or(2.5);
+                let falloff = kv.f32_or("falloff", 2.5, line_no)?;
                 let max_influences = kv
                     .get("max_influences")
                     .and_then(|s| s.parse::<usize>().ok())
@@ -921,11 +849,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
-                let duration = kv
-                    .get("duration")
-                    .map(|s| parse_f32(s, line_no))
-                    .transpose()?
-                    .unwrap_or(1.0);
+                let duration = kv.f32_or("duration", 1.0, line_no)?;
                 let looped = kv.get("loop").copied().unwrap_or("true") != "false";
                 spec.anims.push(DslAnim {
                     name,
@@ -1027,42 +951,14 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     }
                 }
 
-                let split_curve = |raw: &str| -> Result<(String, Curve), String> {
-                    if let Some((val_s, c_s)) = raw.split_once('@') {
-                        Ok((val_s.to_string(), parse_curve(c_s, line_no)?))
-                    } else {
-                        Ok((raw.to_string(), curve))
-                    }
-                };
-
                 if prop == "rotate" {
-                    let mut frames = Vec::new();
-                    for tok in key_tokens {
-                        let Some((ts, vs)) = tok.split_once('=') else {
-                            return Err(line_err_arg(line_no, "expected time=value keyframe, got", tok));
-                        };
-                        let (vs_clean, kcurve) = split_curve(vs)?;
-                        frames.push(ScalarKeyframe::new(
-                            parse_f32(ts, line_no)?,
-                            parse_f32(&vs_clean, line_no)?,
-                            kcurve,
-                        ));
-                    }
+                    let frames = parse_scalar_key_tokens(&key_tokens, curve, line_no)?;
                     anim.keys.push(DslKeyTrack::Rotate {
                         bone: obj.to_string(),
                         frames,
                     });
                 } else if prop == "translate" || prop == "scale" || prop == "shear" {
-                    let mut frames = Vec::new();
-                    for tok in key_tokens {
-                        let Some((ts, vs)) = tok.split_once('=') else {
-                            return Err(line_err_arg(line_no, "expected time=(x,y) keyframe, got", tok));
-                        };
-                        let (vs_clean, kcurve) = split_curve(vs)?;
-                        let clean = vs_clean.trim_matches(|c| c == '(' || c == ')');
-                        let (x, y) = parse_pair(clean, line_no)?;
-                        frames.push(Vec2Keyframe::new(parse_f32(ts, line_no)?, x, y, kcurve));
-                    }
+                    let frames = parse_vec2_key_tokens(&key_tokens, curve, line_no)?;
                     let tr = match prop {
                         "translate" => DslKeyTrack::Translate {
                             bone: obj.to_string(),
@@ -1079,17 +975,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     };
                     anim.keys.push(tr);
                 } else if let Some(shape) = prop.strip_prefix("blendshape:") {
-                    let mut frames = Vec::new();
-                    for tok in key_tokens {
-                        let Some((ts, vs)) = tok.split_once('=') else {
-                            return Err(line_err_arg(line_no, "expected time=weight keyframe, got", tok));
-                        };
-                        frames.push(ScalarKeyframe::new(
-                            parse_f32(ts, line_no)?,
-                            parse_f32(vs, line_no)?,
-                            curve,
-                        ));
-                    }
+                    let frames = parse_scalar_key_tokens(&key_tokens, curve, line_no)?;
                     anim.keys.push(DslKeyTrack::BlendShape {
                         slot: obj.to_string(),
                         shape: shape.to_string(),
@@ -1100,19 +986,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     || prop == "spacing"
                     || prop == "path_spacing"
                 {
-                    let mut frames = Vec::new();
-                    for tok in key_tokens {
-                        let Some((ts, vs)) = tok.split_once('=') else {
-                            return Err(format!(
-                                "line {line_no}: expected time=value keyframe, got '{tok}'"
-                            ));
-                        };
-                        frames.push(ScalarKeyframe::new(
-                            parse_f32(ts, line_no)?,
-                            parse_f32(vs, line_no)?,
-                            curve,
-                        ));
-                    }
+                    let frames = parse_scalar_key_tokens(&key_tokens, curve, line_no)?;
                     if prop == "position" || prop == "path_position" {
                         anim.keys.push(DslKeyTrack::PathPosition {
                             constraint: obj.to_string(),
@@ -1128,9 +1002,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     let mut frames = Vec::new();
                     for tok in key_tokens {
                         let Some((ts, vs)) = tok.split_once('=') else {
-                            return Err(format!(
-                                "line {line_no}: expected time=(rot,x,y) keyframe, got '{tok}'"
-                            ));
+                            return Err(line_err_arg(line_no, "expected time=(rot,x,y) keyframe, got", tok));
                         };
                         let clean = vs.trim_matches(|c| c == '(' || c == ')');
                         let parts: Vec<&str> = clean.split(',').map(str::trim).collect();
@@ -1149,11 +1021,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                                 parse_f32(b, line_no)?,
                                 parse_f32(c, line_no)?,
                             ),
-                            _ => {
-                                return Err(format!(
-                                    "line {line_no}: expected 1..3 comma-separated floats for path mix, got '{vs}'"
-                                ));
-                            }
+                            _ => return Err(line_err_arg(line_no, "expected 1..3 floats for path mix, got", vs)),
                         };
                         frames.push(crate::animation::PathMixKeyframe::new(
                             parse_f32(ts, line_no)?,
@@ -1194,9 +1062,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                                 Curve::Stepped,
                             ));
                         } else {
-                            return Err(format!(
-                                "line {line_no}: expected time=value keyframe, got '{tok}'"
-                            ));
+                            return Err(line_err_arg(line_no, "expected time=value keyframe, got", tok));
                         }
                     }
                     anim.keys.push(DslKeyTrack::Physics {
@@ -1222,6 +1088,54 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         return Err("DSL rig must define at least one bone".into());
     }
     Ok(spec)
+}
+
+#[inline(never)]
+fn parse_scalar_key_tokens(
+    tokens: &[&str],
+    default_curve: Curve,
+    line_no: usize,
+) -> Result<Vec<ScalarKeyframe>, String> {
+    let mut frames = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        let Some((ts, vs)) = tok.split_once('=') else {
+            return Err(line_err_arg(line_no, "expected time=value keyframe, got", tok));
+        };
+        let (vs_clean, kcurve) = if let Some((a, b)) = vs.split_once('@') {
+            (a, parse_curve(b, line_no)?)
+        } else {
+            (vs, default_curve)
+        };
+        frames.push(ScalarKeyframe::new(
+            parse_f32(ts, line_no)?,
+            parse_f32(vs_clean, line_no)?,
+            kcurve,
+        ));
+    }
+    Ok(frames)
+}
+
+#[inline(never)]
+fn parse_vec2_key_tokens(
+    tokens: &[&str],
+    default_curve: Curve,
+    line_no: usize,
+) -> Result<Vec<Vec2Keyframe>, String> {
+    let mut frames = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        let Some((ts, vs)) = tok.split_once('=') else {
+            return Err(line_err_arg(line_no, "expected time=(x,y) keyframe, got", tok));
+        };
+        let (vs_clean, kcurve) = if let Some((a, b)) = vs.split_once('@') {
+            (a, parse_curve(b, line_no)?)
+        } else {
+            (vs, default_curve)
+        };
+        let clean = vs_clean.trim_matches(|c| c == '(' || c == ')');
+        let (x, y) = parse_pair(clean, line_no)?;
+        frames.push(Vec2Keyframe::new(parse_f32(ts, line_no)?, x, y, kcurve));
+    }
+    Ok(frames)
 }
 
 fn parse_hitbox_pts(line: &str, line_no: usize) -> Result<(Vec<Vec2>, String), String> {
@@ -1400,8 +1314,38 @@ fn parse_param_grid_entry(
 struct KvMap<'a>(Vec<(&'a str, &'a str)>);
 
 impl<'a> KvMap<'a> {
+    #[inline(never)]
     fn get(&self, key: &str) -> Option<&&'a str> {
         self.0.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+
+    #[inline(never)]
+    fn opt_f32(&self, key: &str, line_no: usize) -> Result<Option<f32>, String> {
+        match self.get(key) {
+            Some(s) => Ok(Some(parse_f32(s, line_no)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[inline(never)]
+    fn f32_or(&self, key: &str, def: f32, line_no: usize) -> Result<f32, String> {
+        Ok(self.opt_f32(key, line_no)?.unwrap_or(def))
+    }
+
+    #[inline(never)]
+    fn str_req(&self, key: &str, msg: &str, line_no: usize) -> Result<String, String> {
+        self.get(key)
+            .map(|s| (*s).to_string())
+            .ok_or_else(|| line_err(line_no, msg))
+    }
+
+    #[inline(never)]
+    fn csv_req(&self, key: &str, msg: &str, line_no: usize) -> Result<Vec<String>, String> {
+        Ok(self
+            .str_req(key, msg, line_no)?
+            .split(',')
+            .map(String::from)
+            .collect())
     }
 }
 
@@ -2291,6 +2235,19 @@ fn write_vec2_key_line(out: &mut String, target: &str, frames: &[Vec2Keyframe]) 
     out.push('\n');
 }
 
+#[inline(never)]
+fn push_kv_s(out: &mut String, key: &str, val: &str) {
+    out.push(' ');
+    out.push_str(key);
+    out.push('=');
+    out.push_str(val);
+}
+
+#[inline(never)]
+fn push_kv_f(out: &mut String, key: &str, val: f32) {
+    push_kv_s(out, key, &dsl_num(val));
+}
+
 /// Decompile any [`RigAsset`] (imported from Spine 4.2 JSON / `.skel`, DragonBones 5.5, or `.tendo`)
 /// into a clean, human-readable `.tendo` DSL script that re-parses and compiles cleanly back into
 /// an equivalent skeleton hierarchy, slots, constraints, and animations.
@@ -2299,80 +2256,68 @@ pub fn export_tendo_dsl(rig: &RigAsset) -> String {
     let skel = &rig.skeleton;
     let mut out = String::with_capacity(2048);
 
-    let _ = writeln!(
-        out,
-        "rig {} size={}x{} fps={}",
-        dsl_ident(&skel.name),
-        dsl_num(skel.width.max(64.0)),
-        dsl_num(skel.height.max(64.0)),
-        dsl_num(skel.fps.max(1.0)),
-    );
+    out.push_str("rig ");
+    out.push_str(&dsl_ident(&skel.name));
+    let _ = write!(out, " size={}x{}", dsl_num(skel.width.max(64.0)), dsl_num(skel.height.max(64.0)));
+    push_kv_f(&mut out, "fps", skel.fps.max(1.0));
+    out.push('\n');
 
     if !skel.skins.is_empty() {
-        let skin_names: Vec<String> = skel.skins.iter().map(|s| dsl_ident(&s.name)).collect();
-        let _ = writeln!(out, "# skins: {}", skin_names.join(", "));
+        out.push_str("# skins: ");
+        for (i, s) in skel.skins.iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            out.push_str(&dsl_ident(&s.name));
+        }
+        out.push('\n');
     }
 
     // 1. Bones
     for b in &skel.bones {
-        let _ = write!(out, "bone {}", dsl_ident(&b.name));
+        out.push_str("bone ");
+        out.push_str(&dsl_ident(&b.name));
         if let Some(pi) = b.parent
             && let Some(pb) = skel.bones.get(pi)
         {
-            let _ = write!(out, " parent={}", dsl_ident(&pb.name));
+            push_kv_s(&mut out, "parent", &dsl_ident(&pb.name));
         }
         let _ = write!(out, " at {},{}", dsl_num(b.x), dsl_num(b.y));
-        if b.length.abs() > 1e-4 {
-            let _ = write!(out, " len={}", dsl_num(b.length));
-        }
-        if b.rotation.abs() > 1e-4 {
-            let _ = write!(out, " rot={}", dsl_num(b.rotation));
-        }
+        if b.length.abs() > 1e-4 { push_kv_f(&mut out, "len", b.length); }
+        if b.rotation.abs() > 1e-4 { push_kv_f(&mut out, "rot", b.rotation); }
         if (b.scale_x - 1.0).abs() > 1e-4 || (b.scale_y - 1.0).abs() > 1e-4 {
             let _ = write!(out, " scale={},{}", dsl_num(b.scale_x), dsl_num(b.scale_y));
         }
         if b.inherit != InheritMode::Normal {
-            let _ = write!(out, " inherit={}", b.inherit.as_spine_str());
+            push_kv_s(&mut out, "inherit", b.inherit.as_spine_str());
         }
         out.push('\n');
     }
 
     // 2. Slots & special attachments
     for slot in &skel.slots {
-        let bname = skel
-            .bones
-            .get(slot.bone_index)
-            .map(|b| dsl_ident(&b.name))
-            .unwrap_or_else(|| "root".to_string());
+        let bname = skel.bones.get(slot.bone_index).map_or_else(|| "root".to_string(), |b| dsl_ident(&b.name));
         let sname = dsl_ident(&slot.name);
-        let active_att = slot
-            .attachment
-            .as_deref()
-            .and_then(|an| skel.default_skin.get(&slot.name, an));
+        let active_att = slot.attachment.as_deref().and_then(|an| skel.default_skin.get(&slot.name, an));
 
         match active_att {
             Some(Attachment::BoundingBox(bb)) if bb.vertices.len() >= 3 => {
-                let pts: Vec<String> = bb
-                    .vertices
-                    .iter()
-                    .map(|p| format!("({},{})", dsl_num(p.x), dsl_num(p.y)))
-                    .collect();
-                let _ = writeln!(
-                    out,
-                    "hitbox {sname} pts=[{}] bone={bname} name={}",
-                    pts.join(","),
-                    dsl_ident(&bb.name)
-                );
+                out.push_str("hitbox ");
+                out.push_str(&sname);
+                out.push_str(" pts=[");
+                for (i, p) in bb.vertices.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    let _ = write!(out, "({},{})", dsl_num(p.x), dsl_num(p.y));
+                }
+                out.push(']');
+                push_kv_s(&mut out, "bone", &bname);
+                push_kv_s(&mut out, "name", &dsl_ident(&bb.name));
+                out.push('\n');
             }
             Some(Attachment::Point(pt)) => {
-                let _ = writeln!(
-                    out,
-                    "point {sname} at=({},{}) rot={} bone={bname} name={}",
-                    dsl_num(pt.x),
-                    dsl_num(pt.y),
-                    dsl_num(pt.rotation),
-                    dsl_ident(&pt.name)
-                );
+                let _ = write!(out, "point {sname} at=({},{})", dsl_num(pt.x), dsl_num(pt.y));
+                push_kv_f(&mut out, "rot", pt.rotation);
+                push_kv_s(&mut out, "bone", &bname);
+                push_kv_s(&mut out, "name", &dsl_ident(&pt.name));
+                out.push('\n');
             }
             Some(Attachment::Path(pa)) if pa.vertices.len() >= 6 => {
                 let mut knots = Vec::new();
@@ -2383,35 +2328,32 @@ pub fn export_tendo_dsl(rig: &RigAsset) -> String {
                     i += 3;
                 }
                 if knots.len() >= 2 {
-                    let _ = write!(out, "path {sname} bone={bname} pts={}", knots.join(";"));
-                    if pa.closed {
-                        out.push_str(" closed=true");
-                    }
+                    out.push_str("path ");
+                    out.push_str(&sname);
+                    push_kv_s(&mut out, "bone", &bname);
+                    push_kv_s(&mut out, "pts", &knots.join(";"));
+                    if pa.closed { out.push_str(" closed=true"); }
                     out.push('\n');
                 }
             }
             _ => {
-                let _ = write!(out, "slot {sname} bone={bname}");
+                out.push_str("slot ");
+                out.push_str(&sname);
+                push_kv_s(&mut out, "bone", &bname);
                 match active_att {
                     Some(Attachment::Region(r)) => {
-                        let rn = if r.region_name.is_empty() { &r.name } else { &r.region_name };
-                        if dsl_ident(rn) != sname {
-                            let _ = write!(out, " layer={}", dsl_ident(rn));
-                        }
+                        let rn = dsl_ident(if r.region_name.is_empty() { &r.name } else { &r.region_name });
+                        if rn != sname { push_kv_s(&mut out, "layer", &rn); }
                     }
                     Some(Attachment::Mesh(m)) => {
-                        let rn = if m.region_name.is_empty() { &m.name } else { &m.region_name };
-                        if dsl_ident(rn) != sname {
-                            let _ = write!(out, " layer={}", dsl_ident(rn));
-                        }
-                        if m.skinning == SkinningMode::Lbs {
-                            out.push_str(" skin=lbs");
-                        }
+                        let rn = dsl_ident(if m.region_name.is_empty() { &m.name } else { &m.region_name });
+                        if rn != sname { push_kv_s(&mut out, "layer", &rn); }
+                        if m.skinning == SkinningMode::Lbs { out.push_str(" skin=lbs"); }
                     }
                     _ => {}
                 }
                 if slot.blend != BlendMode::Normal {
-                    let _ = write!(out, " blend={}", slot.blend.as_spine_str());
+                    push_kv_s(&mut out, "blend", slot.blend.as_spine_str());
                 }
                 out.push('\n');
             }
@@ -2427,171 +2369,109 @@ pub fn export_tendo_dsl(rig: &RigAsset) -> String {
     };
     for ik in &rig.constraints.ik {
         let bl = bone_list(&ik.bones);
-        if let Some(tb) = skel.bones.get(ik.target_bone)
-            && !bl.is_empty()
-        {
-            let _ = write!(
-                out,
-                "ik {} bones={bl} target={} bend={} mix={}",
-                dsl_ident(&ik.name),
-                dsl_ident(&tb.name),
-                if ik.bend_positive { "+" } else { "-" },
-                dsl_num(ik.mix)
-            );
-            if ik.softness > 1e-4 {
-                let _ = write!(out, " softness={}", dsl_num(ik.softness));
-            }
-            if ik.stretch {
-                out.push_str(" stretch=true");
-            }
+        if let Some(tb) = skel.bones.get(ik.target_bone) && !bl.is_empty() {
+            out.push_str("ik ");
+            out.push_str(&dsl_ident(&ik.name));
+            push_kv_s(&mut out, "bones", &bl);
+            push_kv_s(&mut out, "target", &dsl_ident(&tb.name));
+            push_kv_s(&mut out, "bend", if ik.bend_positive { "+" } else { "-" });
+            push_kv_f(&mut out, "mix", ik.mix);
+            if ik.softness > 1e-4 { push_kv_f(&mut out, "softness", ik.softness); }
+            if ik.stretch { out.push_str(" stretch=true"); }
             out.push('\n');
         }
     }
     for fb in &rig.constraints.fabrik {
         let bl = bone_list(&fb.bones);
-        if let Some(tb) = skel.bones.get(fb.target_bone)
-            && !bl.is_empty()
-        {
-            let _ = write!(
-                out,
-                "fabrik {} bones={bl} target={} mix={}",
-                dsl_ident(&fb.name),
-                dsl_ident(&tb.name),
-                dsl_num(fb.mix)
-            );
-            if let Some(ma) = fb.max_joint_angle_deg {
-                let _ = write!(out, " max_angle={}", dsl_num(ma));
-            }
+        if let Some(tb) = skel.bones.get(fb.target_bone) && !bl.is_empty() {
+            out.push_str("fabrik ");
+            out.push_str(&dsl_ident(&fb.name));
+            push_kv_s(&mut out, "bones", &bl);
+            push_kv_s(&mut out, "target", &dsl_ident(&tb.name));
+            push_kv_f(&mut out, "mix", fb.mix);
+            if let Some(ma) = fb.max_joint_angle_deg { push_kv_f(&mut out, "max_angle", ma); }
             out.push('\n');
         }
     }
     for tc in &rig.constraints.transform {
         let bl = bone_list(&tc.bones);
-        if let Some(tb) = skel.bones.get(tc.target_bone)
-            && !bl.is_empty()
-        {
-            let _ = writeln!(
-                out,
-                "transform {} bones={bl} target={} rot_mix={} trans_mix={}",
-                dsl_ident(&tc.name),
-                dsl_ident(&tb.name),
-                dsl_num(tc.rotate_mix),
-                dsl_num(tc.translate_mix_x)
-            );
+        if let Some(tb) = skel.bones.get(tc.target_bone) && !bl.is_empty() {
+            out.push_str("transform ");
+            out.push_str(&dsl_ident(&tc.name));
+            push_kv_s(&mut out, "bones", &bl);
+            push_kv_s(&mut out, "target", &dsl_ident(&tb.name));
+            push_kv_f(&mut out, "rot_mix", tc.rotate_mix);
+            push_kv_f(&mut out, "trans_mix", tc.translate_mix_x);
+            out.push('\n');
         }
     }
     for pc in &rig.constraints.path {
         let bl = bone_list(&pc.bones);
         if !bl.is_empty() && !pc.target_slot.is_empty() {
-            let _ = writeln!(
-                out,
-                "path_constraint {} bones={bl} target={} pos={} spacing={}",
-                dsl_ident(&pc.name),
-                dsl_ident(&pc.target_slot),
-                dsl_num(pc.position),
-                dsl_num(pc.spacing)
-            );
+            out.push_str("path_constraint ");
+            out.push_str(&dsl_ident(&pc.name));
+            push_kv_s(&mut out, "bones", &bl);
+            push_kv_s(&mut out, "target", &dsl_ident(&pc.target_slot));
+            push_kv_f(&mut out, "pos", pc.position);
+            push_kv_f(&mut out, "spacing", pc.spacing);
+            out.push('\n');
         }
     }
     for ch in &rig.physics_chains {
         let bl = bone_list(&ch.bones);
         if !bl.is_empty() {
-            let solver = match ch.solver {
-                PhysicsSolver::Spring => "spring",
-                PhysicsSolver::Verlet => "verlet",
-            };
-            let _ = writeln!(
-                out,
-                "physics {} bones={bl} solver={solver} inertia={} stiffness={} damping={} gravity={} wind={} gust={} freq={} max_angle={}",
-                dsl_ident(&ch.name),
-                dsl_num(ch.inertia),
-                dsl_num(ch.stiffness),
-                dsl_num(ch.damping),
-                dsl_num(ch.gravity),
-                dsl_num(ch.wind_x),
-                dsl_num(ch.wind_gust),
-                dsl_num(ch.wind_freq),
-                dsl_num(ch.max_angle_deg)
-            );
+            out.push_str("physics ");
+            out.push_str(&dsl_ident(&ch.name));
+            push_kv_s(&mut out, "bones", &bl);
+            push_kv_s(&mut out, "solver", match ch.solver { PhysicsSolver::Spring => "spring", PhysicsSolver::Verlet => "verlet" });
+            for (k, v) in [("inertia", ch.inertia), ("stiffness", ch.stiffness), ("damping", ch.damping), ("gravity", ch.gravity), ("wind", ch.wind_x), ("gust", ch.wind_gust), ("freq", ch.wind_freq), ("max_angle", ch.max_angle_deg)] {
+                push_kv_f(&mut out, k, v);
+            }
+            out.push('\n');
             for cap in &ch.colliders {
                 if let Some(cb) = skel.bones.get(cap.bone_index) {
-                    let _ = writeln!(
-                        out,
-                        "capsule {} bone={} a={},{} b={},{} r={}",
-                        dsl_ident(&ch.name),
-                        dsl_ident(&cb.name),
-                        dsl_num(cap.local_a.x),
-                        dsl_num(cap.local_a.y),
-                        dsl_num(cap.local_b.x),
-                        dsl_num(cap.local_b.y),
-                        dsl_num(cap.radius)
-                    );
+                    let _ = writeln!(out, "capsule {} bone={} a={},{} b={},{} r={}", dsl_ident(&ch.name), dsl_ident(&cb.name), dsl_num(cap.local_a.x), dsl_num(cap.local_a.y), dsl_num(cap.local_b.x), dsl_num(cap.local_b.y), dsl_num(cap.radius));
                 }
             }
         }
     }
     for ph in &rig.constraints.physics {
-        if let Some(b) = skel.bones.get(ph.bone_index)
-            && !rig.physics_chains.iter().any(|c| c.name == ph.name)
-        {
-            let _ = writeln!(
-                out,
-                "physics {} bones={} solver=spring inertia={} stiffness={} damping={} gravity={} wind={}",
-                dsl_ident(&ph.name),
-                dsl_ident(&b.name),
-                dsl_num(ph.inertia),
-                dsl_num(ph.strength),
-                dsl_num(ph.damping),
-                dsl_num(ph.gravity),
-                dsl_num(ph.wind)
-            );
+        if let Some(b) = skel.bones.get(ph.bone_index) && !rig.physics_chains.iter().any(|c| c.name == ph.name) {
+            out.push_str("physics ");
+            out.push_str(&dsl_ident(&ph.name));
+            push_kv_s(&mut out, "bones", &dsl_ident(&b.name));
+            push_kv_s(&mut out, "solver", "spring");
+            for (k, v) in [("inertia", ph.inertia), ("stiffness", ph.strength), ("damping", ph.damping), ("gravity", ph.gravity), ("wind", ph.wind)] {
+                push_kv_f(&mut out, k, v);
+            }
+            out.push('\n');
         }
     }
     for wd in &skel.warp_deformers {
         let targets: Vec<String> = wd.targets.iter().map(|s| dsl_ident(s)).collect();
-        let _ = writeln!(
-            out,
-            "warp_deformer {} grid={}x{} bounds=({},{},{},{}) targets=[{}]",
-            dsl_ident(&wd.name),
-            wd.cols,
-            wd.rows,
-            dsl_num(wd.min.x),
-            dsl_num(wd.min.y),
-            dsl_num(wd.max.x),
-            dsl_num(wd.max.y),
-            targets.join(",")
-        );
+        let _ = writeln!(out, "warp_deformer {} grid={}x{} bounds=({},{},{},{}) targets=[{}]", dsl_ident(&wd.name), wd.cols, wd.rows, dsl_num(wd.min.x), dsl_num(wd.min.y), dsl_num(wd.max.x), dsl_num(wd.max.y), targets.join(","));
     }
 
     // 4. Animations
     for clip in &rig.animations {
-        let _ = writeln!(
-            out,
-            "\nanim {} duration={} loop={}",
-            dsl_ident(&clip.name),
-            dsl_num(clip.duration),
-            if clip.looped { "true" } else { "false" }
-        );
+        out.push_str("\nanim ");
+        out.push_str(&dsl_ident(&clip.name));
+        push_kv_f(&mut out, "duration", clip.duration);
+        push_kv_s(&mut out, "loop", if clip.looped { "true" } else { "false" });
+        out.push('\n');
         for tl in &clip.bone_rotate {
             if let Some(b) = skel.bones.get(tl.bone_index) {
                 write_scalar_key_line(&mut out, &format!("{}.rotate", dsl_ident(&b.name)), &tl.frames);
             }
         }
-        for tl in &clip.bone_translate {
-            if let Some(b) = skel.bones.get(tl.bone_index) {
-                write_vec2_key_line(&mut out, &format!("{}.translate", dsl_ident(&b.name)), &tl.frames);
+        let mut emit_v2 = |bi: usize, suffix: &str, frames: &[Vec2Keyframe]| {
+            if let Some(b) = skel.bones.get(bi) {
+                write_vec2_key_line(&mut out, &format!("{}.{suffix}", dsl_ident(&b.name)), frames);
             }
-        }
-        for tl in &clip.bone_scale {
-            if let Some(b) = skel.bones.get(tl.bone_index) {
-                write_vec2_key_line(&mut out, &format!("{}.scale", dsl_ident(&b.name)), &tl.frames);
-            }
-        }
-        for tl in &clip.bone_shear {
-            if let Some(b) = skel.bones.get(tl.bone_index) {
-                write_vec2_key_line(&mut out, &format!("{}.shear", dsl_ident(&b.name)), &tl.frames);
-            }
-        }
+        };
+        for tl in &clip.bone_translate { emit_v2(tl.bone_index, "translate", &tl.frames); }
+        for tl in &clip.bone_scale { emit_v2(tl.bone_index, "scale", &tl.frames); }
+        for tl in &clip.bone_shear { emit_v2(tl.bone_index, "shear", &tl.frames); }
         for tl in &clip.path_position {
             if let Some(pc) = rig.constraints.path.get(tl.path_index) {
                 write_scalar_key_line(&mut out, &format!("{}.position", dsl_ident(&pc.name)), &tl.frames);
@@ -2606,37 +2486,44 @@ pub fn export_tendo_dsl(rig: &RigAsset) -> String {
             if let Some(s) = skel.slots.get(tl.slot_index) {
                 let sn = dsl_ident(&s.name);
                 for f in &tl.frames {
+                    let _ = write!(out, "  attach {sn} t={} ", dsl_num(f.time));
                     match &f.attachment {
-                        Some(an) => {
-                            let _ = writeln!(out, "  attach {sn} t={} \"{}\"", dsl_num(f.time), dsl_ident(an));
-                        }
-                        None => {
-                            let _ = writeln!(out, "  attach {sn} t={} null", dsl_num(f.time));
-                        }
+                        Some(an) => { out.push('"'); out.push_str(&dsl_ident(an)); out.push_str("\"\n"); }
+                        None => out.push_str("null\n"),
                     }
                 }
             }
         }
         for dkf in &clip.draw_order {
+            let _ = write!(out, "  draw_order t={} ", dsl_num(dkf.time));
             match &dkf.order {
-                None => {
-                    let _ = writeln!(out, "  draw_order t={} reset", dsl_num(dkf.time));
+                Some(ord) if !ord.is_empty() => {
+                    let snames: Vec<String> = ord.iter().filter_map(|&si| skel.slots.get(si).map(|s| dsl_ident(&s.name))).collect();
+                    out.push('[');
+                    out.push_str(&snames.join(", "));
+                    out.push_str("]\n");
                 }
-                Some(ord) if ord.is_empty() => {
-                    let _ = writeln!(out, "  draw_order t={} reset", dsl_num(dkf.time));
-                }
-                Some(ord) => {
-                    let snames: Vec<String> = ord
-                        .iter()
-                        .filter_map(|&si| skel.slots.get(si).map(|s| dsl_ident(&s.name)))
-                        .collect();
-                    let _ = writeln!(out, "  draw_order t={} [{}]", dsl_num(dkf.time), snames.join(", "));
-                }
+                _ => out.push_str("reset\n"),
             }
         }
     }
 
     out
+}
+
+/// Canonically format a `.tendo` DSL source string by parsing, compiling topology/animations,
+/// and emitting normalized `.tendo` source via [`export_tendo_dsl`] (preserving `source=...`).
+/// Strictly idempotent: `format_tendo_dsl(&format_tendo_dsl(x)?)? == format_tendo_dsl(x)?`.
+pub fn format_tendo_dsl(src: &str) -> Result<String, String> {
+    let spec = parse_dsl(src)?;
+    let (rig, _) = compile_dsl(&spec, &[])?;
+    let mut out = export_tendo_dsl(&rig);
+    if let Some(src_path) = &spec.source
+        && let Some(nl) = out.find('\n')
+    {
+        out.insert_str(nl, &format!(" source={src_path}"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3199,5 +3086,30 @@ param_grid ParamAngleX(-30..30) {
         assert_eq!(rebuilt.animations.len(), 1);
         assert_eq!(rebuilt.animations[0].name, "wave");
         assert!((rebuilt.animations[0].duration - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn format_tendo_dsl_is_strictly_idempotent_and_preserves_source_attr() {
+        let messy = r#"
+            # leading comment
+            rig   hero   size=256x256   fps=60   source=./layers
+              bone   root    at  0,0   len=10
+            bone   arm  parent=root   at 10,20   rot=15.0000   len=30.0000
+              slot  arm_s   bone=arm   blend=additive
+            anim   wave   duration=1.0000   loop=true
+                key   arm.rotate   0.0000=0.0000   0.5=45.0000   1.0=0   curve=ease_in_out
+        "#;
+        let fmt1 = format_tendo_dsl(messy).expect("first format");
+        let fmt2 = format_tendo_dsl(&fmt1).expect("second format");
+        assert_eq!(fmt1, fmt2, "format_tendo_dsl must be strictly idempotent");
+        assert!(fmt1.contains("rig hero size=256x256 fps=60 source=./layers"));
+        assert!(fmt1.contains("bone arm parent=root at 10,20 len=30 rot=15"));
+        assert!(fmt1.contains("curve=ease_in_out"));
+    }
+
+    #[test]
+    fn format_tendo_dsl_rejects_malformed_dsl_cleanly() {
+        assert!(format_tendo_dsl("unknown_directive foo bar").is_err());
+        assert!(format_tendo_dsl("rig empty_only size=128x128").is_err());
     }
 }

@@ -39,6 +39,31 @@ pub fn export_spine_38_json(rig: &RigAsset) -> String {
 }
 
 #[inline(never)]
+fn push_nums(e: &mut Vec<(&'static str, JsonValue)>, pairs: &[(&'static str, f32)]) {
+    for &(k, v) in pairs {
+        e.push((k, JsonValue::num(v)));
+    }
+}
+
+#[inline(never)]
+fn push_nums_ne(e: &mut Vec<(&'static str, JsonValue)>, triples: &[(&'static str, f32, f32)]) {
+    for &(k, v, def) in triples {
+        if (v - def).abs() > 1e-4 {
+            e.push((k, JsonValue::num(v)));
+        }
+    }
+}
+
+#[inline(never)]
+fn bone_names_json(skel: &SkeletonData, idxs: &[usize]) -> JsonValue {
+    JsonValue::Array(
+        idxs.iter()
+            .map(|&bi| JsonValue::String(skel.bones[bi].name.clone()))
+            .collect(),
+    )
+}
+
+#[inline(never)]
 fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
     let skel = &rig.skeleton;
     let mut bounds = Aabb::EMPTY;
@@ -59,53 +84,36 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
     let hash_str = format!("{:08x}", compute_rig_hash(rig));
 
     let mut root_entries: Vec<(String, JsonValue)> = Vec::new();
-    root_entries.push((
-        "skeleton".into(),
-        JsonValue::obj(vec![
-            ("hash", JsonValue::String(hash_str)),
-            ("spine", JsonValue::String(if v38 { "3.8.99" } else { SPINE_VERSION }.into())),
-            ("x", JsonValue::num(bx)),
-            ("y", JsonValue::num(by)),
-            ("width", JsonValue::num(bw)),
-            ("height", JsonValue::num(bh)),
-            ("fps", JsonValue::num(skel.fps)),
-            ("images", JsonValue::String("./images/".into())),
-        ]),
-    ));
+    let mut skel_e = vec![
+        ("hash", JsonValue::String(hash_str)),
+        ("spine", JsonValue::String(if v38 { "3.8.99" } else { SPINE_VERSION }.into())),
+        ("images", JsonValue::String("./images/".into())),
+    ];
+    push_nums(&mut skel_e, &[("x", bx), ("y", by), ("width", bw), ("height", bh), ("fps", skel.fps)]);
+    root_entries.push(("skeleton".into(), JsonValue::obj(skel_e)));
 
     // Bones
     let bones_json: Vec<JsonValue> = skel
         .bones
         .iter()
         .map(|b| {
-            let mut e: Vec<(&str, JsonValue)> = vec![("name", JsonValue::String(b.name.clone()))];
+            let mut e: Vec<(&'static str, JsonValue)> = vec![("name", JsonValue::String(b.name.clone()))];
             if let Some(pi) = b.parent {
                 e.push(("parent", JsonValue::String(skel.bones[pi].name.clone())));
             }
-            if b.length.abs() > 1e-4 {
-                e.push(("length", JsonValue::num(b.length)));
-            }
-            if b.x.abs() > 1e-4 {
-                e.push(("x", JsonValue::num(b.x)));
-            }
-            if b.y.abs() > 1e-4 {
-                e.push(("y", JsonValue::num(b.y)));
-            }
-            if b.rotation.abs() > 1e-4 {
-                e.push(("rotation", JsonValue::num(b.rotation)));
-            }
-            if (b.scale_x - 1.0).abs() > 1e-4 {
-                e.push(("scaleX", JsonValue::num(b.scale_x)));
-            }
-            if (b.scale_y - 1.0).abs() > 1e-4 {
-                e.push(("scaleY", JsonValue::num(b.scale_y)));
-            }
-            if b.shear_x.abs() > 1e-4 {
-                e.push(("shearX", JsonValue::num(b.shear_x)));
-            }
-            if b.shear_y.abs() > 1e-4 {
-                e.push(("shearY", JsonValue::num(b.shear_y)));
-            }
+            push_nums_ne(
+                &mut e,
+                &[
+                    ("length", b.length, 0.0),
+                    ("x", b.x, 0.0),
+                    ("y", b.y, 0.0),
+                    ("rotation", b.rotation, 0.0),
+                    ("scaleX", b.scale_x, 1.0),
+                    ("scaleY", b.scale_y, 1.0),
+                    ("shearX", b.shear_x, 0.0),
+                    ("shearY", b.shear_y, 0.0),
+                ],
+            );
             if b.inherit != InheritMode::Normal {
                 e.push((
                     if v38 { "transform" } else { "inherit" },
@@ -124,10 +132,7 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
         .map(|s| {
             let mut e: Vec<(&str, JsonValue)> = vec![
                 ("name", JsonValue::String(s.name.clone())),
-                (
-                    "bone",
-                    JsonValue::String(skel.bones[s.bone_index].name.clone()),
-                ),
+                ("bone", JsonValue::String(skel.bones[s.bone_index].name.clone())),
             ];
             if s.color != Color::WHITE {
                 e.push(("color", JsonValue::String(s.color.to_hex_string())));
@@ -150,41 +155,24 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
     if !rig.constraints.ik.is_empty() || !rig.constraints.fabrik.is_empty() {
         let mut iks = Vec::new();
         for c in &rig.constraints.ik {
-            let bnames: Vec<JsonValue> = c
-                .bones
-                .iter()
-                .map(|&bi| JsonValue::String(skel.bones[bi].name.clone()))
-                .collect();
-            iks.push(JsonValue::obj(vec![
+            let mut e = vec![
                 ("name", JsonValue::String(c.name.clone())),
                 ("order", JsonValue::int(c.order as i64)),
-                ("bones", JsonValue::Array(bnames)),
-                (
-                    "target",
-                    JsonValue::String(skel.bones[c.target_bone].name.clone()),
-                ),
-                ("mix", JsonValue::num(c.mix)),
-                ("softness", JsonValue::num(c.softness)),
+                ("bones", bone_names_json(skel, &c.bones)),
+                ("target", JsonValue::String(skel.bones[c.target_bone].name.clone())),
                 ("bendPositive", JsonValue::Bool(c.bend_positive)),
                 ("compress", JsonValue::Bool(c.compress)),
                 ("stretch", JsonValue::Bool(c.stretch)),
-            ]));
+            ];
+            push_nums(&mut e, &[("mix", c.mix), ("softness", c.softness)]);
+            iks.push(JsonValue::obj(e));
         }
         for c in &rig.constraints.fabrik {
-            // Spine 4.2 IK natively supports up to 2-bone chains; export chain metadata cleanly
-            let bnames: Vec<JsonValue> = c
-                .bones
-                .iter()
-                .map(|&bi| JsonValue::String(skel.bones[bi].name.clone()))
-                .collect();
             iks.push(JsonValue::obj(vec![
                 ("name", JsonValue::String(c.name.clone())),
                 ("order", JsonValue::int(c.order as i64)),
-                ("bones", JsonValue::Array(bnames)),
-                (
-                    "target",
-                    JsonValue::String(skel.bones[c.target_bone].name.clone()),
-                ),
+                ("bones", bone_names_json(skel, &c.bones)),
+                ("target", JsonValue::String(skel.bones[c.target_bone].name.clone())),
                 ("mix", JsonValue::num(c.mix)),
             ]));
         }
@@ -198,31 +186,29 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
             .transform
             .iter()
             .map(|c| {
-                let bnames: Vec<JsonValue> = c
-                    .bones
-                    .iter()
-                    .map(|&bi| JsonValue::String(skel.bones[bi].name.clone()))
-                    .collect();
-                JsonValue::obj(vec![
+                let mut e = vec![
                     ("name", JsonValue::String(c.name.clone())),
                     ("order", JsonValue::int(c.order as i64)),
-                    ("bones", JsonValue::Array(bnames)),
-                    (
-                        "target",
-                        JsonValue::String(skel.bones[c.target_bone].name.clone()),
-                    ),
-                    ("mixRotate", JsonValue::num(c.rotate_mix)),
-                    ("mixX", JsonValue::num(c.translate_mix_x)),
-                    ("mixY", JsonValue::num(c.translate_mix_y)),
-                    ("mixScaleX", JsonValue::num(c.scale_mix_x)),
-                    ("mixScaleY", JsonValue::num(c.scale_mix_y)),
-                    ("mixShearY", JsonValue::num(c.shear_mix_y)),
-                    ("rotation", JsonValue::num(c.offset_rotation)),
-                    ("x", JsonValue::num(c.offset_x)),
-                    ("y", JsonValue::num(c.offset_y)),
+                    ("bones", bone_names_json(skel, &c.bones)),
+                    ("target", JsonValue::String(skel.bones[c.target_bone].name.clone())),
                     ("local", JsonValue::Bool(c.local)),
                     ("relative", JsonValue::Bool(c.relative)),
-                ])
+                ];
+                push_nums(
+                    &mut e,
+                    &[
+                        ("mixRotate", c.rotate_mix),
+                        ("mixX", c.translate_mix_x),
+                        ("mixY", c.translate_mix_y),
+                        ("mixScaleX", c.scale_mix_x),
+                        ("mixScaleY", c.scale_mix_y),
+                        ("mixShearY", c.shear_mix_y),
+                        ("rotation", c.offset_rotation),
+                        ("x", c.offset_x),
+                        ("y", c.offset_y),
+                    ],
+                );
+                JsonValue::obj(e)
             })
             .collect();
         root_entries.push(("transform".into(), JsonValue::Array(tcs)));
@@ -235,11 +221,6 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
             .path
             .iter()
             .map(|c| {
-                let bnames: Vec<JsonValue> = c
-                    .bones
-                    .iter()
-                    .map(|&bi| JsonValue::String(skel.bones[bi].name.clone()))
-                    .collect();
                 let pos_mode = match c.position_mode {
                     PositionMode::Fixed => "fixed",
                     PositionMode::Percent => "percent",
@@ -254,21 +235,27 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
                     RotateMode::Chain => "chain",
                     RotateMode::ChainScale => "chainScale",
                 };
-                JsonValue::obj(vec![
+                let mut e = vec![
                     ("name", JsonValue::String(c.name.clone())),
                     ("order", JsonValue::int(c.order as i64)),
-                    ("bones", JsonValue::Array(bnames)),
+                    ("bones", bone_names_json(skel, &c.bones)),
                     ("target", JsonValue::String(c.target_slot.clone())),
                     ("positionMode", JsonValue::String(pos_mode.into())),
                     ("spacingMode", JsonValue::String(sp_mode.into())),
                     ("rotateMode", JsonValue::String(rot_mode.into())),
-                    ("rotation", JsonValue::num(c.offset_rotation)),
-                    ("position", JsonValue::num(c.position)),
-                    ("spacing", JsonValue::num(c.spacing)),
-                    ("mixRotate", JsonValue::num(c.mix_rotate)),
-                    ("mixX", JsonValue::num(c.mix_x)),
-                    ("mixY", JsonValue::num(c.mix_y)),
-                ])
+                ];
+                push_nums(
+                    &mut e,
+                    &[
+                        ("rotation", c.offset_rotation),
+                        ("position", c.position),
+                        ("spacing", c.spacing),
+                        ("mixRotate", c.mix_rotate),
+                        ("mixX", c.mix_x),
+                        ("mixY", c.mix_y),
+                    ],
+                );
+                JsonValue::obj(e)
             })
             .collect();
         root_entries.push(("path".into(), JsonValue::Array(pcs)));
@@ -307,28 +294,31 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
             .iter()
             .filter(|p| p.bone_index < skel.bones.len())
             .map(|p| {
-                JsonValue::obj(vec![
+                let mut e = vec![
                     ("name", JsonValue::String(p.name.clone())),
                     ("order", JsonValue::int(p.order as i64)),
-                    (
-                        "bone",
-                        JsonValue::String(skel.bones[p.bone_index].name.clone()),
-                    ),
-                    ("x", JsonValue::num(p.x)),
-                    ("y", JsonValue::num(p.y)),
-                    ("rotate", JsonValue::num(p.rotate)),
-                    ("scaleX", JsonValue::num(p.scale_x)),
-                    ("shearX", JsonValue::num(p.shear_x)),
-                    ("limit", JsonValue::num(p.limit)),
-                    ("step", JsonValue::num(p.step)),
-                    ("inertia", JsonValue::num(p.inertia)),
-                    ("strength", JsonValue::num(p.strength)),
-                    ("damping", JsonValue::num(p.damping)),
-                    ("massInverse", JsonValue::num(p.mass_inverse)),
-                    ("wind", JsonValue::num(p.wind)),
-                    ("gravity", JsonValue::num(p.gravity)),
-                    ("mix", JsonValue::num(p.mix)),
-                ])
+                    ("bone", JsonValue::String(skel.bones[p.bone_index].name.clone())),
+                ];
+                push_nums(
+                    &mut e,
+                    &[
+                        ("x", p.x),
+                        ("y", p.y),
+                        ("rotate", p.rotate),
+                        ("scaleX", p.scale_x),
+                        ("shearX", p.shear_x),
+                        ("limit", p.limit),
+                        ("step", p.step),
+                        ("inertia", p.inertia),
+                        ("strength", p.strength),
+                        ("damping", p.damping),
+                        ("massInverse", p.mass_inverse),
+                        ("wind", p.wind),
+                        ("gravity", p.gravity),
+                        ("mix", p.mix),
+                    ],
+                );
+                JsonValue::obj(e)
             })
             .collect();
         root_entries.push(("physics".into(), JsonValue::Array(phys_arr)));
@@ -630,12 +620,12 @@ fn push_spine_38_curve(entries: &mut Vec<(&str, JsonValue)>, curve: Curve) {
     }
 }
 
-fn serialize_scalar_keys_json(frames: &[ScalarKeyframe], v38: bool) -> JsonValue {
+fn serialize_scalar_keys_json_key(frames: &[ScalarKeyframe], val_key: &str, v38: bool) -> JsonValue {
     let mut keys = Vec::with_capacity(frames.len());
     for (i, k) in frames.iter().enumerate() {
         let mut e = vec![
             ("time", JsonValue::num(k.time)),
-            ("value", JsonValue::num(k.value)),
+            (val_key, JsonValue::num(k.value)),
         ];
         if let Some(nxt) = frames.get(i + 1) {
             if v38 {
@@ -649,10 +639,60 @@ fn serialize_scalar_keys_json(frames: &[ScalarKeyframe], v38: bool) -> JsonValue
     JsonValue::Array(keys)
 }
 
+fn serialize_scalar_keys_json(frames: &[ScalarKeyframe], v38: bool) -> JsonValue {
+    serialize_scalar_keys_json_key(frames, "value", v38)
+}
+
+fn serialize_vec2_keys_json(
+    frames: &[crate::animation::Vec2Keyframe],
+    v38: bool,
+    full_bezier: bool,
+) -> JsonValue {
+    let mut keys = Vec::with_capacity(frames.len());
+    for (i, k) in frames.iter().enumerate() {
+        let mut e = vec![
+            ("time", JsonValue::num(k.time)),
+            ("x", JsonValue::num(k.x)),
+            ("y", JsonValue::num(k.y)),
+        ];
+        if let Some(nxt) = frames.get(i + 1) {
+            if v38 {
+                push_spine_38_curve(&mut e, k.curve);
+            } else {
+                match k.curve {
+                    Curve::Linear => {}
+                    Curve::Stepped => e.push(("curve", JsonValue::String("stepped".into()))),
+                    Curve::Bezier(c1, c2, c3, c4) if full_bezier => {
+                        let dt = nxt.time - k.time;
+                        let dx = nxt.x - k.x;
+                        let dy = nxt.y - k.y;
+                        e.push((
+                            "curve",
+                            JsonValue::Array(vec![
+                                JsonValue::num(k.time + c1 * dt),
+                                JsonValue::num(k.x + c2 * dx),
+                                JsonValue::num(k.time + c3 * dt),
+                                JsonValue::num(k.x + c4 * dx),
+                                JsonValue::num(k.time + c1 * dt),
+                                JsonValue::num(k.y + c2 * dy),
+                                JsonValue::num(k.time + c3 * dt),
+                                JsonValue::num(k.y + c4 * dy),
+                            ]),
+                        ));
+                    }
+                    Curve::Bezier(..) => {}
+                }
+            }
+        }
+        keys.push(JsonValue::obj(e));
+    }
+    JsonValue::Array(keys)
+}
+
 fn parse_scalar_keys_json(arr: &[JsonValue], alt_key: &str, duration: &mut f32) -> Vec<ScalarKeyframe> {
     let mut frames = Vec::with_capacity(arr.len());
     for (i, k) in arr.iter().enumerate() {
-        let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let t = k.get_f32_or("time", 0.0);
         let v = k
             .get("value")
             .or_else(|| if alt_key.is_empty() { None } else { k.get(alt_key) })
@@ -679,99 +719,20 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
     };
 
     for tl in &clip.bone_rotate {
-        let mut keys = Vec::with_capacity(tl.frames.len());
-        for (i, k) in tl.frames.iter().enumerate() {
-            let mut e = vec![
-                ("time", JsonValue::num(k.time)),
-                (if v38 { "angle" } else { "value" }, JsonValue::num(k.value)),
-            ];
-            if let Some(nxt) = tl.frames.get(i + 1) {
-                if v38 {
-                    push_spine_38_curve(&mut e, k.curve);
-                } else {
-                    push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
-                }
-            }
-            keys.push(JsonValue::obj(e));
-        }
-        push_btl(&mut bone_timelines, tl.bone_index, "rotate", JsonValue::Array(keys));
+        let arr = serialize_scalar_keys_json_key(&tl.frames, if v38 { "angle" } else { "value" }, v38);
+        push_btl(&mut bone_timelines, tl.bone_index, "rotate", arr);
     }
-
     for tl in &clip.bone_translate {
-        let mut keys = Vec::with_capacity(tl.frames.len());
-        for (i, k) in tl.frames.iter().enumerate() {
-            let mut e = vec![
-                ("time", JsonValue::num(k.time)),
-                ("x", JsonValue::num(k.x)),
-                ("y", JsonValue::num(k.y)),
-            ];
-            if let Some(nxt) = tl.frames.get(i + 1) {
-                if v38 {
-                    push_spine_38_curve(&mut e, k.curve);
-                } else {
-                    match k.curve {
-                        Curve::Linear => {}
-                        Curve::Stepped => e.push(("curve", JsonValue::String("stepped".into()))),
-                        Curve::Bezier(c1, c2, c3, c4) => {
-                            let dt = nxt.time - k.time;
-                            let dx = nxt.x - k.x;
-                            let dy = nxt.y - k.y;
-                            e.push((
-                                "curve",
-                                JsonValue::Array(vec![
-                                    JsonValue::num(k.time + c1 * dt),
-                                    JsonValue::num(k.x + c2 * dx),
-                                    JsonValue::num(k.time + c3 * dt),
-                                    JsonValue::num(k.x + c4 * dx),
-                                    JsonValue::num(k.time + c1 * dt),
-                                    JsonValue::num(k.y + c2 * dy),
-                                    JsonValue::num(k.time + c3 * dt),
-                                    JsonValue::num(k.y + c4 * dy),
-                                ]),
-                            ));
-                        }
-                    }
-                }
-            }
-            keys.push(JsonValue::obj(e));
-        }
-        push_btl(&mut bone_timelines, tl.bone_index, "translate", JsonValue::Array(keys));
+        let arr = serialize_vec2_keys_json(&tl.frames, v38, true);
+        push_btl(&mut bone_timelines, tl.bone_index, "translate", arr);
     }
-
     for tl in &clip.bone_scale {
-        let mut keys = Vec::with_capacity(tl.frames.len());
-        for (i, k) in tl.frames.iter().enumerate() {
-            let mut e = vec![
-                ("time", JsonValue::num(k.time)),
-                ("x", JsonValue::num(k.x)),
-                ("y", JsonValue::num(k.y)),
-            ];
-            if tl.frames.get(i + 1).is_some() {
-                if v38 {
-                    push_spine_38_curve(&mut e, k.curve);
-                } else if matches!(k.curve, Curve::Stepped) {
-                    e.push(("curve", JsonValue::String("stepped".into())));
-                }
-            }
-            keys.push(JsonValue::obj(e));
-        }
-        push_btl(&mut bone_timelines, tl.bone_index, "scale", JsonValue::Array(keys));
+        let arr = serialize_vec2_keys_json(&tl.frames, v38, false);
+        push_btl(&mut bone_timelines, tl.bone_index, "scale", arr);
     }
-
     for tl in &clip.bone_shear {
-        let mut keys = Vec::with_capacity(tl.frames.len());
-        for (i, k) in tl.frames.iter().enumerate() {
-            let mut e = vec![
-                ("time", JsonValue::num(k.time)),
-                ("x", JsonValue::num(k.x)),
-                ("y", JsonValue::num(k.y)),
-            ];
-            if v38 && tl.frames.get(i + 1).is_some() {
-                push_spine_38_curve(&mut e, k.curve);
-            }
-            keys.push(JsonValue::obj(e));
-        }
-        push_btl(&mut bone_timelines, tl.bone_index, "shear", JsonValue::Array(keys));
+        let arr = serialize_vec2_keys_json(&tl.frames, v38, false);
+        push_btl(&mut bone_timelines, tl.bone_index, "shear", arr);
     }
 
     let bone_entries: Vec<(String, JsonValue)> = bone_timelines
@@ -1253,8 +1214,7 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
 
     let skel = root.get("skeleton").ok_or("missing 'skeleton' object")?;
     let version = skel
-        .get("spine")
-        .and_then(|v| v.as_str())
+        .get_str("spine")
         .ok_or("missing 'skeleton.spine' version")?;
     if !version.starts_with("4.2") {
         return Err(format!("expected Spine 4.2.x version, got '{version}'"));
@@ -1262,8 +1222,7 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
 
     // Validate bones topological order
     let bones = root
-        .get("bones")
-        .and_then(|v| v.as_array())
+        .get_arr("bones")
         .ok_or("missing 'bones' array")?;
     if bones.is_empty() {
         return Err("skeleton has 0 bones".into());
@@ -1271,10 +1230,9 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
     let mut bone_names: Vec<&str> = Vec::with_capacity(bones.len());
     for (i, b) in bones.iter().enumerate() {
         let name = b
-            .get("name")
-            .and_then(|v| v.as_str())
+            .get_str("name")
             .ok_or(format!("bone[{i}] missing name"))?;
-        if let Some(parent) = b.get("parent").and_then(|v| v.as_str())
+        if let Some(parent) = b.get_str("parent")
             && !bone_names.contains(&parent)
         {
             return Err(format!(
@@ -1286,18 +1244,15 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
 
     // Validate slots
     let slots = root
-        .get("slots")
-        .and_then(|v| v.as_array())
+        .get_arr("slots")
         .ok_or("missing 'slots' array")?;
     let mut slot_names: Vec<&str> = Vec::with_capacity(slots.len());
     for (i, s) in slots.iter().enumerate() {
         let sname = s
-            .get("name")
-            .and_then(|v| v.as_str())
+            .get_str("name")
             .ok_or(format!("slot[{i}] missing name"))?;
         let bname = s
-            .get("bone")
-            .and_then(|v| v.as_str())
+            .get_str("bone")
             .ok_or(format!("slot '{sname}' missing bone"))?;
         if !bone_names.contains(&bname) {
             return Err(format!("slot '{sname}' references missing bone '{bname}'"));
@@ -1307,14 +1262,13 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
 
     // Validate skins & weighted mesh packets
     let skins = root
-        .get("skins")
-        .and_then(|v| v.as_array())
+        .get_arr("skins")
         .ok_or("missing 'skins' array")?;
     let mut mesh_count = 0usize;
     let mut total_triangles = 0usize;
 
     for skin in skins {
-        let Some(atts) = skin.get("attachments").and_then(|v| v.as_object()) else {
+        let Some(atts) = skin.get_obj("attachments") else {
             continue;
         };
         for (sname, slot_obj) in atts {
@@ -1325,19 +1279,16 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
                 continue;
             };
             for (aname, att) in att_list {
-                if att.get("type").and_then(|v| v.as_str()) == Some("mesh") {
+                if att.get_str("type") == Some("mesh") {
                     mesh_count += 1;
                     let uvs = att
-                        .get("uvs")
-                        .and_then(|v| v.as_array())
+                        .get_arr("uvs")
                         .ok_or(format!("mesh '{aname}' missing uvs"))?;
                     let verts = att
-                        .get("vertices")
-                        .and_then(|v| v.as_array())
+                        .get_arr("vertices")
                         .ok_or(format!("mesh '{aname}' missing vertices"))?;
                     let tris = att
-                        .get("triangles")
-                        .and_then(|v| v.as_array())
+                        .get_arr("triangles")
                         .ok_or(format!("mesh '{aname}' missing triangles"))?;
                     let v_count = uvs.len() / 2;
                     if uvs.len() % 2 != 0 || v_count < 3 {
@@ -1398,8 +1349,7 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
     }
 
     let anim_count = root
-        .get("animations")
-        .and_then(|v| v.as_object())
+        .get_obj("animations")
         .map(|a| a.len())
         .unwrap_or(0);
 
@@ -1455,35 +1405,32 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
     let mut skel = SkeletonData::new(fallback_name);
 
     if let Some(sk) = root.get("skeleton") {
-        skel.width = sk.get("width").and_then(|v| v.as_f64()).unwrap_or(512.0) as f32;
-        skel.height = sk.get("height").and_then(|v| v.as_f64()).unwrap_or(512.0) as f32;
-        skel.fps = sk.get("fps").and_then(|v| v.as_f64()).unwrap_or(60.0) as f32;
+        skel.width = sk.get_f32_or("width", 512.0);
+        skel.height = sk.get_f32_or("height", 512.0);
+        skel.fps = sk.get_f32_or("fps", 60.0);
     }
 
     // 1. Bones
     let bones_arr = root
-        .get("bones")
-        .and_then(|v| v.as_array())
+        .get_arr("bones")
         .ok_or("Spine JSON missing 'bones'")?;
     for b in bones_arr {
         let bname = b
-            .get("name")
-            .and_then(|v| v.as_str())
+            .get_str("name")
             .ok_or("bone missing name")?;
         let parent = b
-            .get("parent")
-            .and_then(|v| v.as_str())
+            .get_str("parent")
             .and_then(|pn| skel.find_bone(pn));
         let mut bd = BoneData::new(bname, parent);
-        bd.length = b.get("length").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        bd.x = b.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        bd.y = b.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        bd.rotation = b.get("rotation").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        bd.scale_x = b.get("scaleX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-        bd.scale_y = b.get("scaleY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-        bd.shear_x = b.get("shearX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        bd.shear_y = b.get("shearY").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        if let Some(inh) = b.get("inherit").and_then(|v| v.as_str()) {
+        bd.length = b.get_f32_or("length", 0.0);
+        bd.x = b.get_f32_or("x", 0.0);
+        bd.y = b.get_f32_or("y", 0.0);
+        bd.rotation = b.get_f32_or("rotation", 0.0);
+        bd.scale_x = b.get_f32_or("scaleX", 1.0);
+        bd.scale_y = b.get_f32_or("scaleY", 1.0);
+        bd.shear_x = b.get_f32_or("shearX", 0.0);
+        bd.shear_y = b.get_f32_or("shearY", 0.0);
+        if let Some(inh) = b.get_str("inherit") {
             bd.inherit = InheritMode::from_str_loose(inh);
         }
         skel.add_bone(bd);
@@ -1491,32 +1438,30 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
     skel.compute_bind_poses();
 
     // 2. Slots
-    if let Some(slots_arr) = root.get("slots").and_then(|v| v.as_array()) {
+    if let Some(slots_arr) = root.get_arr("slots") {
         for s in slots_arr {
             let sname = s
-                .get("name")
-                .and_then(|v| v.as_str())
+                .get_str("name")
                 .ok_or("slot missing name")?;
             let bname = s
-                .get("bone")
-                .and_then(|v| v.as_str())
+                .get_str("bone")
                 .ok_or("slot missing bone")?;
             let bidx = skel
                 .find_bone(bname)
                 .ok_or_else(|| format!("slot '{sname}' unknown bone '{bname}'"))?;
             let mut sd = SlotData::new(sname, bidx);
-            sd.attachment = s.get("attachment").and_then(|v| v.as_str()).map(String::from);
-            if let Some(hex) = s.get("color").and_then(|v| v.as_str())
+            sd.attachment = s.get_str("attachment").map(String::from);
+            if let Some(hex) = s.get_str("color")
                 && let Ok(val) = u32::from_str_radix(hex, 16)
             {
                 sd.color = Color::from_hex(val);
             }
-            if let Some(hex) = s.get("dark").and_then(|v| v.as_str())
+            if let Some(hex) = s.get_str("dark")
                 && let Ok(val) = u32::from_str_radix(hex, 16)
             {
                 sd.dark_color = Some(Color::from_rgb_hex(val));
             }
-            if let Some(bl) = s.get("blend").and_then(|v| v.as_str()) {
+            if let Some(bl) = s.get_str("blend") {
                 sd.blend = BlendMode::from_str_loose(bl);
             }
             skel.add_slot(sd);
@@ -1524,14 +1469,13 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
     }
 
     // 3. Skins (default + named skins)
-    if let Some(skins_arr) = root.get("skins").and_then(|v| v.as_array()) {
+    if let Some(skins_arr) = root.get_arr("skins") {
         for skin in skins_arr {
             let skin_name = skin
-                .get("name")
-                .and_then(|v| v.as_str())
+                .get_str("name")
                 .unwrap_or("default");
             let mut parsed_skin = Skin::new(skin_name);
-            if let Some(arr) = skin.get("bones").and_then(|v| v.as_array()) {
+            if let Some(arr) = skin.get_arr("bones") {
                 for b in arr {
                     if let Some(s) = b.as_str() {
                         parsed_skin.bones.push(s.to_string());
@@ -1549,7 +1493,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                     }
                 }
             }
-            let Some(atts_obj) = skin.get("attachments").and_then(|v| v.as_object()) else {
+            let Some(atts_obj) = skin.get_obj("attachments") else {
                 if skin_name != "default" {
                     skel.add_skin(parsed_skin);
                 }
@@ -1560,12 +1504,12 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                     continue;
                 };
                 for (aname, att) in att_entries {
-                    let kind = att.get("type").and_then(|v| v.as_str()).unwrap_or("region");
+                    let kind = att.get_str("type").unwrap_or("region");
                     match kind {
                         "mesh" => {
-                            let uvs_raw = att.get("uvs").and_then(|v| v.as_array()).ok_or("mesh missing uvs")?;
-                            let verts_raw = att.get("vertices").and_then(|v| v.as_array()).ok_or("mesh missing vertices")?;
-                            let tris_raw = att.get("triangles").and_then(|v| v.as_array()).ok_or("mesh missing triangles")?;
+                            let uvs_raw = att.get_arr("uvs").ok_or("mesh missing uvs")?;
+                            let verts_raw = att.get_arr("vertices").ok_or("mesh missing vertices")?;
+                            let tris_raw = att.get_arr("triangles").ok_or("mesh missing triangles")?;
                             let v_count = uvs_raw.len() / 2;
                             let mut uvs = Vec::with_capacity(v_count);
                             for c in uvs_raw.chunks_exact(2) {
@@ -1623,8 +1567,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                                 }
                             }
                             let rname = att
-                                .get("name")
-                                .and_then(|v| v.as_str())
+                                .get_str("name")
                                 .unwrap_or(aname)
                                 .to_string();
                             let hull_len = att.get("hull").and_then(|v| v.as_i64()).unwrap_or(0) as usize;
@@ -1633,8 +1576,8 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                                 Attachment::Mesh(MeshAttachment {
                                     name: aname.clone(),
                                     region_name: rname,
-                                    width: att.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                                    height: att.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    width: att.get_f32_or("width", 0.0),
+                                    height: att.get_f32_or("height", 0.0),
                                     vertices,
                                     uvs,
                                     triangles,
@@ -1648,15 +1591,14 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                         }
                         "clipping" => {
                             let end_slot = att
-                                .get("end")
-                                .and_then(|v| v.as_str())
+                                .get_str("end")
                                 .unwrap_or("")
                                 .to_string();
                             let v_count = att
                                 .get("vertexCount")
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(0) as usize;
-                            let verts_raw = att.get("vertices").and_then(|v| v.as_array());
+                            let verts_raw = att.get_arr("vertices");
                             let mut vertices = Vec::with_capacity(v_count);
                             let mut weights = Vec::new();
                             if let Some(vr) = verts_raw {
@@ -1715,7 +1657,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                                 .get("vertexCount")
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(0) as usize;
-                            let verts_raw = att.get("vertices").and_then(|v| v.as_array());
+                            let verts_raw = att.get_arr("vertices");
                             let mut vertices = Vec::new();
                             let mut weights = Vec::new();
                             if let Some(vr) = verts_raw {
@@ -1767,10 +1709,10 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                             );
                         }
                         "point" => {
-                            let x = att.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let y = att.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let x = att.get_f32_or("x", 0.0);
+                            let y = att.get_f32_or("y", 0.0);
                             let rotation =
-                                att.get("rotation").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                att.get_f32_or("rotation", 0.0);
                             parsed_skin.insert(
                                 sname.clone(),
                                 Attachment::Point(PointAttachment {
@@ -1782,7 +1724,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                             );
                         }
                         "path" => {
-                            let verts_raw = att.get("vertices").and_then(|v| v.as_array());
+                            let verts_raw = att.get_arr("vertices");
                             let mut vertices = Vec::new();
                             if let Some(vr) = verts_raw {
                                 for c in vr.chunks_exact(2) {
@@ -1793,16 +1735,15 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                                 }
                             }
                             let lengths = att
-                                .get("lengths")
-                                .and_then(|v| v.as_array())
+                                .get_arr("lengths")
                                 .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect())
                                 .unwrap_or_default();
                             parsed_skin.insert(
                                 sname.clone(),
                                 Attachment::Path(PathAttachment {
                                     name: aname.clone(),
-                                    closed: att.get("closed").and_then(|v| v.as_bool()).unwrap_or(false),
-                                    constant_speed: att.get("constantSpeed").and_then(|v| v.as_bool()).unwrap_or(true),
+                                    closed: att.get_bool_or("closed", false),
+                                    constant_speed: att.get_bool_or("constantSpeed", true),
                                     vertices,
                                     lengths,
                                 }),
@@ -1810,8 +1751,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                         }
                         _ => {
                             let rname = att
-                                .get("name")
-                                .and_then(|v| v.as_str())
+                                .get_str("name")
                                 .unwrap_or(aname)
                                 .to_string();
                             parsed_skin.insert(
@@ -1819,13 +1759,13 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                                 Attachment::Region(RegionAttachment {
                                     name: aname.clone(),
                                     region_name: rname,
-                                    x: att.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                                    y: att.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                                    rotation: att.get("rotation").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                                    scale_x: att.get("scaleX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
-                                    scale_y: att.get("scaleY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
-                                    width: att.get("width").and_then(|v| v.as_f64()).unwrap_or(32.0) as f32,
-                                    height: att.get("height").and_then(|v| v.as_f64()).unwrap_or(32.0) as f32,
+                                    x: att.get_f32_or("x", 0.0),
+                                    y: att.get_f32_or("y", 0.0),
+                                    rotation: att.get_f32_or("rotation", 0.0),
+                                    scale_x: att.get_f32_or("scaleX", 1.0),
+                                    scale_y: att.get_f32_or("scaleY", 1.0),
+                                    width: att.get_f32_or("width", 32.0),
+                                    height: att.get_f32_or("height", 32.0),
                                     color: Color::WHITE,
                                 }),
                             );
@@ -1842,38 +1782,36 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
     }
 
     // 3b. Events definitions
-    if let Some(ev_obj) = root.get("events").and_then(|v| v.as_object()) {
+    if let Some(ev_obj) = root.get_obj("events") {
         for (ename, eval) in ev_obj {
             let mut ev = EventData::new(ename);
             ev.int_value = eval.get("int").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            ev.float_value = eval.get("float").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            ev.float_value = eval.get_f32_or("float", 0.0);
             ev.string_value = eval
-                .get("string")
-                .and_then(|v| v.as_str())
+                .get_str("string")
                 .unwrap_or("")
                 .to_string();
-            ev.audio_path = eval.get("audio").and_then(|v| v.as_str()).map(String::from);
-            ev.volume = eval.get("volume").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            ev.balance = eval.get("balance").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            ev.audio_path = eval.get_str("audio").map(String::from);
+            ev.volume = eval.get_f32_or("volume", 1.0);
+            ev.balance = eval.get_f32_or("balance", 0.0);
             skel.add_event(ev);
         }
     }
 
     // 4. Constraints (IK, FABRIK, Transform, Path)
     let mut constraints = ConstraintRig::default();
-    if let Some(iks) = root.get("ik").and_then(|v| v.as_array()) {
+    if let Some(iks) = root.get_arr("ik") {
         for c in iks {
-            let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("ik");
+            let cname = c.get_str("name").unwrap_or("ik");
             let b_idxs: Vec<usize> = c
-                .get("bones")
-                .and_then(|v| v.as_array())
+                .get_arr("bones")
                 .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n))).collect())
                 .unwrap_or_default();
-            let Some(target) = c.get("target").and_then(|v| v.as_str()).and_then(|n| skel.find_bone(n)) else {
+            let Some(target) = c.get_str("target").and_then(|n| skel.find_bone(n)) else {
                 continue;
             };
             let order = c.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let mix = c.get("mix").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let mix = c.get_f32_or("mix", 1.0);
             if b_idxs.len() > 2 {
                 let mut f = FabrikConstraintData::new(cname, b_idxs, target);
                 f.order = order;
@@ -1886,82 +1824,80 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                     bones: b_idxs,
                     target_bone: target,
                     mix,
-                    softness: c.get("softness").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                    bend_positive: c.get("bendPositive").and_then(|v| v.as_bool()).unwrap_or(true),
-                    compress: c.get("compress").and_then(|v| v.as_bool()).unwrap_or(false),
-                    stretch: c.get("stretch").and_then(|v| v.as_bool()).unwrap_or(false),
+                    softness: c.get_f32_or("softness", 0.0),
+                    bend_positive: c.get_bool_or("bendPositive", true),
+                    compress: c.get_bool_or("compress", false),
+                    stretch: c.get_bool_or("stretch", false),
                 });
             }
         }
     }
 
-    if let Some(tcs) = root.get("transform").and_then(|v| v.as_array()) {
+    if let Some(tcs) = root.get_arr("transform") {
         for c in tcs {
-            let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("tc");
+            let cname = c.get_str("name").unwrap_or("tc");
             let b_idxs: Vec<usize> = c
-                .get("bones")
-                .and_then(|v| v.as_array())
+                .get_arr("bones")
                 .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n))).collect())
                 .unwrap_or_default();
-            let Some(target) = c.get("target").and_then(|v| v.as_str()).and_then(|n| skel.find_bone(n)) else {
+            let Some(target) = c.get_str("target").and_then(|n| skel.find_bone(n)) else {
                 continue;
             };
             let mut tc = TransformConstraintData::new(cname, b_idxs, target);
             tc.order = c.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            tc.rotate_mix = c.get("mixRotate").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            tc.translate_mix_x = c.get("mixX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            tc.translate_mix_y = c.get("mixY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            tc.offset_rotation = c.get("rotation").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            tc.offset_x = c.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            tc.offset_y = c.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            tc.local = c.get("local").and_then(|v| v.as_bool()).unwrap_or(false);
-            tc.relative = c.get("relative").and_then(|v| v.as_bool()).unwrap_or(false);
+            tc.rotate_mix = c.get_f32_or("mixRotate", 1.0);
+            tc.translate_mix_x = c.get_f32_or("mixX", 1.0);
+            tc.translate_mix_y = c.get_f32_or("mixY", 1.0);
+            tc.offset_rotation = c.get_f32_or("rotation", 0.0);
+            tc.offset_x = c.get_f32_or("x", 0.0);
+            tc.offset_y = c.get_f32_or("y", 0.0);
+            tc.local = c.get_bool_or("local", false);
+            tc.relative = c.get_bool_or("relative", false);
             constraints.transform.push(tc);
         }
     }
 
-    if let Some(pcs) = root.get("path").and_then(|v| v.as_array()) {
+    if let Some(pcs) = root.get_arr("path") {
         for c in pcs {
-            let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("path");
+            let cname = c.get_str("name").unwrap_or("path");
             let b_idxs: Vec<usize> = c
-                .get("bones")
-                .and_then(|v| v.as_array())
+                .get_arr("bones")
                 .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n))).collect())
                 .unwrap_or_default();
-            let Some(target) = c.get("target").and_then(|v| v.as_str()) else {
+            let Some(target) = c.get_str("target") else {
                 continue;
             };
             let mut pc = PathConstraintData::new(cname, b_idxs, target);
             pc.order = c.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            pc.position = c.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            pc.spacing = c.get("spacing").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            pc.mix_rotate = c.get("mixRotate").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            pc.mix_x = c.get("mixX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            pc.mix_y = c.get("mixY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            pc.position = c.get_f32_or("position", 0.0);
+            pc.spacing = c.get_f32_or("spacing", 0.0);
+            pc.mix_rotate = c.get_f32_or("mixRotate", 1.0);
+            pc.mix_x = c.get_f32_or("mixX", 1.0);
+            pc.mix_y = c.get_f32_or("mixY", 1.0);
             constraints.path.push(pc);
         }
     }
 
     // 5. Native Spine 4.2 Physics Constraints (all 14 parameters preserved losslessly + runtime chains)
     let mut physics_chains = Vec::new();
-    if let Some(phys_arr) = root.get("physics").and_then(|v| v.as_array()) {
+    if let Some(phys_arr) = root.get_arr("physics") {
         for p in phys_arr {
-            let pname = p.get("name").and_then(|v| v.as_str()).unwrap_or("phys");
-            let Some(bidx) = p.get("bone").and_then(|v| v.as_str()).and_then(|n| skel.find_bone(n)) else {
+            let pname = p.get_str("name").unwrap_or("phys");
+            let Some(bidx) = p.get_str("bone").and_then(|n| skel.find_bone(n)) else {
                 continue;
             };
             let mut pc = PhysicsConstraintData::new(pname, bidx);
             pc.order = p.get("order").and_then(|v| v.as_i64()).unwrap_or(200) as i32;
-            pc.x = p.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            pc.y = p.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            pc.rotate = p.get("rotate").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            pc.scale_x = p.get("scaleX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            pc.shear_x = p.get("shearX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            pc.limit = p.get("limit").and_then(|v| v.as_f64()).unwrap_or(5000.0) as f32;
-            pc.step = p.get("step").and_then(|v| v.as_f64()).unwrap_or(1.0 / 60.0) as f32;
-            pc.inertia = p.get("inertia").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-            pc.strength = p.get("strength").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32;
-            pc.damping = p.get("damping").and_then(|v| v.as_f64()).unwrap_or(0.85) as f32;
+            pc.x = p.get_f32_or("x", 0.0);
+            pc.y = p.get_f32_or("y", 0.0);
+            pc.rotate = p.get_f32_or("rotate", 1.0);
+            pc.scale_x = p.get_f32_or("scaleX", 0.0);
+            pc.shear_x = p.get_f32_or("shearX", 0.0);
+            pc.limit = p.get_f32_or("limit", 5000.0);
+            pc.step = p.get_f32_or("step", 1.0 / 60.0);
+            pc.inertia = p.get_f32_or("inertia", 0.5);
+            pc.strength = p.get_f32_or("strength", 100.0);
+            pc.damping = p.get_f32_or("damping", 0.85);
             pc.mass_inverse = if let Some(mi) = p.get("massInverse").and_then(|v| v.as_f64()) {
                 mi as f32
             } else if let Some(m) = p.get("mass").and_then(|v| v.as_f64()) {
@@ -1969,9 +1905,9 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
             } else {
                 1.0
             };
-            pc.wind = p.get("wind").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            pc.gravity = p.get("gravity").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            pc.mix = p.get("mix").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            pc.wind = p.get_f32_or("wind", 0.0);
+            pc.gravity = p.get_f32_or("gravity", 0.0);
+            pc.mix = p.get_f32_or("mix", 1.0);
             physics_chains.push(pc.to_chain());
             constraints.physics.push(pc);
         }
@@ -1979,47 +1915,47 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
 
     // 6. Animations
     let mut animations = Vec::new();
-    if let Some(anims_obj) = root.get("animations").and_then(|v| v.as_object()) {
+    if let Some(anims_obj) = root.get_obj("animations") {
         for (aname, aval) in anims_obj {
             let mut duration = 0.0f32;
             let mut clip = AnimationClip::new(aname, 1.0, true);
 
-            if let Some(bones_obj) = aval.get("bones").and_then(|v| v.as_object()) {
+            if let Some(bones_obj) = aval.get_obj("bones") {
                 for (bname, btl) in bones_obj {
                     let Some(bi) = skel.find_bone(bname) else {
                         continue;
                     };
-                    if let Some(rot_arr) = btl.get("rotate").and_then(|v| v.as_array()) {
+                    if let Some(rot_arr) = btl.get_arr("rotate") {
                         let mut frames = Vec::new();
                         for (i, k) in rot_arr.iter().enumerate() {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let v = k.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let t = k.get_f32_or("time", 0.0);
+                            let v = k.get_f32_or("value", 0.0);
                             duration = duration.max(t);
                             let curve = parse_spine_scalar_curve(k, rot_arr.get(i + 1), t, v);
                             frames.push(ScalarKeyframe::new(t, v, curve));
                         }
                         clip.add_rotate(bi, frames);
                     }
-                    if let Some(tr_arr) = btl.get("translate").and_then(|v| v.as_array()) {
+                    if let Some(tr_arr) = btl.get_arr("translate") {
                         let mut frames = Vec::new();
                         for (i, k) in tr_arr.iter().enumerate() {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let x = k.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let y = k.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let t = k.get_f32_or("time", 0.0);
+                            let x = k.get_f32_or("x", 0.0);
+                            let y = k.get_f32_or("y", 0.0);
                             duration = duration.max(t);
                             let curve = parse_spine_vec2_curve(k, tr_arr.get(i + 1), t, x);
                             frames.push(Vec2Keyframe::new(t, x, y, curve));
                         }
                         clip.add_translate(bi, frames);
                     }
-                    if let Some(sc_arr) = btl.get("scale").and_then(|v| v.as_array()) {
+                    if let Some(sc_arr) = btl.get_arr("scale") {
                         let mut frames = Vec::new();
                         for k in sc_arr {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let x = k.get("x").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                            let y = k.get("y").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            let t = k.get_f32_or("time", 0.0);
+                            let x = k.get_f32_or("x", 1.0);
+                            let y = k.get_f32_or("y", 1.0);
                             duration = duration.max(t);
-                            let curve = if k.get("curve").and_then(|v| v.as_str()) == Some("stepped") {
+                            let curve = if k.get_str("curve") == Some("stepped") {
                                 Curve::Stepped
                             } else {
                                 Curve::Linear
@@ -2028,12 +1964,12 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                         }
                         clip.add_scale(bi, frames);
                     }
-                    if let Some(sh_arr) = btl.get("shear").and_then(|v| v.as_array()) {
+                    if let Some(sh_arr) = btl.get_arr("shear") {
                         let mut frames = Vec::new();
                         for k in sh_arr {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let x = k.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let y = k.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let t = k.get_f32_or("time", 0.0);
+                            let x = k.get_f32_or("x", 0.0);
+                            let y = k.get_f32_or("y", 0.0);
                             duration = duration.max(t);
                             frames.push(Vec2Keyframe::new(t, x, y, Curve::Linear));
                         }
@@ -2042,19 +1978,18 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                 }
             }
 
-            if let Some(slots_obj) = aval.get("slots").and_then(|v| v.as_object()) {
+            if let Some(slots_obj) = aval.get_obj("slots") {
                 for (sname, stl) in slots_obj {
                     let Some(si) = skel.find_slot(sname) else {
                         continue;
                     };
-                    if let Some(rgba_arr) = stl.get("rgba").and_then(|v| v.as_array()) {
+                    if let Some(rgba_arr) = stl.get_arr("rgba") {
                         let mut frames = Vec::new();
                         for k in rgba_arr {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let t = k.get_f32_or("time", 0.0);
                             duration = duration.max(t);
                             let col = k
-                                .get("color")
-                                .and_then(|v| v.as_str())
+                                .get_str("color")
                                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                                 .map(Color::from_hex)
                                 .unwrap_or(Color::WHITE);
@@ -2069,24 +2004,22 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                             frames,
                         });
                     }
-                    if let Some(rgba2_arr) = stl.get("rgba2").and_then(|v| v.as_array()) {
+                    if let Some(rgba2_arr) = stl.get_arr("rgba2") {
                         let mut frames = Vec::new();
                         for k in rgba2_arr {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let t = k.get_f32_or("time", 0.0);
                             duration = duration.max(t);
                             let light = k
-                                .get("light")
-                                .and_then(|v| v.as_str())
+                                .get_str("light")
                                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                                 .map(Color::from_hex)
                                 .unwrap_or(Color::WHITE);
                             let dark = k
-                                .get("dark")
-                                .and_then(|v| v.as_str())
+                                .get_str("dark")
                                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                                 .map(Color::from_rgb_hex)
                                 .unwrap_or(Color::BLACK);
-                            let curve = if k.get("curve").and_then(|v| v.as_str()) == Some("stepped") {
+                            let curve = if k.get_str("curve") == Some("stepped") {
                                 Curve::Stepped
                             } else {
                                 Curve::Linear
@@ -2103,12 +2036,12 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                             frames,
                         });
                     }
-                    if let Some(att_arr) = stl.get("attachment").and_then(|v| v.as_array()) {
+                    if let Some(att_arr) = stl.get_arr("attachment") {
                         let mut frames = Vec::new();
                         for k in att_arr {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let t = k.get_f32_or("time", 0.0);
                             duration = duration.max(t);
-                            let att = k.get("name").and_then(|v| v.as_str()).map(String::from);
+                            let att = k.get_str("name").map(String::from);
                             frames.push(AttachmentKeyframe {
                                 time: t,
                                 attachment: att,
@@ -2123,7 +2056,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
             }
 
             // Attachments deform timelines
-            if let Some(atts_root) = aval.get("attachments").and_then(|v| v.as_object()) {
+            if let Some(atts_root) = aval.get_obj("attachments") {
                 for (_skin_name, slot_map) in atts_root {
                     let Some(slot_entries) = slot_map.as_object() else {
                         continue;
@@ -2133,16 +2066,15 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                             continue;
                         };
                         for (aname, dtl) in att_entries {
-                            let Some(def_arr) = dtl.get("deform").and_then(|v| v.as_array()) else {
+                            let Some(def_arr) = dtl.get_arr("deform") else {
                                 continue;
                             };
                             let mut frames = Vec::new();
                             for k in def_arr {
-                                let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                let t = k.get_f32_or("time", 0.0);
                                 duration = duration.max(t);
                                 let offsets: Vec<Vec2> = k
-                                    .get("vertices")
-                                    .and_then(|v| v.as_array())
+                                    .get_arr("vertices")
                                     .map(|a| {
                                         a.chunks_exact(2)
                                             .map(|c| {
@@ -2171,7 +2103,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
             }
 
             // IK timelines
-            if let Some(ik_obj) = aval.get("ik").and_then(|v| v.as_object()) {
+            if let Some(ik_obj) = aval.get_obj("ik") {
                 for (ik_name, arr_v) in ik_obj {
                     let Some(ik_idx) = constraints.ik.iter().position(|c| c.name == *ik_name) else {
                         continue;
@@ -2179,8 +2111,8 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                     if let Some(arr) = arr_v.as_array() {
                         let mut frames = Vec::new();
                         for k in arr {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let mix = k.get("mix").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            let t = k.get_f32_or("time", 0.0);
+                            let mix = k.get_f32_or("mix", 1.0);
                             duration = duration.max(t);
                             frames.push(ScalarKeyframe::new(t, mix, Curve::Linear));
                         }
@@ -2193,27 +2125,27 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
             }
 
             // Path constraint timelines (Spine 4.2 "path": { "<name>": { position, spacing, mix } })
-            if let Some(path_obj) = aval.get("path").and_then(|v| v.as_object()) {
+            if let Some(path_obj) = aval.get_obj("path") {
                 for (pname, ptl) in path_obj {
                     let Some(pi) = constraints.path.iter().position(|c| c.name == *pname) else {
                         continue;
                     };
-                    if let Some(pos_arr) = ptl.get("position").and_then(|v| v.as_array()) {
+                    if let Some(pos_arr) = ptl.get_arr("position") {
                         let frames = parse_scalar_keys_json(pos_arr, "position", &mut duration);
                         if !frames.is_empty() {
                             clip.add_path_position(pi, frames);
                         }
                     }
-                    if let Some(sp_arr) = ptl.get("spacing").and_then(|v| v.as_array()) {
+                    if let Some(sp_arr) = ptl.get_arr("spacing") {
                         let frames = parse_scalar_keys_json(sp_arr, "spacing", &mut duration);
                         if !frames.is_empty() {
                             clip.add_path_spacing(pi, frames);
                         }
                     }
-                    if let Some(mix_arr) = ptl.get("mix").and_then(|v| v.as_array()) {
+                    if let Some(mix_arr) = ptl.get_arr("mix") {
                         let mut frames = Vec::with_capacity(mix_arr.len());
                         for (i, k) in mix_arr.iter().enumerate() {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let t = k.get_f32_or("time", 0.0);
                             let mr = k
                                 .get("mixRotate")
                                 .or_else(|| k.get("rotateMix"))
@@ -2248,7 +2180,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
             }
 
             // Physics constraint timelines (Spine 4.2 "physics": { "<name>": { reset, wind, gravity, ... } })
-            if let Some(phys_obj) = aval.get("physics").and_then(|v| v.as_object()) {
+            if let Some(phys_obj) = aval.get_obj("physics") {
                 for (ph_name, ptl) in phys_obj {
                     let Some(pi) = constraints.physics.iter().position(|c| c.name == *ph_name) else {
                         continue;
@@ -2260,7 +2192,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                         let frames = if prop == PhysicsProperty::Reset {
                             let mut rf = Vec::with_capacity(arr.len());
                             for k in arr {
-                                let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                let t = k.get_f32_or("time", 0.0);
                                 duration = duration.max(t);
                                 rf.push(ScalarKeyframe::new(t, 0.0, Curve::Stepped));
                             }
@@ -2282,14 +2214,14 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                 .and_then(|v| v.as_array())
             {
                 for k in do_arr {
-                    let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let t = k.get_f32_or("time", 0.0);
                     duration = duration.max(t);
-                    if let Some(off_arr) = k.get("offsets").and_then(|v| v.as_array())
+                    if let Some(off_arr) = k.get_arr("offsets")
                         && !off_arr.is_empty()
                     {
                         let mut pairs = Vec::with_capacity(off_arr.len());
                         for item in off_arr {
-                            if let Some(sname) = item.get("slot").and_then(|v| v.as_str())
+                            if let Some(sname) = item.get_str("slot")
                                 && let Some(si) = skel.find_slot(sname)
                             {
                                 let off =
@@ -2309,12 +2241,12 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
             }
 
             // Event keyframes
-            if let Some(ev_arr) = aval.get("events").and_then(|v| v.as_array()) {
+            if let Some(ev_arr) = aval.get_arr("events") {
                 for k in ev_arr {
-                    let Some(ename) = k.get("name").and_then(|v| v.as_str()) else {
+                    let Some(ename) = k.get_str("name") else {
                         continue;
                     };
-                    let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let t = k.get_f32_or("time", 0.0);
                     duration = duration.max(t);
                     let def = skel.find_event(ename).map(|i| &skel.events[i]);
                     let mut ev = EventKeyframe::new(t, ename);
@@ -2329,8 +2261,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                         .map(|v| v as f32)
                         .unwrap_or_else(|| def.map_or(0.0, |d| d.float_value));
                     ev.string_value = k
-                        .get("string")
-                        .and_then(|v| v.as_str())
+                        .get_str("string")
                         .map(String::from)
                         .unwrap_or_else(|| def.map_or_else(String::new, |d| d.string_value.clone()));
                     ev.volume = k
@@ -2362,8 +2293,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
 
 /// Detect whether a parsed JSON document is a DragonBones 5.5 (`*_ske.json`) skeleton file.
 pub fn is_dragonbones_json(val: &JsonValue) -> bool {
-    val.get("armature")
-        .and_then(|v| v.as_array())
+    val.get_arr("armature")
         .is_some_and(|a| !a.is_empty())
         && val.get("bones").is_none()
 }
@@ -2380,7 +2310,7 @@ pub fn import_dragonbones_json(
 }
 
 fn db_curve_from_frame(frame: &JsonValue) -> Curve {
-    if let Some(arr) = frame.get("curve").and_then(|v| v.as_array())
+    if let Some(arr) = frame.get_arr("curve")
         && arr.len() >= 4
     {
         return Curve::Bezier(
@@ -2425,14 +2355,12 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
     use crate::skeleton::{BoneData, RegionAttachment, SlotData};
 
     let arm = root
-        .get("armature")
-        .and_then(|v| v.as_array())
+        .get_arr("armature")
         .and_then(|a| a.first())
         .ok_or("DragonBones JSON missing armature[0]")?;
 
     let arm_name = arm
-        .get("name")
-        .and_then(|v| v.as_str())
+        .get_str("name")
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_name);
     let fps = arm
@@ -2451,8 +2379,7 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
 
     // 1. Bones (topologically ordered even if source array is out-of-order)
     let raw_bones = arm
-        .get("bone")
-        .and_then(|v| v.as_array())
+        .get_arr("bone")
         .ok_or("DragonBones armature missing 'bone' array")?;
     let mut added = vec![false; raw_bones.len()];
     let mut progress = true;
@@ -2462,7 +2389,7 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
             if added[i] {
                 continue;
             }
-            let pname = b.get("parent").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let pname = b.get_str("parent").filter(|s| !s.is_empty());
             let parent_idx = match pname {
                 None => None,
                 Some(pn) => match skel.find_bone(pn) {
@@ -2470,17 +2397,17 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
                     None => continue,
                 },
             };
-            let bname = b.get("name").and_then(|v| v.as_str()).unwrap_or("bone");
+            let bname = b.get_str("name").unwrap_or("bone");
             let mut bd = BoneData::new(bname, parent_idx);
-            bd.length = b.get("length").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            bd.length = b.get_f32_or("length", 0.0);
             if let Some(tr) = b.get("transform") {
-                bd.x = tr.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                bd.y = -(tr.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
+                bd.x = tr.get_f32_or("x", 0.0);
+                bd.y = -(tr.get_f32_or("y", 0.0));
                 let (rot, shy) = db_rotation_and_shear(tr);
                 bd.rotation = rot;
                 bd.shear_y = shy;
-                bd.scale_x = tr.get("scX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                bd.scale_y = tr.get("scY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                bd.scale_x = tr.get_f32_or("scX", 1.0);
+                bd.scale_y = tr.get_f32_or("scY", 1.0);
             }
             skel.add_bone(bd);
             added[i] = true;
@@ -2494,24 +2421,23 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
 
     // 2. Slots (preserving draw order & displayIndex)
     let mut slot_display_index: Vec<i32> = Vec::new();
-    if let Some(slots) = arm.get("slot").and_then(|v| v.as_array()) {
+    if let Some(slots) = arm.get_arr("slot") {
         for s in slots {
-            let sname = s.get("name").and_then(|v| v.as_str()).unwrap_or("slot");
+            let sname = s.get_str("name").unwrap_or("slot");
             let bidx = s
-                .get("parent")
-                .and_then(|v| v.as_str())
+                .get_str("parent")
                 .and_then(|pn| skel.find_bone(pn))
                 .unwrap_or(0);
             let mut sd = SlotData::new(sname, bidx);
-            if let Some(bm) = s.get("blendMode").and_then(|v| v.as_str()) {
+            if let Some(bm) = s.get_str("blendMode") {
                 sd.blend = BlendMode::from_str_loose(bm);
             }
             if let Some(col) = s.get("color") {
                 sd.color = Color::new(
-                    col.get("rM").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32 / 100.0,
-                    col.get("gM").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32 / 100.0,
-                    col.get("bM").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32 / 100.0,
-                    col.get("aM").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32 / 100.0,
+                    col.get_f32_or("rM", 100.0) / 100.0,
+                    col.get_f32_or("gM", 100.0) / 100.0,
+                    col.get_f32_or("bM", 100.0) / 100.0,
+                    col.get_f32_or("aM", 100.0) / 100.0,
                 );
             }
             let d_idx = s.get("displayIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -2524,37 +2450,37 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
     }
 
     // 3. Skins & Region Attachments
-    if let Some(skins) = arm.get("skin").and_then(|v| v.as_array()) {
+    if let Some(skins) = arm.get_arr("skin") {
         for (skin_i, sk) in skins.iter().enumerate() {
-            let raw_name = sk.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_name = sk.get_str("name").unwrap_or("");
             let is_default = raw_name.is_empty() || raw_name == "default" || skin_i == 0;
             let mut parsed = Skin::new(if is_default { "default" } else { raw_name });
-            if let Some(sk_slots) = sk.get("slot").and_then(|v| v.as_array()) {
+            if let Some(sk_slots) = sk.get_arr("slot") {
                 for ss in sk_slots {
-                    let Some(sname) = ss.get("name").and_then(|v| v.as_str()) else {
+                    let Some(sname) = ss.get_str("name") else {
                         continue;
                     };
-                    let Some(displays) = ss.get("display").and_then(|v| v.as_array()) else {
+                    let Some(displays) = ss.get_arr("display") else {
                         continue;
                     };
                     for (di, d) in displays.iter().enumerate() {
-                        let dtype = d.get("type").and_then(|v| v.as_str()).unwrap_or("image");
+                        let dtype = d.get_str("type").unwrap_or("image");
                         if dtype != "image" {
                             continue;
                         }
-                        let dname = d.get("name").and_then(|v| v.as_str()).unwrap_or(sname);
-                        let rname = d.get("path").and_then(|v| v.as_str()).unwrap_or(dname);
+                        let dname = d.get_str("name").unwrap_or(sname);
+                        let rname = d.get_str("path").unwrap_or(dname);
                         let (mut rx, mut ry, mut rrot, mut sx, mut sy) = (0.0, 0.0, 0.0, 1.0, 1.0);
                         if let Some(tr) = d.get("transform") {
-                            rx = tr.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            ry = -(tr.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
+                            rx = tr.get_f32_or("x", 0.0);
+                            ry = -(tr.get_f32_or("y", 0.0));
                             let (rot, _) = db_rotation_and_shear(tr);
                             rrot = rot;
-                            sx = tr.get("scX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                            sy = tr.get("scY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            sx = tr.get_f32_or("scX", 1.0);
+                            sy = tr.get_f32_or("scY", 1.0);
                         }
-                        let w = d.get("width").and_then(|v| v.as_f64()).unwrap_or(64.0) as f32;
-                        let h = d.get("height").and_then(|v| v.as_f64()).unwrap_or(64.0) as f32;
+                        let w = d.get_f32_or("width", 64.0);
+                        let h = d.get_f32_or("height", 64.0);
                         parsed.insert(
                             sname,
                             Attachment::Region(RegionAttachment {
@@ -2589,65 +2515,64 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
 
     // 4. Animations (`rotateFrame`, `translateFrame`, `scaleFrame`, and legacy `frame`)
     let mut animations = Vec::new();
-    if let Some(anims) = arm.get("animation").and_then(|v| v.as_array()) {
+    if let Some(anims) = arm.get_arr("animation") {
         for a in anims {
-            let aname = a.get("name").and_then(|v| v.as_str()).unwrap_or("anim");
-            let dur_frames = a.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let aname = a.get_str("name").unwrap_or("anim");
+            let dur_frames = a.get_f32_or("duration", 0.0);
             let mut dur_sec = dur_frames / fps;
             let looped = a.get("playTimes").and_then(|v| v.as_i64()).unwrap_or(0) == 0;
             let mut clip = AnimationClip::new(aname, dur_sec.max(0.1), looped);
 
-            if let Some(btls) = a.get("bone").and_then(|v| v.as_array()) {
+            if let Some(btls) = a.get_arr("bone") {
                 for btl in btls {
                     let Some(bi) = btl
-                        .get("name")
-                        .and_then(|v| v.as_str())
+                        .get_str("name")
                         .and_then(|n| skel.find_bone(n))
                     else {
                         continue;
                     };
 
-                    if let Some(rfs) = btl.get("rotateFrame").and_then(|v| v.as_array()) {
+                    if let Some(rfs) = btl.get_arr("rotateFrame") {
                         let mut frames = Vec::with_capacity(rfs.len());
                         let mut cur_f = 0.0f32;
                         for kf in rfs {
                             let t = cur_f / fps;
                             dur_sec = dur_sec.max(t);
-                            let rot_db = kf.get("rotate").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let rot_db = kf.get_f32_or("rotate", 0.0);
                             frames.push(ScalarKeyframe::new(t, -rot_db, db_curve_from_frame(kf)));
-                            cur_f += kf.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            cur_f += kf.get_f32_or("duration", 0.0);
                         }
                         if !frames.is_empty() {
                             clip.add_rotate(bi, frames);
                         }
                     }
 
-                    if let Some(tfs) = btl.get("translateFrame").and_then(|v| v.as_array()) {
+                    if let Some(tfs) = btl.get_arr("translateFrame") {
                         let mut frames = Vec::with_capacity(tfs.len());
                         let mut cur_f = 0.0f32;
                         for kf in tfs {
                             let t = cur_f / fps;
                             dur_sec = dur_sec.max(t);
-                            let tx = kf.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let ty = -(kf.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
+                            let tx = kf.get_f32_or("x", 0.0);
+                            let ty = -(kf.get_f32_or("y", 0.0));
                             frames.push(Vec2Keyframe::new(t, tx, ty, db_curve_from_frame(kf)));
-                            cur_f += kf.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            cur_f += kf.get_f32_or("duration", 0.0);
                         }
                         if !frames.is_empty() {
                             clip.add_translate(bi, frames);
                         }
                     }
 
-                    if let Some(sfs) = btl.get("scaleFrame").and_then(|v| v.as_array()) {
+                    if let Some(sfs) = btl.get_arr("scaleFrame") {
                         let mut frames = Vec::with_capacity(sfs.len());
                         let mut cur_f = 0.0f32;
                         for kf in sfs {
                             let t = cur_f / fps;
                             dur_sec = dur_sec.max(t);
-                            let sx = kf.get("x").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                            let sy = kf.get("y").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            let sx = kf.get_f32_or("x", 1.0);
+                            let sy = kf.get_f32_or("y", 1.0);
                             frames.push(Vec2Keyframe::new(t, sx, sy, db_curve_from_frame(kf)));
-                            cur_f += kf.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            cur_f += kf.get_f32_or("duration", 0.0);
                         }
                         if !frames.is_empty() {
                             clip.add_scale(bi, frames);
@@ -2655,7 +2580,7 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
                     }
 
                     // Legacy DragonBones unified `frame` array fallback
-                    if let Some(ufs) = btl.get("frame").and_then(|v| v.as_array()) {
+                    if let Some(ufs) = btl.get_arr("frame") {
                         let mut rf = Vec::new();
                         let mut tf = Vec::new();
                         let mut sf = Vec::new();
@@ -2667,14 +2592,14 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
                             if let Some(tr) = kf.get("transform") {
                                 let (rot, _) = db_rotation_and_shear(tr);
                                 rf.push(ScalarKeyframe::new(t, rot, curve));
-                                let tx = tr.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                                let ty = -(tr.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
+                                let tx = tr.get_f32_or("x", 0.0);
+                                let ty = -(tr.get_f32_or("y", 0.0));
                                 tf.push(Vec2Keyframe::new(t, tx, ty, curve));
-                                let sx = tr.get("scX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                                let sy = tr.get("scY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                                let sx = tr.get_f32_or("scX", 1.0);
+                                let sy = tr.get_f32_or("scY", 1.0);
                                 sf.push(Vec2Keyframe::new(t, sx, sy, curve));
                             }
-                            cur_f += kf.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            cur_f += kf.get_f32_or("duration", 0.0);
                         }
                         if rf.iter().any(|k| k.value.abs() > 1e-4) {
                             clip.add_rotate(bi, rf);
@@ -2717,8 +2642,8 @@ fn parse_spine_scalar_curve(
     if let (Some(arr), Some(nxt)) = (c.as_array(), next)
         && arr.len() >= 4
     {
-        let t1 = nxt.get("time").and_then(|v| v.as_f64()).unwrap_or(t0 as f64) as f32;
-        let v1 = nxt.get("value").and_then(|v| v.as_f64()).unwrap_or(v0 as f64) as f32;
+        let t1 = nxt.get_f32_or("time", t0 as f64 as f32);
+        let v1 = nxt.get_f32_or("value", v0 as f64 as f32);
         let dt = (t1 - t0).max(1e-5);
         let dv = v1 - v0;
         let cx1 = ((arr[0].as_f64().unwrap_or(0.0) as f32 - t0) / dt).clamp(0.0, 1.0);
@@ -2748,8 +2673,8 @@ fn parse_spine_vec2_curve(cur: &JsonValue, next: Option<&JsonValue>, t0: f32, x0
     if let (Some(arr), Some(nxt)) = (c.as_array(), next)
         && arr.len() >= 4
     {
-        let t1 = nxt.get("time").and_then(|v| v.as_f64()).unwrap_or(t0 as f64) as f32;
-        let x1 = nxt.get("x").and_then(|v| v.as_f64()).unwrap_or(x0 as f64) as f32;
+        let t1 = nxt.get_f32_or("time", t0 as f64 as f32);
+        let x1 = nxt.get_f32_or("x", x0 as f64 as f32);
         let dt = (t1 - t0).max(1e-5);
         let dx = x1 - x0;
         let cx1 = ((arr[0].as_f64().unwrap_or(0.0) as f32 - t0) / dt).clamp(0.0, 1.0);
@@ -2786,7 +2711,7 @@ fn parse_spine_path_mix_curve(
     if let (Some(arr), Some(nxt)) = (c.as_array(), next)
         && arr.len() >= 4
     {
-        let t1 = nxt.get("time").and_then(|v| v.as_f64()).unwrap_or(t0 as f64) as f32;
+        let t1 = nxt.get_f32_or("time", t0 as f64 as f32);
         let r1 = nxt
             .get("mixRotate")
             .or_else(|| nxt.get("rotateMix"))

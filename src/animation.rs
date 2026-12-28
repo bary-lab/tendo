@@ -6796,6 +6796,236 @@ pub fn bake_all_constraints(
     ))
 }
 
+#[inline(never)]
+fn safe_scale_ratio(cur: f32, setup: f32) -> f32 {
+    if setup.abs() > 1e-5 { cur / setup } else { cur }
+}
+
+#[inline(never)]
+fn eval_clip_pose_no_constraints(skel: &SkeletonData, clip: &AnimationClip, time: f32) -> SkeletonPose {
+    let mut pose = SkeletonPose::from_data(skel);
+    clip.apply(
+        skel,
+        &mut pose,
+        None,
+        ApplyParams {
+            time,
+            alpha: 1.0,
+            blend: MixBlend::Replace,
+            bone_mask: None,
+        },
+    );
+    pose
+}
+
+/// Extract a pure **Additive Animation Layer** from `clip_name` by subtracting a reference pose
+/// (either the setup pose when `ref_time` is `None`, or `clip_name` sampled at `t = ref_time`
+/// when `Some(t)`) using shortest-arc rotation deltas and exact translation/scale/shear deltas.
+///
+/// At `t == ref_time`, every bone delta in the returned additive clip is identically zero
+/// (`rot = 0°`, `translate = (0, 0)`, `scale = (1, 1)`, `shear = (0, 0)`).
+pub fn extract_additive_clip(
+    rig: &RigAsset,
+    clip_name: &str,
+    ref_time: Option<f32>,
+    out_name: &str,
+) -> Result<AnimationClip, String> {
+    let clip_idx = rig
+        .find_animation(clip_name)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    let src = &rig.animations[clip_idx];
+    let skel = &rig.skeleton;
+
+    let ref_pose = if let Some(t_ref) = ref_time {
+        if !t_ref.is_finite() || t_ref < 0.0 {
+            return Err(format!("invalid ref_time {t_ref}"));
+        }
+        let mut eval_src = src.clone();
+        eval_src.looped = false;
+        eval_clip_pose_no_constraints(skel, &eval_src, t_ref)
+    } else {
+        SkeletonPose::from_data(skel)
+    };
+
+    let mut out = AnimationClip::new(out_name, src.duration, src.looped);
+    out.duration = src.duration;
+
+    for tl in &src.bone_rotate {
+        let Some(sb) = skel.bones.get(tl.bone_index) else { continue };
+        let ref_rot = ref_pose
+            .bones
+            .get(tl.bone_index)
+            .map_or(0.0, |bp| shortest_angle_delta_deg(sb.rotation, bp.rotation));
+        out.bone_rotate.push(BoneRotateTimeline {
+            bone_index: tl.bone_index,
+            frames: tl
+                .frames
+                .iter()
+                .map(|f| ScalarKeyframe::new(f.time, shortest_angle_delta_deg(ref_rot, f.value), f.curve))
+                .collect(),
+        });
+    }
+    for tl in &src.bone_translate {
+        let Some(sb) = skel.bones.get(tl.bone_index) else { continue };
+        let (rx, ry) = ref_pose.bones.get(tl.bone_index).map_or((0.0, 0.0), |bp| (bp.x - sb.x, bp.y - sb.y));
+        out.bone_translate.push(BoneTranslateTimeline {
+            bone_index: tl.bone_index,
+            frames: tl.frames.iter().map(|f| Vec2Keyframe::new(f.time, f.x - rx, f.y - ry, f.curve)).collect(),
+        });
+    }
+    for tl in &src.bone_scale {
+        let Some(sb) = skel.bones.get(tl.bone_index) else { continue };
+        let (rsx, rsy) = ref_pose.bones.get(tl.bone_index).map_or((1.0, 1.0), |bp| {
+            let sx = safe_scale_ratio(bp.scale_x, sb.scale_x);
+            let sy = safe_scale_ratio(bp.scale_y, sb.scale_y);
+            (if sx.abs() > 1e-5 { sx } else { 1.0 }, if sy.abs() > 1e-5 { sy } else { 1.0 })
+        });
+        out.bone_scale.push(BoneScaleTimeline {
+            bone_index: tl.bone_index,
+            frames: tl.frames.iter().map(|f| Vec2Keyframe::new(f.time, f.x / rsx, f.y / rsy, f.curve)).collect(),
+        });
+    }
+    for tl in &src.bone_shear {
+        let Some(sb) = skel.bones.get(tl.bone_index) else { continue };
+        let (rshx, rshy) = ref_pose
+            .bones
+            .get(tl.bone_index)
+            .map_or((0.0, 0.0), |bp| (bp.shear_x - sb.shear_x, bp.shear_y - sb.shear_y));
+        out.bone_shear.push(BoneShearTimeline {
+            bone_index: tl.bone_index,
+            frames: tl.frames.iter().map(|f| Vec2Keyframe::new(f.time, f.x - rshx, f.y - rshy, f.curve)).collect(),
+        });
+    }
+    Ok(out)
+}
+
+/// Layer an additive animation (`additive_clip_name`) on top of `base_clip_name` with linear
+/// blend `weight` (e.g. `0.5` for subtle recoil, `1.0` for full flinch, `1.5` for exaggerated
+/// hitstop), baking a standard Spine 4.2/3.8 composite clip `out_name`.
+///
+/// Bones not animated by `additive_clip_name` (such as lower-body legs during an upper-body
+/// recoil/flinch) retain their original `base_clip_name` timelines 100% untouched.
+pub fn apply_additive_clip(
+    rig: &RigAsset,
+    base_clip_name: &str,
+    additive_clip_name: &str,
+    weight: f32,
+    fps: f32,
+    out_name: &str,
+) -> Result<AnimationClip, String> {
+    if !weight.is_finite() {
+        return Err(format!("additive weight must be finite, got {weight}"));
+    }
+    let base_idx = rig
+        .find_animation(base_clip_name)
+        .ok_or_else(|| format!("base animation '{base_clip_name}' not found"))?;
+    let add_idx = rig
+        .find_animation(additive_clip_name)
+        .ok_or_else(|| format!("additive overlay animation '{additive_clip_name}' not found"))?;
+    let base = &rig.animations[base_idx];
+    let add = &rig.animations[add_idx];
+    let skel = &rig.skeleton;
+
+    let mut out = base.clone();
+    out.name = out_name.to_string();
+    if weight.abs() <= 1e-6 {
+        return Ok(out);
+    }
+
+    let collect_unique = |iter: Vec<usize>| {
+        let mut v = iter;
+        crate::math::compact_sort(&mut v);
+        v.dedup();
+        v
+    };
+    let rot_bones = collect_unique(add.bone_rotate.iter().map(|t| t.bone_index).collect());
+    let tr_bones = collect_unique(add.bone_translate.iter().map(|t| t.bone_index).collect());
+    let sc_bones = collect_unique(add.bone_scale.iter().map(|t| t.bone_index).collect());
+    let sh_bones = collect_unique(add.bone_shear.iter().map(|t| t.bone_index).collect());
+
+    let dur = base.duration.max(1e-4);
+    let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+    let n_steps = ((dur * fps).round() as usize).max(2);
+    let dt = dur / n_steps as f32;
+
+    let mut eval_base = base.clone();
+    eval_base.looped = false;
+    let mut base_poses = Vec::with_capacity(n_steps + 1);
+    let mut add_poses = Vec::with_capacity(n_steps + 1);
+    let mut times = Vec::with_capacity(n_steps + 1);
+
+    for fi in 0..=n_steps {
+        let t = if fi == n_steps { dur } else { fi as f32 * dt };
+        times.push(t);
+        base_poses.push(eval_clip_pose_no_constraints(skel, &eval_base, t));
+        let t_add = if add.looped && add.duration > 1e-5 { t % add.duration } else { t.min(add.duration) };
+        add_poses.push(eval_clip_pose_no_constraints(skel, add, t_add));
+    }
+
+    for &bi in &rot_bones {
+        let Some(sb) = skel.bones.get(bi) else { continue };
+        let frames = times
+            .iter()
+            .enumerate()
+            .map(|(fi, &t)| {
+                let b_delta = base_poses[fi].bones[bi].rotation - sb.rotation;
+                let a_delta = shortest_angle_delta_deg(sb.rotation, add_poses[fi].bones[bi].rotation);
+                ScalarKeyframe::new(t, b_delta + weight * a_delta, Curve::Linear)
+            })
+            .collect();
+        out.bone_rotate.retain(|tl| tl.bone_index != bi);
+        out.bone_rotate.push(BoneRotateTimeline { bone_index: bi, frames });
+    }
+    for &bi in &tr_bones {
+        let Some(sb) = skel.bones.get(bi) else { continue };
+        let frames = times
+            .iter()
+            .enumerate()
+            .map(|(fi, &t)| {
+                let bp = &base_poses[fi].bones[bi];
+                let ap = &add_poses[fi].bones[bi];
+                Vec2Keyframe::new(t, (bp.x - sb.x) + weight * (ap.x - sb.x), (bp.y - sb.y) + weight * (ap.y - sb.y), Curve::Linear)
+            })
+            .collect();
+        out.bone_translate.retain(|tl| tl.bone_index != bi);
+        out.bone_translate.push(BoneTranslateTimeline { bone_index: bi, frames });
+    }
+    for &bi in &sc_bones {
+        let Some(sb) = skel.bones.get(bi) else { continue };
+        let frames = times
+            .iter()
+            .enumerate()
+            .map(|(fi, &t)| {
+                let bp = &base_poses[fi].bones[bi];
+                let ap = &add_poses[fi].bones[bi];
+                let bsx = safe_scale_ratio(bp.scale_x, sb.scale_x);
+                let bsy = safe_scale_ratio(bp.scale_y, sb.scale_y);
+                let asx = safe_scale_ratio(ap.scale_x, sb.scale_x);
+                let asy = safe_scale_ratio(ap.scale_y, sb.scale_y);
+                Vec2Keyframe::new(t, bsx * (1.0 + weight * (asx - 1.0)), bsy * (1.0 + weight * (asy - 1.0)), Curve::Linear)
+            })
+            .collect();
+        out.bone_scale.retain(|tl| tl.bone_index != bi);
+        out.bone_scale.push(BoneScaleTimeline { bone_index: bi, frames });
+    }
+    for &bi in &sh_bones {
+        let Some(sb) = skel.bones.get(bi) else { continue };
+        let frames = times
+            .iter()
+            .enumerate()
+            .map(|(fi, &t)| {
+                let bp = &base_poses[fi].bones[bi];
+                let ap = &add_poses[fi].bones[bi];
+                Vec2Keyframe::new(t, (bp.shear_x - sb.shear_x) + weight * (ap.shear_x - sb.shear_x), (bp.shear_y - sb.shear_y) + weight * (ap.shear_y - sb.shear_y), Curve::Linear)
+            })
+            .collect();
+        out.bone_shear.retain(|tl| tl.bone_index != bi);
+        out.bone_shear.push(BoneShearTimeline { bone_index: bi, frames });
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9455,5 +9685,142 @@ mod tests {
         assert!(baked.constraints.ik.is_empty());
         assert!(baked.physics_chains.is_empty());
         assert!(bake_all_constraints(&rig, "nope", 30.0, 2, 0.05, true).is_err());
+    }
+
+    #[test]
+    fn additive_layer_weight_linearity_2to1_zero_identity_and_untouched_lower_body() {
+        let mut s = SkeletonData::new("soldier");
+        let root = s.add_bone(BoneData::new("root", None));
+        let leg = s.add_bone(BoneData::new("leg", Some(root)).with_length(40.0));
+        let torso = s.add_bone(BoneData::new("torso", Some(root)).with_pos(0.0, 20.0).with_length(35.0));
+        let arm = s.add_bone(BoneData::new("arm", Some(torso)).with_pos(10.0, 25.0).with_length(30.0));
+        s.compute_bind_poses();
+
+        // Base `run`: leg swings +30 -> -30 -> +30, arm swings +10 -> -10 -> +10
+        let mut run = AnimationClip::new("run", 1.0, true);
+        run.add_rotate(leg, vec![
+            ScalarKeyframe::new(0.0, 30.0, Curve::Linear),
+            ScalarKeyframe::new(0.5, -30.0, Curve::Linear),
+            ScalarKeyframe::new(1.0, 30.0, Curve::Linear),
+        ]);
+        run.add_rotate(arm, vec![
+            ScalarKeyframe::new(0.0, 10.0, Curve::Linear),
+            ScalarKeyframe::new(0.5, -10.0, Curve::Linear),
+            ScalarKeyframe::new(1.0, 10.0, Curve::Linear),
+        ]);
+
+        // Additive `recoil`: kicks torso back -12 px & pitches arm +20° at t=0.5 (never touches leg!)
+        let mut recoil = AnimationClip::new("recoil", 1.0, false);
+        recoil.add_translate(torso, vec![
+            Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear),
+            Vec2Keyframe::new(0.5, -12.0, 4.0, Curve::Linear),
+            Vec2Keyframe::new(1.0, 0.0, 0.0, Curve::Linear),
+        ]);
+        recoil.add_rotate(arm, vec![
+            ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+            ScalarKeyframe::new(0.5, 20.0, Curve::Linear),
+            ScalarKeyframe::new(1.0, 0.0, Curve::Linear),
+        ]);
+
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![run, recoil],
+        };
+
+        let c0 = apply_additive_clip(&rig, "run", "recoil", 0.0, 20.0, "run_w0").unwrap();
+        let c5 = apply_additive_clip(&rig, "run", "recoil", 0.5, 20.0, "run_w05").unwrap();
+        let c1 = apply_additive_clip(&rig, "run", "recoil", 1.0, 20.0, "run_w1").unwrap();
+
+        let eval = |clip: &AnimationClip, t: f32| {
+            let mut p = SkeletonPose::from_data(&rig.skeleton);
+            clip.apply(&rig.skeleton, &mut p, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p.update_world_transforms(&rig.skeleton);
+            p
+        };
+
+        for step in 0..=10 {
+            let t = step as f32 * 0.1;
+            let p_base = eval(&rig.animations[0], t);
+            let p0 = eval(&c0, t);
+            let p5 = eval(&c5, t);
+            let p1 = eval(&c1, t);
+
+            // weight = 0.0 matches base < 1e-4
+            for bi in 0..rig.skeleton.bones.len() {
+                assert!((p0.bones[bi].rotation - p_base.bones[bi].rotation).abs() < 1e-4);
+                assert!((p0.bones[bi].x - p_base.bones[bi].x).abs() < 1e-4);
+                assert!((p0.bones[bi].y - p_base.bones[bi].y).abs() < 1e-4);
+            }
+            // Untouched lower-body leg stays 100% identical across all weights!
+            assert!((p5.bones[leg].rotation - p_base.bones[leg].rotation).abs() < 1e-5);
+            assert!((p1.bones[leg].rotation - p_base.bones[leg].rotation).abs() < 1e-5);
+
+            // Exact 2:1 linearity on arm rotation & torso translation!
+            let d_rot_5 = p5.bones[arm].rotation - p_base.bones[arm].rotation;
+            let d_rot_1 = p1.bones[arm].rotation - p_base.bones[arm].rotation;
+            assert!((d_rot_1 - 2.0 * d_rot_5).abs() < 1e-3, "t={t}: d1={d_rot_1} vs 2*d5={}", 2.0 * d_rot_5);
+
+            let d_tx_5 = p5.bones[torso].x - p_base.bones[torso].x;
+            let d_tx_1 = p1.bones[torso].x - p_base.bones[torso].x;
+            assert!((d_tx_1 - 2.0 * d_tx_5).abs() < 1e-3);
+        }
+        // At peak t=0.5: arm = -10 + 20 = +10° (w=1.0), torso dx = -12 px (w=1.0)
+        let p_peak = eval(&c1, 0.5);
+        assert!((p_peak.bones[arm].rotation - 10.0).abs() < 1e-3);
+        assert!((p_peak.bones[torso].x - (-12.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn extract_additive_clip_zeros_reference_frame_and_uses_shortest_arc() {
+        let mut s = SkeletonData::new("bot");
+        let root = s.add_bone(BoneData::new("root", None));
+        let head = s.add_bone(BoneData::new("head", Some(root)).with_pos(0.0, 30.0));
+        s.compute_bind_poses();
+
+        // Clip starts at rot=170°, pitches across ±180° to -170° (a +20° delta!) and translates (+5, +2) -> (+11, +6)
+        let mut flinch = AnimationClip::new("flinch_raw", 0.5, false);
+        flinch.add_rotate(head, vec![
+            ScalarKeyframe::new(0.0, 170.0, Curve::Linear),
+            ScalarKeyframe::new(0.25, -170.0, Curve::Linear),
+            ScalarKeyframe::new(0.5, 170.0, Curve::Linear),
+        ]);
+        flinch.add_translate(head, vec![
+            Vec2Keyframe::new(0.0, 5.0, 2.0, Curve::Linear),
+            Vec2Keyframe::new(0.25, 11.0, 6.0, Curve::Linear),
+            Vec2Keyframe::new(0.5, 5.0, 2.0, Curve::Linear),
+        ]);
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![flinch],
+        };
+
+        let extracted = extract_additive_clip(&rig, "flinch_raw", Some(0.0), "flinch_add").unwrap();
+        assert!((extracted.bone_rotate[0].frames[0].value).abs() < 1e-4);
+        assert!((extracted.bone_rotate[0].frames[1].value - 20.0).abs() < 1e-4);
+        assert!((extracted.bone_translate[0].frames[0].x).abs() < 1e-4);
+        assert!((extracted.bone_translate[0].frames[1].x - 6.0).abs() < 1e-4);
+        assert!((extracted.bone_translate[0].frames[1].y - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn additive_clip_validates_missing_clips_and_non_finite_params() {
+        let mut s = SkeletonData::new("tiny");
+        s.add_bone(BoneData::new("root", None));
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![AnimationClip::new("idle", 1.0, true)],
+        };
+        assert!(extract_additive_clip(&rig, "missing", None, "x").is_err());
+        assert!(extract_additive_clip(&rig, "idle", Some(-1.0), "x").is_err());
+        assert!(apply_additive_clip(&rig, "idle", "missing", 1.0, 30.0, "x").is_err());
+        assert!(apply_additive_clip(&rig, "missing", "idle", 1.0, 30.0, "x").is_err());
+        assert!(apply_additive_clip(&rig, "idle", "idle", f32::NAN, 30.0, "x").is_err());
     }
 }

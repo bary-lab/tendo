@@ -725,3 +725,17 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **978 KB** (`1,001,824 B`, `<= 985 KB`), `release` (full): **1,142 KB** (`1,169,552 B`, **`0 KB` growth** vs `v4.5.28`, `<= 1.16 MB`!).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
   - **212/212 full tests** (160 unit + 43 E2E integration + 9 stress/fuzz) & **160/160 lite tests** (152 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.30 — Weighted Additive Animation Layers (`tendo additive`), Canonical `.tendo` Formatter (`tendo fmt`) & Footprint Deduplication — **218 Full / 165 Lite Milestone!**
+- **Weighted Additive Animation Layers (`extract_additive_clip`, `apply_additive_clip` + `tendo additive`) (`src/animation.rs`, `src/main.rs`)**:
+  - `extract_additive_clip(&RigAsset, clip_name, ref_time, out_name)` subtracts either setup pose (`None`) or any sampled reference frame (`Some(t_ref)`) using shortest-arc rotation deltas and exact translation/scale/shear deltas so deltas are identically zero at `t_ref`.
+  - `apply_additive_clip(&RigAsset, base_clip, additive_clip, weight, fps, out_name)` layers recoil/flinch/aim overlays onto any base animation with exact linear `weight` scaling (verified exact `2:1` ratio between `w=1.0` and `w=0.5`, `< 1e-4` identity at `w=0.0`, and untouched lower-body timelines 100% preserved).
+  - Wired CLI `tendo additive <in.tendo|json|skel> --base <clip> --overlay <clip> [--weight 1.0] [--ref-time <sec>] [--fps 30] --name <out_clip> [--only] [--spine-version 3.8|4.2] --out <out.json|skel>`.
+- **Canonical `.tendo` Formatter & CI Gate (`format_tendo_dsl` + `tendo fmt`) (`src/dsl.rs`, `src/main.rs`)**:
+  - Reuses `export_tendo_dsl` (while preserving `source=...`) to canonically format `.tendo` rigs via `tendo fmt <file.tendo> [--check] [-w | --write]`, verified strictly idempotent (`fmt(fmt(x)) == fmt(x)`) with non-zero CI exit code on unformatted input.
+- **Zero-Growth `release-lite` Deduplication (`src/json.rs`, `src/spine_io.rs`, `src/dsl.rs`, `src/export.rs`, `src/main.rs`)**:
+  - Replaced ~200 repetitive `JsonValue::get(...).and_then(...)` chains in `src/spine_io.rs` with shared `#[inline(never)]` `JsonValue` getters, factored `serialize_vec2_keys_json` / `push_nums` / `push_nums_ne`, unified `KvMap` & `parse_scalar_key_tokens` / `parse_vec2_key_tokens` in `src/dsl.rs`, looped `generate_bindings` in `src/export.rs`, and unified `finish_clip_cmd` in `src/main.rs` — absorbing all `v4.5.30` features at **`0 KB` page growth on `release-lite`**!
+- **Verified Footprint & Tests (218 Full / 165 Lite Milestone!)**:
+  - `release-lite`: **978 KB** (`1,001,888 B`, **`0 KB` page growth** vs `v4.5.29`, `<= 985 KB`), `release` (full): **1,158 KB** (`1,186,128 B`, `1.13 MB <= 1.16 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
+  - **218/218 full tests** (165 unit + 44 E2E integration + 9 stress/fuzz) & **165/165 lite tests** (157 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

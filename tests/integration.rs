@@ -4281,3 +4281,96 @@ fn cli_atlas_repack_prunes_dead_regions_and_convert_exports_tendo_dsl_end_to_end
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_additive_layer_and_fmt_check_write_idempotence_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{ApplyParams, MixBlend};
+    use tendo::skeleton::SkeletonPose;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4530_additive_fmt");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let messy_dsl = r#"
+        rig   trooper   size=256x256   fps=60
+        bone   root   at   0,0   len=10
+        bone   leg    parent=root   at 0,0   len=40
+        bone   arm    parent=root   at 0,20  len=30
+        anim   run   duration=1.0   loop=true
+            key leg.rotate 0=25 0.5=-25 1=25
+            key arm.rotate 0=10 0.5=-10 1=10
+        anim   flinch   duration=1.0   loop=false
+            key arm.rotate 0=0 0.5=24 1=0
+    "#;
+    let dsl_p = dir.join("trooper.tendo");
+    fs::write(&dsl_p, messy_dsl).unwrap();
+
+    // 1. `tendo fmt --check` fails on unformatted file, `-w` formats it, second `--check` succeeds!
+    let c1 = Command::new(bin)
+        .args(["fmt", dsl_p.to_str().unwrap(), "--check"])
+        .output()
+        .expect("run fmt --check 1");
+    assert!(!c1.status.success(), "unformatted file must fail --check");
+
+    let w1 = Command::new(bin)
+        .args(["fmt", dsl_p.to_str().unwrap(), "-w"])
+        .output()
+        .expect("run fmt -w");
+    assert!(w1.status.success(), "fmt -w failed: {}", String::from_utf8_lossy(&w1.stderr));
+
+    let c2 = Command::new(bin)
+        .args(["fmt", dsl_p.to_str().unwrap(), "--check"])
+        .output()
+        .expect("run fmt --check 2");
+    assert!(c2.status.success(), "formatted file must pass --check");
+
+    // 2. `tendo additive` at weight=0.5 & weight=1.0 -> verify exact 2:1 linearity & untouched leg!
+    let out_half = dir.join("run_flinch_half.skel");
+    let out_full = dir.join("run_flinch_full.skel");
+    for (w, out_p) in [("0.5", &out_half), ("1.0", &out_full)] {
+        let o = Command::new(bin)
+            .args([
+                "additive",
+                dsl_p.to_str().unwrap(),
+                "--base",
+                "run",
+                "--overlay",
+                "flinch",
+                "--weight",
+                w,
+                "--fps",
+                "20",
+                "--name",
+                "run_flinch",
+                "--out",
+                out_p.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run tendo additive");
+        assert!(o.status.success(), "additive w={w} failed: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    let r_half = tendo::spine_skel::import_spine_skel(&fs::read(&out_half).unwrap(), "h").unwrap();
+    let r_full = tendo::spine_skel::import_spine_skel(&fs::read(&out_full).unwrap(), "f").unwrap();
+    let leg_i = r_full.skeleton.find_bone("leg").unwrap();
+    let arm_i = r_full.skeleton.find_bone("arm").unwrap();
+    let eval_at = |rig: &tendo::animation::RigAsset, clip: &str, t: f32| {
+        let ci = rig.find_animation(clip).unwrap();
+        let mut p = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[ci].apply(&rig.skeleton, &mut p, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p
+    };
+    let pb = eval_at(&r_full, "run", 0.5);
+    let ph = eval_at(&r_half, "run_flinch", 0.5);
+    let pf = eval_at(&r_full, "run_flinch", 0.5);
+    // Untouched leg remains -25° exactly!
+    assert!((ph.bones[leg_i].rotation - pb.bones[leg_i].rotation).abs() < 1e-4);
+    assert!((pf.bones[leg_i].rotation - pb.bones[leg_i].rotation).abs() < 1e-4);
+    // Arm: base -10°, w=0.5 -> +2° (+12 delta), w=1.0 -> +14° (+24 delta)
+    assert!((ph.bones[arm_i].rotation - 2.0).abs() < 1e-2);
+    assert!((pf.bones[arm_i].rotation - 14.0).abs() < 1e-2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
