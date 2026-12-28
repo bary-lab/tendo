@@ -5,8 +5,9 @@ use std::process::ExitCode;
 
 use tendo::animation::{
     AnimationState, TrackEntry, bake_transition_clip, compose_skins, event_cue_sheet_to_json,
-    extract_event_cue_sheet, format_event_cue_sheet_csv, heal_loop_seam, mirror_rig_x,
-    optimize_rig, retime_clip,
+    export_hitboxes_json, extract_event_cue_sheet, extract_frame_hitboxes,
+    format_event_cue_sheet_csv, heal_loop_seam, mirror_rig_x, optimize_rig, retarget_animation,
+    retime_clip,
 };
 use tendo::atlas::unpack_atlas_file;
 use tendo::autorig::infer_auto_rig_from_path;
@@ -58,7 +59,9 @@ USAGE:
   tendo skin-bake    <in.tendo|json|skel> --skins <A,B,...> [--name combined] [--prune] --out <out.json|skel>
   tendo optimize     <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--source <layers_or_psd>] [--json]
   tendo retime       <in.tendo|json|skel> [--clip <name>] [--speed <f32> | --duration <sec>] [--reverse] [--heal-loop] --out <out.json|skel>
+  tendo retarget     <src.tendo|json|skel> --onto <dst.tendo|json|skel> [--clip <name>] [--map <a=b,c=d>] [--scale-translations] --out <out.json|skel> [--json]
   tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
+  tendo hitboxes     <in.tendo|json|skel> [--clip <name>] [--fps 30] [--out hitboxes.json]
   tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]
   tendo psd-unpack   <in.psd> --out <dir>
   tendo psd-pack     <png_dir> --out <out.psd>
@@ -993,6 +996,91 @@ fn run_events(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_retarget(args: &[String]) -> Result<(), String> {
+    let src_path = args.first().ok_or(
+        "usage: tendo retarget <src> --onto <dst> [--clip <name>] [--map \"a=b,c=d\"] [--scale-translations] --out <out> [--json]",
+    )?;
+    let dst_path = flag_value(args, "--onto").ok_or("missing --onto <dst>")?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let clip_filter = flag_value(args, "--clip");
+    let scale_trans = has_flag(args, "--scale-translations");
+    let as_json = has_flag(args, "--json");
+    let mut bone_remap: Vec<(String, String)> = Vec::new();
+    if let Some(m) = flag_value(args, "--map") {
+        for pair in m.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (s, d) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("invalid --map entry '{pair}' (expected src=dst)"))?;
+            bone_remap.push((s.trim().to_string(), d.trim().to_string()));
+        }
+    }
+
+    let (src_rig, _) = load_rig_for_inspection(src_path, args)?;
+    let (mut dst_rig, _) = load_rig_for_inspection(dst_path, args)?;
+    let clip_names: Vec<String> = if let Some(cn) = clip_filter {
+        vec![cn.to_string()]
+    } else {
+        src_rig.animations.iter().map(|a| a.name.clone()).collect()
+    };
+    if clip_names.is_empty() {
+        return Err("source rig contains no animations to retarget".into());
+    }
+    let mut reports = Vec::with_capacity(clip_names.len());
+    for cn in &clip_names {
+        let (next, rep) = retarget_animation(&src_rig, &dst_rig, cn, &bone_remap, scale_trans)?;
+        dst_rig = next;
+        reports.push(rep);
+    }
+    let sz = write_rig_output(&dst_rig, out_path)?;
+    if as_json {
+        let val = if reports.len() == 1 {
+            reports[0].to_json()
+        } else {
+            tendo::json::JsonValue::Array(reports.iter().map(|r| r.to_json()).collect())
+        };
+        println!("{}", val.to_json_string(true));
+    } else {
+        println!(
+            "retarget -> {out_path} ({} clip(s), {}, {sz} B)",
+            reports.len(),
+            reports[0].format_human()
+        );
+    }
+    Ok(())
+}
+
+fn run_hitboxes(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo hitboxes <in> [--clip <name>] [--fps 30] [--out hitboxes.json]")?;
+    let clip_filter = flag_value(args, "--clip");
+    let fps: f32 = flag_value(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30.0);
+    let (rig, _) = load_rig_for_inspection(input_path, args)?;
+    let names: Vec<String> = if let Some(cn) = clip_filter {
+        vec![cn.to_string()]
+    } else {
+        rig.animations.iter().map(|a| a.name.clone()).collect()
+    };
+    let mut tables = Vec::with_capacity(names.len());
+    for cn in &names {
+        tables.push(extract_frame_hitboxes(&rig, cn, fps)?);
+    }
+    let text = export_hitboxes_json(&tables).to_json_string(true);
+    if let Some(out_path) = flag_value(args, "--out") {
+        std::fs::write(out_path, &text).map_err(|e| format!("write {out_path}: {e}"))?;
+        println!("hitboxes -> {out_path} ({} clip(s))", tables.len());
+    } else {
+        println!("{text}");
+    }
+    Ok(())
+}
+
 fn resolve_inspect_atlas(args: &[String], rig_path: &Path) -> Option<tendo::atlas::TextureAtlas> {
     if let Some(ap) = flag_value(args, "--atlas") {
         return tendo::atlas::TextureAtlas::load_spine_atlas(ap).ok();
@@ -1425,7 +1513,9 @@ fn main() -> ExitCode {
         "skin-bake" => run_skin_bake(&args[1..]),
         "optimize" => run_optimize(&args[1..]),
         "retime" => run_retime(&args[1..]),
+        "retarget" => run_retarget(&args[1..]),
         "events" => run_events(&args[1..]),
+        "hitboxes" => run_hitboxes(&args[1..]),
         "atlas-unpack" => run_atlas_unpack(&args[1..]),
         #[cfg(feature = "psd")]
         "psd-unpack" => run_psd_unpack(&args[1..]),

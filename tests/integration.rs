@@ -1683,3 +1683,154 @@ fn cli_retime_speed_reverse_heal_loop_and_events_cue_sheet_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_retarget_cross_proportion_and_hitboxes_table_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe, Vec2Keyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::math::Vec2;
+    use tendo::skeleton::{
+        Attachment, BoneData, BoundingBoxAttachment, PointAttachment, SkeletonData, SlotData,
+    };
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4513_retarget_hitboxes");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Source rig: short hero (length 25) with walk stride + arm swing + extra cloak bone
+    let mut src_skel = SkeletonData::new("short_hero");
+    let sr = src_skel.add_bone(BoneData::new("root", None));
+    let sa = src_skel.add_bone(BoneData::new("arm_r", Some(sr)).with_pos(0.0, 20.0).with_length(25.0));
+    let sc = src_skel.add_bone(BoneData::new("extra_cloak", Some(sr)).with_length(20.0));
+    src_skel.compute_bind_poses();
+    let mut clip = AnimationClip::new("strike", 0.5, false);
+    clip.add_translate(
+        sr,
+        vec![
+            Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear),
+            Vec2Keyframe::new(0.5, 10.0, 4.0, Curve::Linear),
+        ],
+    );
+    clip.add_rotate(
+        sa,
+        vec![
+            ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+            ScalarKeyframe::new(0.5, 90.0, Curve::Linear),
+        ],
+    );
+    clip.add_rotate(sc, vec![ScalarKeyframe::new(0.0, 20.0, Curve::Linear)]);
+    let src_rig = RigAsset {
+        skeleton: src_skel,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![clip],
+    };
+
+    // Destination rig: 2x taller giant (length 50) with renamed weapon_arm + BoundingBox + Point socket
+    let mut dst_skel = SkeletonData::new("giant_boss");
+    let dr = dst_skel.add_bone(BoneData::new("root", None));
+    let da = dst_skel.add_bone(BoneData::new("weapon_arm", Some(dr)).with_pos(0.0, 40.0).with_length(50.0));
+    let mut sd_hb = SlotData::new("axe_hitbox", da);
+    sd_hb.attachment = Some("axe_poly".into());
+    let mut sd_pt = SlotData::new("axe_tip", da);
+    sd_pt.attachment = Some("tip_pt".into());
+    dst_skel.add_slot(sd_hb);
+    dst_skel.add_slot(sd_pt);
+    dst_skel.default_skin.insert(
+        "axe_hitbox",
+        Attachment::BoundingBox(BoundingBoxAttachment {
+            name: "axe_poly".into(),
+            vertices: vec![
+                Vec2::new(0.0, -10.0),
+                Vec2::new(50.0, -10.0),
+                Vec2::new(50.0, 10.0),
+                Vec2::new(0.0, 10.0),
+            ],
+            weights: Vec::new(),
+        }),
+    );
+    dst_skel.default_skin.insert(
+        "axe_tip",
+        Attachment::Point(PointAttachment::new("tip_pt", 50.0, 0.0, 0.0)),
+    );
+    dst_skel.compute_bind_poses();
+    let dst_rig = RigAsset {
+        skeleton: dst_skel,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    };
+
+    let src_json = dir.join("src.json");
+    let dst_json = dir.join("dst.json");
+    let out_skel = dir.join("giant_strike.skel");
+    let hb_json = dir.join("hitboxes.json");
+    fs::write(&src_json, export_spine_json_value(&src_rig).to_json_string(true)).unwrap();
+    fs::write(&dst_json, export_spine_json_value(&dst_rig).to_json_string(true)).unwrap();
+
+    // 1. `tendo retarget` with `--map arm_r=weapon_arm --scale-translations --json`
+    let rt_out = Command::new(bin)
+        .args([
+            "retarget",
+            src_json.to_str().unwrap(),
+            "--onto",
+            dst_json.to_str().unwrap(),
+            "--clip",
+            "strike",
+            "--map",
+            "arm_r=weapon_arm",
+            "--scale-translations",
+            "--out",
+            out_skel.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tendo retarget");
+    assert!(rt_out.status.success(), "retarget failed: {}", String::from_utf8_lossy(&rt_out.stderr));
+    let rv = parse_json(&String::from_utf8_lossy(&rt_out.stdout)).expect("parse retarget json");
+    assert!((rv.get("scaleRatio").and_then(|v| v.as_f64()).unwrap() - 2.0).abs() < 1e-4);
+    assert_eq!(rv.get("skippedBones").and_then(|v| v.as_array()).map(<[_]>::len), Some(1));
+
+    // Verify binary `.skel` has 2x root translation (20, 8) and 90 deg weapon_arm rotation
+    let loaded = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "rt").unwrap();
+    assert!((loaded.animations[0].bone_translate[0].frames[1].x - 20.0).abs() < 1e-4);
+    assert!((loaded.animations[0].bone_translate[0].frames[1].y - 8.0).abs() < 1e-4);
+    assert!((loaded.animations[0].bone_rotate[0].frames[1].value - 90.0).abs() < 1e-4);
+
+    // 2. `tendo hitboxes` on retargeted `.skel` -> verify world hitbox AABB + socket point
+    let hb_out = Command::new(bin)
+        .args([
+            "hitboxes",
+            out_skel.to_str().unwrap(),
+            "--clip",
+            "strike",
+            "--fps",
+            "20",
+            "--out",
+            hb_json.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tendo hitboxes");
+    assert!(hb_out.status.success(), "hitboxes failed: {}", String::from_utf8_lossy(&hb_out.stderr));
+    let hv = parse_json(&fs::read_to_string(&hb_json).unwrap()).expect("parse hitboxes json");
+    let clips = hv.get("clips").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(clips.len(), 1);
+    let frames = clips[0].get("frames").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(frames.len(), 10);
+    // Frame 0: root=(0,0), weapon_arm=(0,40), rot=0 -> aabb=[0, 30, 50, 50], tip=(50, 40, rot=0)
+    let f0_hb = &frames[0].get("hitboxes").and_then(|v| v.as_array()).unwrap()[0];
+    let aabb = f0_hb.get("aabb").and_then(|v| v.as_array()).unwrap();
+    assert!((aabb[0].as_f64().unwrap() - 0.0).abs() < 1e-3);
+    assert!((aabb[1].as_f64().unwrap() - 30.0).abs() < 1e-3);
+    assert!((aabb[2].as_f64().unwrap() - 50.0).abs() < 1e-3);
+    assert!((aabb[3].as_f64().unwrap() - 50.0).abs() < 1e-3);
+    let f0_pt = &frames[0].get("points").and_then(|v| v.as_array()).unwrap()[0];
+    assert!((f0_pt.get("x").and_then(|v| v.as_f64()).unwrap() - 50.0).abs() < 1e-3);
+    assert!((f0_pt.get("y").and_then(|v| v.as_f64()).unwrap() - 40.0).abs() < 1e-3);
+
+    let _ = fs::remove_dir_all(&dir);
+}

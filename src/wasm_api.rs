@@ -277,26 +277,8 @@ impl WasmSession {
             .rig
             .skeleton
             .compute_world_hitboxes(&self.pose)
-            .into_iter()
-            .map(|hb| {
-                let verts: Vec<JsonValue> = hb
-                    .vertices
-                    .into_iter()
-                    .map(|v| JsonValue::Array(vec![JsonValue::num(v.x), JsonValue::num(v.y)]))
-                    .collect();
-                let aabb = JsonValue::Array(vec![
-                    JsonValue::num(hb.aabb.min.x),
-                    JsonValue::num(hb.aabb.min.y),
-                    JsonValue::num(hb.aabb.max.x),
-                    JsonValue::num(hb.aabb.max.y),
-                ]);
-                JsonValue::obj(vec![
-                    ("slot", JsonValue::String(hb.slot_name)),
-                    ("attachment", JsonValue::String(hb.attachment_name)),
-                    ("aabb", aabb),
-                    ("vertices", JsonValue::Array(verts)),
-                ])
-            })
+            .iter()
+            .map(crate::animation::world_hitbox_to_json)
             .collect();
         JsonValue::Array(items).to_json_string(false)
     }
@@ -307,16 +289,8 @@ impl WasmSession {
             .rig
             .skeleton
             .compute_world_points(&self.pose)
-            .into_iter()
-            .map(|pt| {
-                JsonValue::obj(vec![
-                    ("slot", JsonValue::String(pt.slot_name)),
-                    ("attachment", JsonValue::String(pt.attachment_name)),
-                    ("x", JsonValue::num(pt.position.x)),
-                    ("y", JsonValue::num(pt.position.y)),
-                    ("rotation", JsonValue::num(pt.rotation)),
-                ])
-            })
+            .iter()
+            .map(crate::animation::world_point_to_json)
             .collect();
         JsonValue::Array(items).to_json_string(false)
     }

@@ -3000,6 +3000,409 @@ pub fn format_event_cue_sheet_csv(cues: &[EventCue]) -> String {
     out
 }
 
+/// Summary report returned by [`retarget_animation`].
+#[derive(Debug, Clone)]
+pub struct RetargetReport {
+    pub clip_name: String,
+    pub matched_bones: Vec<(String, String)>,
+    pub skipped_bones: Vec<String>,
+    pub transferred_timelines: usize,
+    pub scale_ratio: f32,
+}
+
+impl RetargetReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        let matched: Vec<JsonValue> = self
+            .matched_bones
+            .iter()
+            .map(|(s, d)| JsonValue::Array(vec![JsonValue::String(s.clone()), JsonValue::String(d.clone())]))
+            .collect();
+        let skipped: Vec<JsonValue> = self
+            .skipped_bones
+            .iter()
+            .map(|s| JsonValue::String(s.clone()))
+            .collect();
+        JsonValue::obj(vec![
+            ("clip", JsonValue::String(self.clip_name.clone())),
+            ("matchedBones", JsonValue::Array(matched)),
+            ("skippedBones", JsonValue::Array(skipped)),
+            ("transferredTimelines", JsonValue::int(self.transferred_timelines as i64)),
+            ("scaleRatio", JsonValue::num(self.scale_ratio)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "clip={} matched={} skipped={} timelines={} scale={:.3}x",
+            self.clip_name,
+            self.matched_bones.len(),
+            self.skipped_bones.len(),
+            self.transferred_timelines,
+            self.scale_ratio
+        )
+    }
+}
+
+/// Retarget an animation clip from `src_rig` onto `dst_rig` across different bone proportions
+/// or extra accessory bones, using exact-name matching plus optional explicit `(src, dst)` remaps.
+/// When `scale_translations` is true, translations scale by matched parent-bone (or skeleton) length ratio.
+pub fn retarget_animation(
+    src_rig: &RigAsset,
+    dst_rig: &RigAsset,
+    clip_name: &str,
+    bone_remap: &[(String, String)],
+    scale_translations: bool,
+) -> Result<(RigAsset, RetargetReport), String> {
+    let src_idx = src_rig
+        .find_animation(clip_name)
+        .ok_or_else(|| format!("source animation '{clip_name}' not found"))?;
+    let src_clip = &src_rig.animations[src_idx];
+    let src_skel = &src_rig.skeleton;
+    let dst_skel = &dst_rig.skeleton;
+
+    let mut bone_map: Vec<Option<usize>> = vec![None; src_skel.bones.len()];
+    let mut matched_bones = Vec::new();
+    let mut skipped_bones = Vec::new();
+    for (si, sb) in src_skel.bones.iter().enumerate() {
+        let target_name = bone_remap
+            .iter()
+            .find(|(s, _)| s == &sb.name)
+            .map(|(_, d)| d.as_str())
+            .unwrap_or(&sb.name);
+        if let Some(di) = dst_skel.find_bone(target_name) {
+            bone_map[si] = Some(di);
+            matched_bones.push((sb.name.clone(), dst_skel.bones[di].name.clone()));
+        } else {
+            skipped_bones.push(sb.name.clone());
+        }
+    }
+
+    // Compute overall skeleton baseline scale ratio across matched bones (lengths, else bind offsets).
+    let (mut sum_src_len, mut sum_dst_len) = (0.0f32, 0.0f32);
+    let (mut sum_src_off, mut sum_dst_off) = (0.0f32, 0.0f32);
+    for (si, &dst_opt) in bone_map.iter().enumerate() {
+        if let Some(di) = dst_opt {
+            let sb = &src_skel.bones[si];
+            let db = &dst_skel.bones[di];
+            if sb.length > 1e-3 && db.length > 1e-3 {
+                sum_src_len += sb.length;
+                sum_dst_len += db.length;
+            }
+            if sb.parent.is_some() && db.parent.is_some() {
+                let so = sb.x.hypot(sb.y);
+                let doff = db.x.hypot(db.y);
+                if so > 1e-3 && doff > 1e-3 {
+                    sum_src_off += so;
+                    sum_dst_off += doff;
+                }
+            }
+        }
+    }
+    let overall_ratio = if !scale_translations {
+        1.0
+    } else if sum_src_len > 1e-3 {
+        sum_dst_len / sum_src_len
+    } else if sum_src_off > 1e-3 {
+        sum_dst_off / sum_src_off
+    } else {
+        1.0
+    };
+
+    let bone_translate_ratio = |si: usize, di: usize| -> f32 {
+        if !scale_translations {
+            return 1.0;
+        }
+        let sb = &src_skel.bones[si];
+        let db = &dst_skel.bones[di];
+        if let (Some(sp), Some(dp)) = (sb.parent, db.parent) {
+            let sl = src_skel.bones[sp].length;
+            let dl = dst_skel.bones[dp].length;
+            if sl > 1e-3 && dl > 1e-3 {
+                return dl / sl;
+            }
+        }
+        overall_ratio
+    };
+
+    let mut new_clip = AnimationClip::new(&src_clip.name, src_clip.duration, src_clip.looped);
+    let mut transferred = 0usize;
+
+    for tl in &src_clip.bone_rotate {
+        if let Some(&Some(di)) = bone_map.get(tl.bone_index) {
+            new_clip.bone_rotate.push(BoneRotateTimeline {
+                bone_index: di,
+                frames: tl.frames.clone(),
+            });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.bone_translate {
+        if let Some(&Some(di)) = bone_map.get(tl.bone_index) {
+            let r = bone_translate_ratio(tl.bone_index, di);
+            let frames = tl
+                .frames
+                .iter()
+                .map(|k| Vec2Keyframe::new(k.time, k.x * r, k.y * r, k.curve))
+                .collect();
+            new_clip
+                .bone_translate
+                .push(BoneTranslateTimeline { bone_index: di, frames });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.bone_scale {
+        if let Some(&Some(di)) = bone_map.get(tl.bone_index) {
+            new_clip.bone_scale.push(BoneScaleTimeline {
+                bone_index: di,
+                frames: tl.frames.clone(),
+            });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.bone_shear {
+        if let Some(&Some(di)) = bone_map.get(tl.bone_index) {
+            new_clip.bone_shear.push(BoneShearTimeline {
+                bone_index: di,
+                frames: tl.frames.clone(),
+            });
+            transferred += 1;
+        }
+    }
+
+    let map_slot = |src_si: usize| -> Option<usize> {
+        src_skel.slots.get(src_si).and_then(|s| dst_skel.find_slot(&s.name))
+    };
+    for tl in &src_clip.slot_color {
+        if let Some(dsi) = map_slot(tl.slot_index) {
+            new_clip.slot_color.push(SlotColorTimeline { slot_index: dsi, frames: tl.frames.clone() });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.slot_two_color {
+        if let Some(dsi) = map_slot(tl.slot_index) {
+            new_clip.slot_two_color.push(SlotTwoColorTimeline { slot_index: dsi, frames: tl.frames.clone() });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.slot_attachment {
+        if let Some(dsi) = map_slot(tl.slot_index) {
+            new_clip.slot_attachment.push(SlotAttachmentTimeline { slot_index: dsi, frames: tl.frames.clone() });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.blendshapes {
+        if dst_skel.find_slot(&tl.slot_name).is_some() {
+            new_clip.blendshapes.push(tl.clone());
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.ik_mix {
+        if let Some(src_ik) = src_rig.constraints.ik.get(tl.ik_index)
+            && let Some(di) = dst_rig.constraints.ik.iter().position(|c| c.name == src_ik.name)
+        {
+            new_clip.ik_mix.push(IkMixTimeline { ik_index: di, frames: tl.frames.clone() });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.path_position {
+        if let Some(sp) = src_rig.constraints.path.get(tl.path_index)
+            && let Some(di) = dst_rig.constraints.path.iter().position(|c| c.name == sp.name)
+        {
+            new_clip.path_position.push(PathPositionTimeline { path_index: di, frames: tl.frames.clone() });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.path_spacing {
+        if let Some(sp) = src_rig.constraints.path.get(tl.path_index)
+            && let Some(di) = dst_rig.constraints.path.iter().position(|c| c.name == sp.name)
+        {
+            new_clip.path_spacing.push(PathSpacingTimeline { path_index: di, frames: tl.frames.clone() });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.path_mix {
+        if let Some(sp) = src_rig.constraints.path.get(tl.path_index)
+            && let Some(di) = dst_rig.constraints.path.iter().position(|c| c.name == sp.name)
+        {
+            new_clip.path_mix.push(PathMixTimeline { path_index: di, frames: tl.frames.clone() });
+            transferred += 1;
+        }
+    }
+    for tl in &src_clip.physics {
+        if let Some(sp) = src_rig.constraints.physics.get(tl.physics_index)
+            && let Some(di) = dst_rig.constraints.physics.iter().position(|c| c.name == sp.name)
+        {
+            new_clip.physics.push(PhysicsTimeline {
+                physics_index: di,
+                property: tl.property,
+                frames: tl.frames.clone(),
+            });
+            transferred += 1;
+        }
+    }
+    if !src_clip.events.is_empty() {
+        new_clip.events = src_clip.events.clone();
+        transferred += 1;
+    }
+
+    let mut out = dst_rig.clone();
+    for ev in &new_clip.events {
+        if !out.skeleton.events.iter().any(|e| e.name == ev.name)
+            && let Some(src_def) = src_skel.events.iter().find(|e| e.name == ev.name)
+        {
+            out.skeleton.events.push(src_def.clone());
+        }
+    }
+    if let Some(pos) = out.find_animation(&new_clip.name) {
+        out.animations[pos] = new_clip;
+    } else {
+        out.animations.push(new_clip);
+    }
+
+    Ok((
+        out,
+        RetargetReport {
+            clip_name: clip_name.to_string(),
+            matched_bones,
+            skipped_bones,
+            transferred_timelines: transferred,
+            scale_ratio: overall_ratio,
+        },
+    ))
+}
+
+/// Convert a world-space `BoundingBox` hitbox into structured JSON (shared with WASM API).
+pub fn world_hitbox_to_json(hb: &crate::skeleton::WorldHitbox) -> crate::json::JsonValue {
+    use crate::json::JsonValue;
+    let verts: Vec<JsonValue> = hb
+        .vertices
+        .iter()
+        .map(|v| JsonValue::Array(vec![JsonValue::num(v.x), JsonValue::num(v.y)]))
+        .collect();
+    let aabb = JsonValue::Array(vec![
+        JsonValue::num(hb.aabb.min.x),
+        JsonValue::num(hb.aabb.min.y),
+        JsonValue::num(hb.aabb.max.x),
+        JsonValue::num(hb.aabb.max.y),
+    ]);
+    JsonValue::obj(vec![
+        ("slot", JsonValue::String(hb.slot_name.clone())),
+        ("attachment", JsonValue::String(hb.attachment_name.clone())),
+        ("aabb", aabb),
+        ("vertices", JsonValue::Array(verts)),
+    ])
+}
+
+/// Convert a world-space `Point` socket into structured JSON (shared with WASM API).
+pub fn world_point_to_json(pt: &crate::skeleton::WorldPoint) -> crate::json::JsonValue {
+    use crate::json::JsonValue;
+    JsonValue::obj(vec![
+        ("slot", JsonValue::String(pt.slot_name.clone())),
+        ("attachment", JsonValue::String(pt.attachment_name.clone())),
+        ("x", JsonValue::num(pt.position.x)),
+        ("y", JsonValue::num(pt.position.y)),
+        ("rotation", JsonValue::num(pt.rotation)),
+    ])
+}
+
+/// Single sampled animation frame of evaluated world-space hitboxes and VFX/weapon socket points.
+#[derive(Debug, Clone)]
+pub struct FrameHitboxSample {
+    pub frame: usize,
+    pub time: f32,
+    pub hitboxes: Vec<crate::skeleton::WorldHitbox>,
+    pub points: Vec<crate::skeleton::WorldPoint>,
+}
+
+/// Frame-by-frame hitbox & socket table for one animation clip.
+#[derive(Debug, Clone)]
+pub struct ClipHitboxTable {
+    pub clip: String,
+    pub duration: f32,
+    pub fps: f32,
+    pub looped: bool,
+    pub frames: Vec<FrameHitboxSample>,
+}
+
+impl ClipHitboxTable {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        let frames_arr: Vec<JsonValue> = self
+            .frames
+            .iter()
+            .map(|f| {
+                JsonValue::obj(vec![
+                    ("frame", JsonValue::int(f.frame as i64)),
+                    ("time", JsonValue::num(f.time)),
+                    ("hitboxes", JsonValue::Array(f.hitboxes.iter().map(world_hitbox_to_json).collect())),
+                    ("points", JsonValue::Array(f.points.iter().map(world_point_to_json).collect())),
+                ])
+            })
+            .collect();
+        JsonValue::obj(vec![
+            ("clip", JsonValue::String(self.clip.clone())),
+            ("duration", JsonValue::num(self.duration)),
+            ("fps", JsonValue::num(self.fps)),
+            ("looped", JsonValue::Bool(self.looped)),
+            ("frameCount", JsonValue::int(self.frames.len() as i64)),
+            ("frames", JsonValue::Array(frames_arr)),
+        ])
+    }
+}
+
+/// Evaluate an animation clip frame-by-frame at `fps` and collect world-space `BoundingBox`
+/// polygons/AABBs and `Point` VFX/weapon sockets for fighting/action game runtimes.
+pub fn extract_frame_hitboxes(
+    rig: &RigAsset,
+    clip_name: &str,
+    fps: f32,
+) -> Result<ClipHitboxTable, String> {
+    let idx = rig
+        .find_animation(clip_name)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    let clip = &rig.animations[idx];
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let n_frames = ((clip.duration * fps).round() as usize).max(1);
+    let mut st = AnimationState::default();
+    st.set_track(TrackEntry::new(0, idx));
+    let (poses, _) = rig.bake_sequence(&st, clip.duration, n_frames, 2, false);
+    let mut frames = Vec::with_capacity(poses.len());
+    for (fi, pose) in poses.iter().enumerate() {
+        let time = if n_frames > 1 {
+            clip.duration * (fi as f32 / n_frames as f32)
+        } else {
+            0.0
+        };
+        frames.push(FrameHitboxSample {
+            frame: fi,
+            time,
+            hitboxes: rig.skeleton.compute_world_hitboxes(pose),
+            points: rig.skeleton.compute_world_points(pose),
+        });
+    }
+    Ok(ClipHitboxTable {
+        clip: clip.name.clone(),
+        duration: clip.duration,
+        fps,
+        looped: clip.looped,
+        frames,
+    })
+}
+
+/// Serialize one or more clip hitbox/socket tables into a single game-engine-ready JSON object.
+pub fn export_hitboxes_json(tables: &[ClipHitboxTable]) -> crate::json::JsonValue {
+    use crate::json::JsonValue;
+    JsonValue::obj(vec![(
+        "clips",
+        JsonValue::Array(tables.iter().map(ClipHitboxTable::to_json).collect()),
+    )])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3883,5 +4286,206 @@ mod tests {
         assert!(csv.contains("\"left,heavy\""));
         let jv = event_cue_sheet_to_json(&cues, 60.0);
         assert_eq!(jv.get("count").and_then(|v| v.as_i64()), Some(2));
+    }
+
+    #[test]
+    fn retarget_animation_preserves_rotation_scales_2x_stride_and_remaps_aliases() {
+        // Tall knight (2x bone lengths) -> Short goblin (1x bone lengths) + extra tail bone + aliased arm
+        let mut src_skel = SkeletonData::new("knight");
+        let s_root = src_skel.add_bone(BoneData::new("root", None));
+        let s_torso = src_skel.add_bone(BoneData::new("torso", Some(s_root)).with_pos(0.0, 40.0).with_length(60.0));
+        let s_arm = src_skel.add_bone(BoneData::new("sword_arm", Some(s_torso)).with_pos(0.0, 60.0).with_length(40.0));
+        let s_cape = src_skel.add_bone(BoneData::new("knight_cape", Some(s_torso)).with_length(50.0));
+        src_skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("run", 1.0, true);
+        clip.add_translate(
+            s_root,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear),
+                Vec2Keyframe::new(0.5, 40.0, 12.0, Curve::Linear),
+                Vec2Keyframe::new(1.0, 0.0, 0.0, Curve::Linear),
+            ],
+        );
+        clip.add_rotate(
+            s_arm,
+            vec![
+                ScalarKeyframe::new(0.0, -35.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.5, 55.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.0, -35.0, Curve::Linear),
+            ],
+        );
+        clip.add_rotate(s_cape, vec![ScalarKeyframe::new(0.0, 15.0, Curve::Linear)]);
+        let src_rig = RigAsset {
+            skeleton: src_skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let mut dst_skel = SkeletonData::new("goblin");
+        let d_root = dst_skel.add_bone(BoneData::new("root", None));
+        let d_torso = dst_skel.add_bone(BoneData::new("torso", Some(d_root)).with_pos(0.0, 20.0).with_length(30.0));
+        let d_arm = dst_skel.add_bone(BoneData::new("dagger_arm", Some(d_torso)).with_pos(0.0, 30.0).with_length(20.0));
+        let _d_tail = dst_skel.add_bone(BoneData::new("goblin_tail", Some(d_root)).with_length(15.0));
+        dst_skel.compute_bind_poses();
+        let dst_rig = RigAsset {
+            skeleton: dst_skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let remap = vec![("sword_arm".to_string(), "dagger_arm".to_string())];
+        let (retargeted, report) =
+            retarget_animation(&src_rig, &dst_rig, "run", &remap, true).expect("retarget");
+
+        assert_eq!(report.matched_bones.len(), 3);
+        assert_eq!(report.skipped_bones, vec!["knight_cape"]);
+        assert_eq!(report.transferred_timelines, 2);
+        assert!((report.scale_ratio - 0.5).abs() < 1e-4, "expected 0.5x scale, got {}", report.scale_ratio);
+
+        let rt_clip = &retargeted.animations[0];
+        // Root stride scaled cleanly by 0.5x (40 -> 20, 12 -> 6)
+        assert_eq!(rt_clip.bone_translate[0].bone_index, d_root);
+        assert!((rt_clip.bone_translate[0].frames[1].x - 20.0).abs() < 1e-4);
+        assert!((rt_clip.bone_translate[0].frames[1].y - 6.0).abs() < 1e-4);
+        // Remapped arm rotation is scale-invariant (-35, 55, -35)
+        assert_eq!(rt_clip.bone_rotate[0].bone_index, d_arm);
+        assert!((rt_clip.bone_rotate[0].frames[1].value - 55.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn retarget_animation_transfers_slots_constraints_events_and_rejects_missing_clip() {
+        use crate::constraints::IkConstraintData;
+        use crate::skeleton::{EventData, SlotData};
+
+        let mut src_skel = SkeletonData::new("s");
+        let sr = src_skel.add_bone(BoneData::new("root", None));
+        let st = src_skel.add_bone(BoneData::new("target", Some(sr)));
+        let ss = src_skel.add_slot(SlotData::new("eyes", sr));
+        let mut evd = EventData::new("blink");
+        evd.audio_path = Some("sfx/blink.wav".into());
+        src_skel.events.push(evd);
+        src_skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("emote", 0.5, false);
+        clip.slot_attachment.push(SlotAttachmentTimeline {
+            slot_index: ss,
+            frames: vec![AttachmentKeyframe::new(0.2, Some("eye_closed"))],
+        });
+        clip.ik_mix.push(IkMixTimeline {
+            ik_index: 0,
+            frames: vec![ScalarKeyframe::new(0.0, 1.0, Curve::Linear)],
+        });
+        clip.events.push(EventKeyframe::new(0.2, "blink"));
+
+        let mut src_c = ConstraintRig::default();
+        src_c.ik.push(IkConstraintData::two_bone("hand_ik", sr, sr, st, true));
+        let src_rig = RigAsset {
+            skeleton: src_skel,
+            constraints: src_c,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let mut dst_skel = SkeletonData::new("d");
+        let dr = dst_skel.add_bone(BoneData::new("root", None));
+        let dt = dst_skel.add_bone(BoneData::new("target", Some(dr)));
+        let _extra_slot = dst_skel.add_slot(SlotData::new("scarf", dr));
+        let ds = dst_skel.add_slot(SlotData::new("eyes", dr));
+        dst_skel.compute_bind_poses();
+        let mut dst_c = ConstraintRig::default();
+        dst_c.ik.push(IkConstraintData::two_bone("other_ik", dr, dr, dt, true));
+        dst_c.ik.push(IkConstraintData::two_bone("hand_ik", dr, dr, dt, true));
+        let dst_rig = RigAsset {
+            skeleton: dst_skel,
+            constraints: dst_c,
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        assert!(retarget_animation(&src_rig, &dst_rig, "missing", &[], false).is_err());
+        let (out, rep) = retarget_animation(&src_rig, &dst_rig, "emote", &[], false).expect("retarget");
+        assert_eq!(rep.transferred_timelines, 3);
+        assert_eq!(out.animations[0].slot_attachment[0].slot_index, ds);
+        assert_eq!(out.animations[0].ik_mix[0].ik_index, 1);
+        assert_eq!(out.skeleton.events.len(), 1);
+        assert_eq!(out.skeleton.events[0].audio_path.as_deref(), Some("sfx/blink.wav"));
+    }
+
+    #[test]
+    fn extract_frame_hitboxes_transforms_world_polygon_aabb_and_socket_points_accurately() {
+        use crate::skeleton::{Attachment, BoundingBoxAttachment, PointAttachment, SlotData};
+
+        let mut skel = SkeletonData::new("fighter");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let blade = skel.add_bone(BoneData::new("blade", Some(root)).with_pos(10.0, 0.0).with_length(50.0));
+        let mut sd_hb = SlotData::new("hitbox_slot", blade);
+        sd_hb.attachment = Some("blade_box".into());
+        let mut sd_pt = SlotData::new("muzzle_slot", blade);
+        sd_pt.attachment = Some("blade_tip".into());
+        let _ = (skel.add_slot(sd_hb), skel.add_slot(sd_pt));
+        skel.default_skin.insert(
+            "hitbox_slot",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "blade_box".into(),
+                vertices: vec![
+                    Vec2::new(0.0, -5.0),
+                    Vec2::new(40.0, -5.0),
+                    Vec2::new(40.0, 5.0),
+                    Vec2::new(0.0, 5.0),
+                ],
+                weights: Vec::new(),
+            }),
+        );
+        skel.default_skin.insert(
+            "muzzle_slot",
+            Attachment::Point(PointAttachment::new("blade_tip", 50.0, 0.0, 0.0)),
+        );
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("swing", 0.5, false);
+        clip.add_rotate(
+            blade,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+                ScalarKeyframe::new(0.5, 90.0, Curve::Linear),
+            ],
+        );
+        clip.add_scale(
+            blade,
+            vec![
+                Vec2Keyframe::new(0.0, 1.0, 1.0, Curve::Linear),
+                Vec2Keyframe::new(0.5, 2.0, 1.0, Curve::Linear),
+            ],
+        );
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let table = extract_frame_hitboxes(&rig, "swing", 10.0).expect("extract_frame_hitboxes");
+        assert_eq!(table.frames.len(), 5);
+        // Frame 0: blade at (10, 0), rot=0, scale=(1,1) -> AABB [10..50, -5..5], tip at (60, 0), rot=0
+        let f0 = &table.frames[0];
+        assert!((f0.hitboxes[0].aabb.min.x - 10.0).abs() < 1e-3);
+        assert!((f0.hitboxes[0].aabb.max.x - 50.0).abs() < 1e-3);
+        assert!((f0.points[0].position.x - 60.0).abs() < 1e-3);
+        assert!((f0.points[0].position.y - 0.0).abs() < 1e-3);
+
+        // Frame 4 (t=0.4s): rot=72 deg, scaleX=1.8 -> tip rotated & scaled in world space
+        let f4 = &table.frames[4];
+        let rad = 72.0f32.to_radians();
+        let exp_x = 10.0 + (50.0 * 1.8) * rad.cos();
+        let exp_y = (50.0 * 1.8) * rad.sin();
+        assert!((f4.points[0].position.x - exp_x).abs() < 1e-2);
+        assert!((f4.points[0].position.y - exp_y).abs() < 1e-2);
+        assert!((f4.points[0].rotation - 72.0).abs() < 1e-2);
+
+        let jv = export_hitboxes_json(&[table]);
+        assert_eq!(jv.get("clips").and_then(|v| v.as_array()).map(<[_]>::len), Some(1));
     }
 }

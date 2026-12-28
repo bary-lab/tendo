@@ -506,3 +506,16 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **962 KB** (`985,584 B`, `<= 975 KB`, 0 KB growth!), `release` (full): **1,126 KB** (`1,153,472 B`, `<= 1.18 MB`, `-16 B` vs `v4.5.11`!).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **123/123 full tests** (97 unit + 17 E2E integration + 9 stress/fuzz) & **97/97 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.13 — Cross-Skeleton Animation Retargeting (`tendo retarget`) & Frame-by-Frame Hitbox/Socket Exporter (`tendo hitboxes`) (100+ Lite Tests Milestone!)
+- **Cross-Skeleton Proportional Animation Retargeting (`retarget_animation` + `tendo retarget`) (`src/animation.rs`, `src/main.rs`)**:
+  - Implemented `retarget_animation(src_rig, dst_rig, clip_name, bone_remap, scale_translations) -> Result<(RigAsset, RetargetReport), String>`: transfers bone rotate/translate/scale/shear, slot color/two-color/attachment, blendshape, IK/Path/Physics constraint timelines, and events (with automatic `EventData` definition sync) across mismatched proportions and extra accessory bones via exact-name matching + explicit `src=dst` remaps.
+  - When `scale_translations = true`, scales local translations by matched parent-bone length ratio (falling back to overall matched skeleton length/offset ratio), preserving rotation invariance while adapting 2× tall/short stride lengths cleanly without foot sliding.
+  - Wired CLI `tendo retarget <src.tendo|json|skel> --onto <dst.tendo|json|skel> [--clip <name>] [--map <a=b,c=d>] [--scale-translations] --out <out.json|skel> [--json]`.
+- **Action/Fighting Game Frame-by-Frame Hitbox & Socket Point Table (`extract_frame_hitboxes` / `export_hitboxes_json` / `tendo hitboxes`) (`src/animation.rs`, `src/wasm_api.rs`, `src/main.rs`)**:
+  - Implemented `FrameHitboxSample`, `ClipHitboxTable`, `extract_frame_hitboxes`, `export_hitboxes_json`, and shared `world_hitbox_to_json` / `world_point_to_json` (deduplicated with `WasmSession`), evaluating baked constraint-solved poses frame-by-frame to emit exact world-space `BoundingBox` polygons, tight AABBs, and `Point` socket `(x, y, rotation)` tables.
+  - Wired CLI `tendo hitboxes <in.tendo|json|skel> [--clip <name>] [--fps 30] [--out hitboxes.json]`.
+- **Verified Footprint & Tests (100+ Lite Tests & 127+ Full Tests Milestone)**:
+  - `release-lite`: **979 KB** (`1,002,160 B`, `<= 985 KB`), `release` (full): **1,143 KB** (`1,170,048 B`, `<= 1.18 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **127/127 full tests** (100 unit + 18 E2E integration + 9 stress/fuzz) & **100/100 lite tests** (92 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
