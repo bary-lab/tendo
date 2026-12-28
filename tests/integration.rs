@@ -1329,3 +1329,157 @@ anim slash duration=0.5 loop=false
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_skin_bake_multi_skin_render_and_texturepacker_aseprite_sheets_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::atlas::pack_atlas;
+    use tendo::constraints::ConstraintRig;
+    use tendo::image::{LayerImage, RgbaImage};
+    use tendo::json::parse_json;
+    use tendo::math::Color;
+    use tendo::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, Skin, SlotData};
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_v4510_e2e");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Build an RPG hero with base body + 3 named equipment skins (red_helm, gold_sword, blue_sword)
+    let mk_img = |col: [u8; 4]| {
+        let mut im = RgbaImage::new(24, 24);
+        im.fill(col);
+        im
+    };
+    let layers = vec![
+        LayerImage { name: "body".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: mk_img([90, 90, 90, 255]) },
+        LayerImage { name: "red_helm".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: mk_img([235, 45, 45, 255]) },
+        LayerImage { name: "blue_sword".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: mk_img([40, 120, 245, 255]) },
+        LayerImage { name: "gold_sword".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: mk_img([245, 210, 40, 255]) },
+    ];
+    let atlas = pack_atlas("rpg.png", &layers, 2, false, false).unwrap();
+    atlas.save(&dir, "rpg.atlas").unwrap();
+
+    let mut skel = SkeletonData::new("rpg");
+    skel.width = 64.0;
+    skel.height = 64.0;
+    let root = skel.add_bone(BoneData::new("root", None).with_length(16.0));
+    skel.add_slot(SlotData::new("body", root));
+    skel.add_slot(SlotData::new("helm", root));
+    skel.add_slot(SlotData::new("weapon", root));
+    let mk_reg = |name: &str, region: &str, x: f32, y: f32| {
+        Attachment::Region(RegionAttachment {
+            name: name.into(),
+            region_name: region.into(),
+            x,
+            y,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 16.0,
+            height: 16.0,
+            color: Color::WHITE,
+        })
+    };
+    skel.default_skin.insert("body", mk_reg("body", "body", 0.0, 0.0));
+    let mut s_helm = Skin::new("helm_pack");
+    s_helm.insert("helm", mk_reg("helm", "red_helm", 0.0, 18.0));
+    s_helm.insert("weapon", mk_reg("weapon", "blue_sword", 18.0, 0.0));
+    skel.add_skin(s_helm);
+    let mut s_gold = Skin::new("gold_pack");
+    s_gold.insert("weapon", mk_reg("weapon", "gold_sword", 18.0, 0.0));
+    skel.add_skin(s_gold);
+    let mut s_extra = Skin::new("unused_pack");
+    s_extra.insert("helm", mk_reg("helm", "blue_sword", 0.0, 18.0));
+    skel.add_skin(s_extra);
+    skel.compute_bind_poses();
+
+    let mut clip = AnimationClip::new("idle", 0.4, true);
+    clip.add_rotate(root, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(0.4, 10.0, Curve::Linear)]);
+    let rig = RigAsset {
+        skeleton: skel,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![clip],
+    };
+    let in_json = dir.join("rpg.json");
+    fs::write(&in_json, tendo::spine_io::export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    // 1. CLI `tendo skin-bake --skins "helm_pack,gold_pack" --name paladin --prune --out baked.skel`
+    let baked_skel = dir.join("baked.skel");
+    let sb = Command::new(bin)
+        .args([
+            "skin-bake",
+            in_json.to_str().unwrap(),
+            "--skins",
+            "helm_pack,gold_pack",
+            "--name",
+            "paladin",
+            "--prune",
+            "--out",
+            baked_skel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run skin-bake");
+    assert!(sb.status.success(), "skin-bake failed: {}", String::from_utf8_lossy(&sb.stderr));
+    let rt = tendo::spine_skel::import_spine_skel(&fs::read(&baked_skel).unwrap(), "rpg_rt").unwrap();
+    assert_eq!(rt.skeleton.skins.len(), 1);
+    assert_eq!(rt.skeleton.skins[0].name, "paladin");
+    match rt.skeleton.get_attachment(Some("paladin"), "weapon", "weapon") {
+        Some(Attachment::Region(r)) => assert_eq!(r.region_name, "gold_sword"),
+        other => panic!("expected gold_sword override, got {other:?}"),
+    }
+
+    // 2. CLI `tendo render-spine --skin "helm_pack,gold_pack" --autocrop --sheet-format all`
+    let render_dir = dir.join("render_out");
+    let rs = Command::new(bin)
+        .args([
+            "render-spine",
+            in_json.to_str().unwrap(),
+            "--atlas",
+            dir.join("rpg.atlas").to_str().unwrap(),
+            "--out",
+            render_dir.to_str().unwrap(),
+            "--skin",
+            "helm_pack,gold_pack",
+            "--fps",
+            "20",
+            "--ssaa",
+            "1",
+            "--autocrop",
+            "--sheet-format",
+            "all",
+            "--formats",
+            "sheet",
+        ])
+        .output()
+        .expect("run render-spine --skin --sheet-format all");
+    assert!(rs.status.success(), "render-spine failed: {}", String::from_utf8_lossy(&rs.stderr));
+
+    let tp_text = fs::read_to_string(render_dir.join("rpg_idle_texturepacker.json")).unwrap();
+    let ase_text = fs::read_to_string(render_dir.join("rpg_idle_aseprite.json")).unwrap();
+    let tp_v = parse_json(&tp_text).expect("parse texturepacker");
+    let ase_v = parse_json(&ase_text).expect("parse aseprite");
+    assert!(tp_v.get("frames").and_then(|v| v.get("idle_0000.png")).is_some());
+    assert!(tp_v.get("animations").and_then(|v| v.get("idle")).is_some());
+    let ftags = ase_v.get("meta").and_then(|v| v.get("frameTags")).and_then(|v| v.as_array()).unwrap();
+    assert_eq!(ftags.len(), 1);
+    assert_eq!(ftags[0].get("name").and_then(|v| v.as_str()), Some("idle"));
+
+    // Confirm rendered spritesheet actually contains golden pixels from gold_sword AND red pixels from red_helm!
+    let sheet_img = RgbaImage::load_png(render_dir.join("rpg_idle_spritesheet.png")).unwrap();
+    let mut has_gold = false;
+    let mut has_red = false;
+    for px in sheet_img.data.chunks_exact(4) {
+        if px[3] > 200 && px[0] > 200 && px[1] > 170 && px[2] < 90 {
+            has_gold = true;
+        }
+        if px[3] > 200 && px[0] > 200 && px[1] < 90 && px[2] < 90 {
+            has_red = true;
+        }
+    }
+    assert!(has_gold && has_red, "multi-skin render must contain both red_helm and gold_sword pixels");
+
+    let _ = fs::remove_dir_all(&dir);
+}

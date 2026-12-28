@@ -468,3 +468,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **930 KB** (`952,416 B`, `<= 945 KB`), `release` (full): **1,110 KB** (`1,136,848 B`, `<= 1.16 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **114/114 full tests** (91 unit + 14 E2E integration + 9 stress/fuzz) & **91/91 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.10 — RPG Multi-Skin Composition (`tendo skin-bake`) & TexturePacker / Aseprite Standard Sprite Sheet Export
+- **RPG Multi-Skin Composition & Orphan Pruning (`src/skeleton.rs`, `src/spine_io.rs`, `src/animation.rs`, `src/main.rs`)**:
+  - Extended `Skin` with optional Spine 4.2 skin-required `bones` & `constraints` dependency lists (JSON roundtrip) and implemented `compose_skins(&RigAsset, skin_names, out_skin_name, prune_others) -> Result<RigAsset, String>` layering skins in strict order (later skins override earlier slots while merging non-conflicting slots & dependencies, safely preserving animated `SlotAttachmentTimeline` references and returning explicit `Err` on unknown skins).
+  - Wired CLI `tendo skin-bake <in.tendo|json|skel> --skins <A,B,...> [--name combined] [--prune] --out <out.json|skel>` plus comma-separated multi-skin rendering `--skin <A,B>` on `tendo build` and `tendo render-spine`.
+- **TexturePacker (PixiJS / Phaser 3 / Cocos) & Aseprite Standard JSON Sprite Sheets (`src/export.rs`, `src/main.rs`)**:
+  - Implemented `SheetAnimTag`, `generate_texturepacker_json`, `generate_aseprite_json`, and `export_engine_sprite_sheets` with exact `--autocrop` `spriteSourceSize`, `sourceSize`, anchor-preserving `pivot`, TexturePacker `animations` arrays, and Aseprite `meta.frameTags` (`from`, `to`, `direction: "forward"`, per-frame integer ms `duration`).
+  - Wired `--sheet-format texturepacker|aseprite|all` into `tendo build` and `tendo render-spine` with 100% backwards-compatible default behavior.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **946 KB** (`969,008 B`, `<= 955 KB`), `release` (full): **1,110 KB** (`1,136,912 B`, `<= 1.16 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **117/117 full tests** (93 unit + 15 E2E integration + 9 stress/fuzz) & **93/93 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

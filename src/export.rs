@@ -233,6 +233,312 @@ pub fn export_sprite_sheet_ex(
     Ok((sw, sh))
 }
 
+/// Descriptor of one animation's contiguous frame range inside a packed sprite sheet
+/// (used by TexturePacker `animations` and Aseprite `meta.frameTags`).
+#[derive(Debug, Clone)]
+pub struct SheetAnimTag {
+    pub name: String,
+    /// Inclusive start frame index (`0..total_frames`).
+    pub from: usize,
+    /// Inclusive end frame index (`from..total_frames`).
+    pub to: usize,
+    pub fps: f32,
+}
+
+/// Shared packed sprite-sheet layout passed to TexturePacker & Aseprite JSON serializers.
+struct SheetLayout<'a> {
+    image_filename: &'a str,
+    sheet_w: u32,
+    sheet_h: u32,
+    rects: &'a [(u32, u32, u32, u32)],
+    crop_x: u32,
+    crop_y: u32,
+    src_w: u32,
+    src_h: u32,
+    tags: &'a [SheetAnimTag],
+    default_fps: f32,
+}
+
+fn resolve_sheet_tags(total_frames: usize, tags: &[SheetAnimTag], default_fps: f32) -> Vec<SheetAnimTag> {
+    if !tags.is_empty() {
+        return tags.to_vec();
+    }
+    if total_frames == 0 {
+        return Vec::new();
+    }
+    vec![SheetAnimTag {
+        name: "anim".into(),
+        from: 0,
+        to: total_frames - 1,
+        fps: default_fps.max(1.0),
+    }]
+}
+
+fn frame_tag_and_local_index(tags: &[SheetAnimTag], frame_idx: usize) -> (&str, usize, f32) {
+    for t in tags {
+        if frame_idx >= t.from && frame_idx <= t.to {
+            return (&t.name, frame_idx - t.from, t.fps.max(1.0));
+        }
+    }
+    ("frame", frame_idx, 60.0)
+}
+
+/// Generate a standards-compliant **TexturePacker JSON-Hash** manifest (native PixiJS /
+/// Phaser 3 / Cocos Creator / Defold) with exact `spriteSourceSize`, `sourceSize`, `pivot`,
+/// and `animations` frame-name arrays.
+pub fn generate_texturepacker_json(
+    image_filename: &str,
+    sheet_w: u32,
+    sheet_h: u32,
+    rects: &[(u32, u32, u32, u32)],
+    crop: (u32, u32, u32, u32),
+    tags: &[SheetAnimTag],
+    default_fps: f32,
+) -> JsonValue {
+    let layout = SheetLayout {
+        image_filename,
+        sheet_w,
+        sheet_h,
+        rects,
+        crop_x: crop.0,
+        crop_y: crop.1,
+        src_w: crop.2,
+        src_h: crop.3,
+        tags,
+        default_fps,
+    };
+    build_texturepacker_value(&layout)
+}
+
+fn build_texturepacker_value(l: &SheetLayout<'_>) -> JsonValue {
+    let tags = resolve_sheet_tags(l.rects.len(), l.tags, l.default_fps);
+    let mut frames_obj: Vec<(String, JsonValue)> = Vec::with_capacity(l.rects.len());
+    let mut anim_lists: Vec<(String, Vec<JsonValue>)> = tags
+        .iter()
+        .map(|t| (t.name.clone(), Vec::with_capacity(t.to.saturating_sub(t.from) + 1)))
+        .collect();
+
+    for (idx, &(ox, oy, fw, fh)) in l.rects.iter().enumerate() {
+        let trimmed = fw < l.src_w || fh < l.src_h;
+        let pivot_x = (l.src_w as f32 * 0.5 - l.crop_x as f32) / fw.max(1) as f32;
+        let pivot_y = (l.src_h as f32 * 0.5 - l.crop_y as f32) / fh.max(1) as f32;
+        let (tname, local_i, _) = frame_tag_and_local_index(&tags, idx);
+        let key = format!("{tname}_{local_i:04}.png");
+
+        frames_obj.push((
+            key.clone(),
+            JsonValue::obj(vec![
+                (
+                    "frame",
+                    JsonValue::obj(vec![
+                        ("x", JsonValue::int(ox as i64)),
+                        ("y", JsonValue::int(oy as i64)),
+                        ("w", JsonValue::int(fw as i64)),
+                        ("h", JsonValue::int(fh as i64)),
+                    ]),
+                ),
+                ("rotated", JsonValue::Bool(false)),
+                ("trimmed", JsonValue::Bool(trimmed)),
+                (
+                    "spriteSourceSize",
+                    JsonValue::obj(vec![
+                        ("x", JsonValue::int(l.crop_x as i64)),
+                        ("y", JsonValue::int(l.crop_y as i64)),
+                        ("w", JsonValue::int(fw as i64)),
+                        ("h", JsonValue::int(fh as i64)),
+                    ]),
+                ),
+                (
+                    "sourceSize",
+                    JsonValue::obj(vec![
+                        ("w", JsonValue::int(l.src_w as i64)),
+                        ("h", JsonValue::int(l.src_h as i64)),
+                    ]),
+                ),
+                (
+                    "pivot",
+                    JsonValue::obj(vec![
+                        ("x", JsonValue::num(pivot_x)),
+                        ("y", JsonValue::num(pivot_y)),
+                    ]),
+                ),
+            ]),
+        ));
+        if let Some((_, list)) = anim_lists.iter_mut().find(|(n, _)| n == tname) {
+            list.push(JsonValue::String(key));
+        }
+    }
+
+    let anims_obj = JsonValue::Object(
+        anim_lists
+            .into_iter()
+            .map(|(n, arr)| (n, JsonValue::Array(arr)))
+            .collect(),
+    );
+    JsonValue::obj(vec![
+        ("frames", JsonValue::Object(frames_obj)),
+        ("animations", anims_obj),
+        (
+            "meta",
+            JsonValue::obj(vec![
+                ("app", JsonValue::String("https://github.com/bary-lab/tendo".into())),
+                ("version", JsonValue::String(env!("CARGO_PKG_VERSION").into())),
+                ("image", JsonValue::String(l.image_filename.into())),
+                ("format", JsonValue::String("RGBA8888".into())),
+                (
+                    "size",
+                    JsonValue::obj(vec![
+                        ("w", JsonValue::int(l.sheet_w as i64)),
+                        ("h", JsonValue::int(l.sheet_h as i64)),
+                    ]),
+                ),
+                ("scale", JsonValue::String("1".into())),
+            ]),
+        ),
+    ])
+}
+
+/// Generate a standards-compliant **Aseprite JSON** manifest (`frames` + `meta.frameTags`
+/// with exact integer millisecond `duration` and `"direction": "forward"`).
+pub fn generate_aseprite_json(
+    image_filename: &str,
+    sheet_w: u32,
+    sheet_h: u32,
+    rects: &[(u32, u32, u32, u32)],
+    crop: (u32, u32, u32, u32),
+    tags: &[SheetAnimTag],
+    default_fps: f32,
+) -> JsonValue {
+    let layout = SheetLayout {
+        image_filename,
+        sheet_w,
+        sheet_h,
+        rects,
+        crop_x: crop.0,
+        crop_y: crop.1,
+        src_w: crop.2,
+        src_h: crop.3,
+        tags,
+        default_fps,
+    };
+    build_aseprite_value(&layout)
+}
+
+fn build_aseprite_value(l: &SheetLayout<'_>) -> JsonValue {
+    let tags = resolve_sheet_tags(l.rects.len(), l.tags, l.default_fps);
+    let mut frames_obj: Vec<(String, JsonValue)> = Vec::with_capacity(l.rects.len());
+
+    for (idx, &(ox, oy, fw, fh)) in l.rects.iter().enumerate() {
+        let trimmed = fw < l.src_w || fh < l.src_h;
+        let (tname, local_i, tfps) = frame_tag_and_local_index(&tags, idx);
+        let dur_ms = ((1000.0 / tfps.max(1.0)).round() as i64).max(1);
+        let key = format!("{tname} {local_i}.aseprite");
+
+        frames_obj.push((
+            key,
+            JsonValue::obj(vec![
+                (
+                    "frame",
+                    JsonValue::obj(vec![
+                        ("x", JsonValue::int(ox as i64)),
+                        ("y", JsonValue::int(oy as i64)),
+                        ("w", JsonValue::int(fw as i64)),
+                        ("h", JsonValue::int(fh as i64)),
+                    ]),
+                ),
+                ("rotated", JsonValue::Bool(false)),
+                ("trimmed", JsonValue::Bool(trimmed)),
+                (
+                    "spriteSourceSize",
+                    JsonValue::obj(vec![
+                        ("x", JsonValue::int(l.crop_x as i64)),
+                        ("y", JsonValue::int(l.crop_y as i64)),
+                        ("w", JsonValue::int(fw as i64)),
+                        ("h", JsonValue::int(fh as i64)),
+                    ]),
+                ),
+                (
+                    "sourceSize",
+                    JsonValue::obj(vec![
+                        ("w", JsonValue::int(l.src_w as i64)),
+                        ("h", JsonValue::int(l.src_h as i64)),
+                    ]),
+                ),
+                ("duration", JsonValue::int(dur_ms)),
+            ]),
+        ));
+    }
+
+    let frame_tags: Vec<JsonValue> = tags
+        .iter()
+        .map(|t| {
+            JsonValue::obj(vec![
+                ("name", JsonValue::String(t.name.clone())),
+                ("from", JsonValue::int(t.from as i64)),
+                ("to", JsonValue::int(t.to as i64)),
+                ("direction", JsonValue::String("forward".into())),
+            ])
+        })
+        .collect();
+
+    JsonValue::obj(vec![
+        ("frames", JsonValue::Object(frames_obj)),
+        (
+            "meta",
+            JsonValue::obj(vec![
+                ("app", JsonValue::String("https://github.com/bary-lab/tendo".into())),
+                ("version", JsonValue::String(env!("CARGO_PKG_VERSION").into())),
+                ("image", JsonValue::String(l.image_filename.into())),
+                ("format", JsonValue::String("RGBA8888".into())),
+                (
+                    "size",
+                    JsonValue::obj(vec![
+                        ("w", JsonValue::int(l.sheet_w as i64)),
+                        ("h", JsonValue::int(l.sheet_h as i64)),
+                    ]),
+                ),
+                ("scale", JsonValue::String("1".into())),
+                ("frameTags", JsonValue::Array(frame_tags)),
+            ]),
+        ),
+    ])
+}
+
+/// Export a packed Sprite Sheet PNG plus optional TexturePacker and/or Aseprite JSON manifests.
+#[allow(clippy::too_many_arguments)]
+pub fn export_engine_sprite_sheets(
+    frames: &[RgbaImage],
+    cols: usize,
+    fps: f32,
+    autocrop: bool,
+    tags: &[SheetAnimTag],
+    out_png: impl AsRef<Path>,
+    out_texturepacker_json: Option<&Path>,
+    out_aseprite_json: Option<&Path>,
+) -> Result<(u32, u32), String> {
+    let (sheet, rects, crop_x, crop_y, src_w, src_h, _, _) =
+        pack_sprite_sheet_grid(frames, cols, autocrop)?;
+    let (sw, sh) = (sheet.width, sheet.height);
+    sheet.save_png(&out_png)?;
+    let img_name = out_png
+        .as_ref()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("spritesheet.png");
+    let crop = (crop_x, crop_y, src_w, src_h);
+    if let Some(tp_path) = out_texturepacker_json {
+        let j = generate_texturepacker_json(img_name, sw, sh, &rects, crop, tags, fps);
+        fs::write(tp_path, j.to_json_string(true))
+            .map_err(|e| format!("write texturepacker json: {e}"))?;
+    }
+    if let Some(as_path) = out_aseprite_json {
+        let j = generate_aseprite_json(img_name, sw, sh, &rects, crop, tags, fps);
+        fs::write(as_path, j.to_json_string(true))
+            .map_err(|e| format!("write aseprite json: {e}"))?;
+    }
+    Ok((sw, sh))
+}
+
 /// Generate a zero-plugin Godot 4 `SpriteFrames` (`.tres`, `format=3`) resource string
 /// referencing `image_filename` via `[sub_resource type="AtlasTexture"]` entries.
 /// Optional `margin = Some((crop_x, crop_y, w_loss, h_loss))` preserves exact original pivot
@@ -2399,6 +2705,77 @@ mod html_tests {
             generate_css_sprite_animation("grid.png", "grid-bot", 64, &rects_2row, 10.0, false);
         assert!(css2.contains("steps(1, end) 1 forwards"));
         assert!(css2.contains("background-position: -0px -32px"));
+    }
+
+    #[test]
+    fn texturepacker_and_aseprite_json_honor_autocrop_and_multi_anim_tags() {
+        // 4 frames (2 idle + 2 attack) on 64x64 canvas with content strictly inside (10..42, 8..48)
+        let mut frames = Vec::new();
+        for i in 0..4u8 {
+            let mut img = RgbaImage::new(64, 64);
+            for y in 8..48 {
+                for x in 10..42 {
+                    img.set_pixel(x, y, [50 + i * 40, 120, 220, 255]);
+                }
+            }
+            frames.push(img);
+        }
+        let tags = vec![
+            SheetAnimTag { name: "idle".into(), from: 0, to: 1, fps: 10.0 },
+            SheetAnimTag { name: "attack".into(), from: 2, to: 3, fps: 20.0 },
+        ];
+        let tmp = std::env::temp_dir().join("tendo_v4510_sheets");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let png = tmp.join("hero.png");
+        let tp_p = tmp.join("hero_tp.json");
+        let as_p = tmp.join("hero_aseprite.json");
+
+        let (sw, sh) = export_engine_sprite_sheets(
+            &frames,
+            4,
+            24.0,
+            true,
+            &tags,
+            &png,
+            Some(&tp_p),
+            Some(&as_p),
+        )
+        .expect("export sheets");
+        // Cropped width=32, height=40; 4 cols -> 128x40
+        assert_eq!((sw, sh), (128, 40));
+
+        // Verify TexturePacker JSON-Hash
+        let tp = crate::json::parse_json(&fs::read_to_string(&tp_p).unwrap()).unwrap();
+        let tp_f0 = tp.get("frames").and_then(|v| v.get("idle_0000.png")).expect("idle_0000.png");
+        assert_eq!(tp_f0.get("trimmed").and_then(|v| v.as_bool()), Some(true));
+        let sss = tp_f0.get("spriteSourceSize").unwrap();
+        assert_eq!(sss.get("x").and_then(|v| v.as_i64()), Some(10));
+        assert_eq!(sss.get("y").and_then(|v| v.as_i64()), Some(8));
+        assert_eq!(sss.get("w").and_then(|v| v.as_i64()), Some(32));
+        assert_eq!(sss.get("h").and_then(|v| v.as_i64()), Some(40));
+        let ss = tp_f0.get("sourceSize").unwrap();
+        assert_eq!(ss.get("w").and_then(|v| v.as_i64()), Some(64));
+        assert_eq!(ss.get("h").and_then(|v| v.as_i64()), Some(64));
+        let tp_anims = tp.get("animations").unwrap();
+        assert_eq!(tp_anims.get("idle").and_then(|v| v.as_array()).map(|a| a.len()), Some(2));
+        assert_eq!(tp_anims.get("attack").and_then(|v| v.as_array()).map(|a| a.len()), Some(2));
+
+        // Verify Aseprite JSON + contiguous frameTags + per-tag duration ms
+        let ase = crate::json::parse_json(&fs::read_to_string(&as_p).unwrap()).unwrap();
+        let a_idle0 = ase.get("frames").and_then(|v| v.get("idle 0.aseprite")).expect("idle 0");
+        let a_atk0 = ase.get("frames").and_then(|v| v.get("attack 0.aseprite")).expect("attack 0");
+        assert_eq!(a_idle0.get("duration").and_then(|v| v.as_i64()), Some(100)); // 10fps -> 100ms
+        assert_eq!(a_atk0.get("duration").and_then(|v| v.as_i64()), Some(50));   // 20fps -> 50ms
+        let ftags = ase.get("meta").and_then(|v| v.get("frameTags")).and_then(|v| v.as_array()).unwrap();
+        assert_eq!(ftags.len(), 2);
+        assert_eq!(ftags[0].get("from").and_then(|v| v.as_i64()), Some(0));
+        assert_eq!(ftags[0].get("to").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(ftags[1].get("from").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(ftags[1].get("to").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(ftags[1].get("direction").and_then(|v| v.as_str()), Some("forward"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

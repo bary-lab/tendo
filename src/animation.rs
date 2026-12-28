@@ -1716,6 +1716,119 @@ pub fn bake_transition_clip(
     Ok(out)
 }
 
+/// Compose multiple named skins in order (later skins override earlier skins on the same slot,
+/// while merging non-conflicting slots and skin-required `bones` / `constraints` dependency lists).
+///
+/// When `prune_others` is `true`, bakes the composed result as the single streamlined production
+/// skin and prunes all other unused named skins as well as orphaned/shadowed attachments.
+pub fn compose_skins(
+    rig: &RigAsset,
+    skin_names: &[&str],
+    out_skin_name: &str,
+    prune_others: bool,
+) -> Result<RigAsset, String> {
+    if skin_names.is_empty() {
+        return Err("compose_skins requires at least one skin name".into());
+    }
+    for &sname in skin_names {
+        if rig.skeleton.find_skin(sname).is_none() {
+            return Err(format!("unknown skin '{sname}'"));
+        }
+    }
+
+    let mut out = rig.clone();
+    let mut combined = crate::skeleton::Skin::new(out_skin_name);
+
+    // Track attachment names referenced by SlotAttachmentTimeline so pruning never breaks animated swaps
+    let mut anim_referenced: Vec<(String, String)> = Vec::new();
+    for clip in &rig.animations {
+        for tl in &clip.slot_attachment {
+            if let Some(sd) = rig.skeleton.slots.get(tl.slot_index) {
+                for kf in &tl.frames {
+                    if let Some(aname) = &kf.attachment {
+                        anim_referenced.push((sd.name.clone(), aname.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    for &sname in skin_names {
+        let Some(src_skin) = rig.skeleton.find_skin(sname) else {
+            return Err(format!("unknown skin '{sname}'"));
+        };
+        // Collect unique slots modified by this layer so later skins cleanly override same-slot attachments
+        let mut layer_slots: Vec<(&str, &str)> = Vec::new();
+        for ((slot_name, att_name), att) in &src_skin.attachments {
+            layer_slots.push((slot_name.as_str(), att_name.as_str()));
+            combined
+                .attachments
+                .insert((slot_name.clone(), att_name.clone()), att.clone());
+        }
+        // If this later layer replaced a slot with a differently named attachment and there is only
+        // one attachment for that slot in the later layer, drop shadowed non-animated attachments from earlier layers
+        for &(slot_name, att_name) in &layer_slots {
+            let same_slot_in_layer = src_skin
+                .attachments
+                .keys()
+                .filter(|(s, _)| s == slot_name)
+                .count();
+            if same_slot_in_layer == 1 {
+                combined.attachments.retain(|(s, a), _| {
+                    s != slot_name
+                        || a == att_name
+                        || anim_referenced.iter().any(|(rs, ra)| rs == s && ra == a)
+                });
+                if let Some(si) = out.skeleton.find_slot(slot_name) {
+                    // Only redirect default slot attachment if the slot didn't already match a placeholder in combined
+                    let cur_exists = out.skeleton.slots[si]
+                        .attachment
+                        .as_deref()
+                        .is_some_and(|cur| combined.get(slot_name, cur).is_some());
+                    if !cur_exists {
+                        out.skeleton.slots[si].attachment = Some(att_name.to_string());
+                    }
+                }
+            }
+        }
+        for b in &src_skin.bones {
+            if !combined.bones.iter().any(|x| x == b) {
+                combined.bones.push(b.clone());
+            }
+        }
+        for c in &src_skin.constraints {
+            if !combined.constraints.iter().any(|x| x == c) {
+                combined.constraints.push(c.clone());
+            }
+        }
+    }
+
+    if prune_others {
+        // Prune attachments belonging to non-existent slots inside combined
+        combined
+            .attachments
+            .retain(|(s, _), _| out.skeleton.find_slot(s).is_some());
+        out.skeleton.skins.clear();
+        if out_skin_name == "default" {
+            out.skeleton.default_skin = combined;
+        } else {
+            // Trim default_skin to remove orphaned slots and attachments shadowed by `combined`
+            out.skeleton.default_skin.attachments.retain(|(s, a), _| {
+                rig.skeleton.find_slot(s).is_some()
+                    && combined.get(s, a).is_none()
+                    && !combined.attachments.keys().any(|(cs, _)| {
+                        cs == s && !anim_referenced.iter().any(|(rs, ra)| rs == s && ra == a)
+                    })
+            });
+            out.skeleton.skins.push(combined);
+        }
+    } else {
+        out.skeleton.add_skin(combined);
+    }
+
+    Ok(out)
+}
+
 /// Complete animated rig asset bundling skeleton, constraints, physics definitions, and clips.
 #[derive(Debug, Clone)]
 pub struct RigAsset {
@@ -3167,5 +3280,88 @@ mod tests {
             "masked leg must stay on clip_a (-15°), got {}",
             p_mid.bones[leg].rotation
         );
+    }
+
+    #[test]
+    fn compose_skins_layers_in_order_merges_deps_prunes_and_rejects_missing() {
+        use crate::math::Color;
+        use crate::skeleton::{Attachment, RegionAttachment, Skin, SlotData};
+
+        let mut skel = SkeletonData::new("rpg_hero");
+        let root = skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("body", root));
+        skel.add_slot(SlotData::new("helmet", root));
+        skel.add_slot(SlotData::new("weapon", root));
+        skel.compute_bind_poses();
+
+        let mk_reg = |name: &str, region: &str| {
+            Attachment::Region(RegionAttachment {
+                name: name.into(),
+                region_name: region.into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 16.0,
+                height: 16.0,
+                color: Color::WHITE,
+            })
+        };
+        skel.default_skin.insert("body", mk_reg("body", "base_body"));
+        skel.default_skin.insert("orphan_slot", mk_reg("junk", "junk"));
+
+        let mut s_knight = Skin::new("knight_armor");
+        s_knight.insert("helmet", mk_reg("helmet", "steel_helm"));
+        s_knight.insert("weapon", mk_reg("weapon", "iron_sword"));
+        s_knight.bones.push("root".into());
+        s_knight.constraints.push("ik_arm".into());
+        skel.add_skin(s_knight);
+
+        let mut s_fire = Skin::new("fire_weapon");
+        s_fire.insert("weapon", mk_reg("weapon", "flame_blade"));
+        s_fire.bones.push("root".into()); // duplicate should dedup
+        s_fire.bones.push("blade_fx".into());
+        s_fire.constraints.push("phys_flame".into());
+        skel.add_skin(s_fire);
+
+        let mut s_unused = Skin::new("winter_cloak");
+        s_unused.insert("helmet", mk_reg("helmet", "fur_hood"));
+        skel.add_skin(s_unused);
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        // Missing skin must return Err cleanly (zero panic)
+        assert!(compose_skins(&rig, &["knight_armor", "nonexistent"], "bad", false).is_err());
+        assert!(compose_skins(&rig, &[], "bad", false).is_err());
+
+        // Compose knight_armor + fire_weapon with prune=true:
+        // - helmet comes from knight_armor (steel_helm)
+        // - weapon overridden by later skin fire_weapon (flame_blade)
+        // - body retained in default_skin (base_body), orphan_slot pruned!
+        // - winter_cloak pruned, only "paladin" remains in skins!
+        let baked = compose_skins(&rig, &["knight_armor", "fire_weapon"], "paladin", true)
+            .expect("compose_skins");
+        assert_eq!(baked.skeleton.skins.len(), 1);
+        assert_eq!(baked.skeleton.skins[0].name, "paladin");
+        assert_eq!(baked.skeleton.skins[0].bones, vec!["root", "blade_fx"]);
+        assert_eq!(baked.skeleton.skins[0].constraints, vec!["ik_arm", "phys_flame"]);
+        assert!(baked.skeleton.default_skin.get("orphan_slot", "junk").is_none());
+        assert!(baked.skeleton.default_skin.get("body", "base_body").is_none());
+        assert!(baked.skeleton.default_skin.get("body", "body").is_some());
+
+        match baked.skeleton.get_attachment(Some("paladin"), "helmet", "helmet") {
+            Some(Attachment::Region(r)) => assert_eq!(r.region_name, "steel_helm"),
+            other => panic!("expected steel_helm, got {other:?}"),
+        }
+        match baked.skeleton.get_attachment(Some("paladin"), "weapon", "weapon") {
+            Some(Attachment::Region(r)) => assert_eq!(r.region_name, "flame_blade"),
+            other => panic!("expected flame_blade override, got {other:?}"),
+        }
     }
 }

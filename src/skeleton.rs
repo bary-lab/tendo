@@ -517,11 +517,16 @@ impl Attachment {
     }
 }
 
-/// A named skin mapping `(slot_name, attachment_name) -> Attachment`.
+/// A named skin mapping `(slot_name, attachment_name) -> Attachment` plus optional
+/// Spine 4.2 skin-required bone & constraint dependency names.
 #[derive(Debug, Clone, Default)]
 pub struct Skin {
     pub name: String,
     pub attachments: HashMap<(String, String), Attachment>,
+    /// Optional Spine 4.2 skin-required bone names activated by this skin.
+    pub bones: Vec<String>,
+    /// Optional Spine 4.2 skin-required constraint names (IK/Transform/Path/Physics).
+    pub constraints: Vec<String>,
 }
 
 impl Skin {
@@ -529,6 +534,8 @@ impl Skin {
         Self {
             name: name.into(),
             attachments: HashMap::new(),
+            bones: Vec::new(),
+            constraints: Vec::new(),
         }
     }
 

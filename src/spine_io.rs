@@ -485,10 +485,27 @@ fn serialize_skin(skel: &SkeletonData, skin: &Skin) -> JsonValue {
             .map(|(slot, atts)| (slot, JsonValue::Object(atts)))
             .collect(),
     );
-    JsonValue::obj(vec![
-        ("name", JsonValue::String(skin.name.clone())),
-        ("attachments", skin_attachments),
-    ])
+    let mut obj = vec![("name", JsonValue::String(skin.name.clone()))];
+    if !skin.bones.is_empty() {
+        obj.push((
+            "bones",
+            JsonValue::Array(skin.bones.iter().cloned().map(JsonValue::String).collect()),
+        ));
+    }
+    if !skin.constraints.is_empty() {
+        obj.push((
+            "constraints",
+            JsonValue::Array(
+                skin.constraints
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        ));
+    }
+    obj.push(("attachments", skin_attachments));
+    JsonValue::obj(obj)
 }
 
 fn serialize_mesh_attachment(m: &MeshAttachment) -> JsonValue {
@@ -1400,6 +1417,24 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                 .and_then(|v| v.as_str())
                 .unwrap_or("default");
             let mut parsed_skin = Skin::new(skin_name);
+            if let Some(arr) = skin.get("bones").and_then(|v| v.as_array()) {
+                for b in arr {
+                    if let Some(s) = b.as_str() {
+                        parsed_skin.bones.push(s.to_string());
+                    }
+                }
+            }
+            for key in ["constraints", "ik", "transform", "path", "physics"] {
+                if let Some(arr) = skin.get(key).and_then(|v| v.as_array()) {
+                    for c in arr {
+                        if let Some(s) = c.as_str()
+                            && !parsed_skin.constraints.iter().any(|x| x == s)
+                        {
+                            parsed_skin.constraints.push(s.to_string());
+                        }
+                    }
+                }
+            }
             let Some(atts_obj) = skin.get("attachments").and_then(|v| v.as_object()) else {
                 if skin_name != "default" {
                     skel.add_skin(parsed_skin);

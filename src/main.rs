@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tendo::animation::{
-    AnimationState, TrackEntry, bake_transition_clip, mirror_rig_x, optimize_rig,
+    AnimationState, TrackEntry, bake_transition_clip, compose_skins, mirror_rig_x, optimize_rig,
 };
 use tendo::atlas::unpack_atlas_file;
 use tendo::autorig::infer_auto_rig_from_path;
@@ -19,9 +19,9 @@ use tendo::export::export_video_ffmpeg;
 #[cfg(feature = "vector-synth")]
 use tendo::export::export_sprite_sheet;
 use tendo::export::{
-    build_html_inspector_bundle, export_css_sprite_animation, export_godot_spriteframes_tres,
-    export_html_preview_with_params, export_png_sequence, export_sprite_sheet_ex,
-    export_unity_sprite_meta,
+    SheetAnimTag, build_html_inspector_bundle, export_css_sprite_animation,
+    export_engine_sprite_sheets, export_godot_spriteframes_tres, export_html_preview_with_params,
+    export_png_sequence, export_sprite_sheet_ex, export_unity_sprite_meta,
 };
 use tendo::lipsync::{
     LipSyncConfig, generate_lipsync_clip, lipsync_to_json, lipsync_to_tendo_dsl,
@@ -41,18 +41,19 @@ fn print_help() {
         "tendo v{} — Pure-Rust AI-Native Headless 2D Skeletal Mesh & Animation Engine
 
 USAGE:
-  tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--onion-skin 0..3] [--autocrop] [--formats spine,skel,sheet,godot,unity,css,html,apng,gif,mp4,contact,wireframe] [--autofix]
+  tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>] [--skin <A,B>]
+                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--onion-skin 0..3] [--autocrop] [--sheet-format texturepacker|aseprite|all] [--formats spine,skel,sheet,godot,unity,css,html,apng,gif,mp4,contact,wireframe] [--autofix]
   tendo auto-rig     <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]
   tendo import-svg   <character.svg> --out <layers_dir> [--size 512] [--auto-rig] [--rig-out <rig.tendo>] [--fps 60]
   tendo lipsync      <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
-  tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
-                     [--onion-skin 0..3] [--autocrop] [--formats contact,wireframe,sheet,godot,unity,css,html,apng,gif,mp4] [--autofix]
+  tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--skin <A,B>] [--fps 60]
+                     [--onion-skin 0..3] [--autocrop] [--sheet-format texturepacker|aseprite|all] [--formats contact,wireframe,sheet,godot,unity,css,html,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
   tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
   tendo diff         <old.tendo|json|skel> <new.tendo|json|skel> [--json]
   tendo mirror       <in.tendo|json|skel> --out <out.json|skel> [--source <layers_or_psd>]
   tendo blend        <in.tendo|json|skel> --from <clipA> --to <clipB> [--duration 0.25] [--fps 30] [--mask-bone <bone>] --out <out.json|skel>
+  tendo skin-bake    <in.tendo|json|skel> --skins <A,B,...> [--name combined] [--prune] --out <out.json|skel>
   tendo optimize     <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--source <layers_or_psd>] [--json]
   tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]
   tendo psd-unpack   <in.psd> --out <dir>
@@ -94,6 +95,7 @@ fn run_build(args: &[String]) -> Result<(), String> {
         .unwrap_or(0)
         .min(3);
     let formats = flag_value(args, "--formats").unwrap_or("spine,sheet,contact,wireframe");
+    let sheet_fmt = flag_value(args, "--sheet-format");
     let autofix = has_flag(args, "--autofix");
     let autocrop = has_flag(args, "--autocrop");
 
@@ -104,6 +106,9 @@ fn run_build(args: &[String]) -> Result<(), String> {
         .ok_or("missing artwork source: set `source=...` in DSL or pass --source <dir|psd>")?;
     let layers = load_layers_from_source(Path::new(src_str))?;
     let (mut rig, atlas) = compile_dsl(&spec, &layers)?;
+    if let Some(skin_spec) = flag_value(args, "--skin") {
+        apply_skin_flag(&mut rig, skin_spec)?;
+    }
 
     if autofix {
         let rep = evaluate_and_autofix(&mut rig, &atlas, 16);
@@ -199,7 +204,7 @@ fn run_build(args: &[String]) -> Result<(), String> {
             }
         }
 
-        if want("sheet") || want("godot") || want("unity") || want("css") || want("html") || want("seq") || want("apng") || want("gif") || want("mp4") {
+        if want("sheet") || sheet_fmt.is_some() || want("godot") || want("unity") || want("css") || want("html") || want("seq") || want("apng") || want("gif") || want("mp4") {
             let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(4, 300);
             let mut st = AnimationState::default();
             st.set_track(TrackEntry::new(0, anim_idx));
@@ -212,16 +217,17 @@ fn run_build(args: &[String]) -> Result<(), String> {
                 motion_blur,
                 &cfg,
             );
-            if want("sheet") {
-                let spng = out_p.join(format!("{}_{}_spritesheet.png", rig.skeleton.name, clip.name));
-                let sjson = out_p.join(format!("{}_{}_spritesheet.json", rig.skeleton.name, clip.name));
-                let (sw, sh) =
-                    export_sprite_sheet_ex(&frames, 8, fps as f32, autocrop, &spng, &sjson)?;
-                println!(
-                    "  exported Sprite Sheet -> {} ({sw}x{sh}{})",
-                    spng.display(),
-                    if autocrop { ", autocrop" } else { "" }
-                );
+            if want("sheet") || sheet_fmt.is_some() {
+                export_cli_sheet_formats(
+                    &frames,
+                    fps as f32,
+                    autocrop,
+                    &clip.name,
+                    &format!("{}_{}", rig.skeleton.name, clip.name),
+                    out_p,
+                    sheet_fmt,
+                    want("sheet"),
+                )?;
             }
             if want("godot") {
                 let gpng = out_p.join(format!("{}_{}_spritesheet.png", rig.skeleton.name, clip.name));
@@ -350,6 +356,7 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         .unwrap_or(0)
         .min(3);
     let formats = flag_value(args, "--formats").unwrap_or("contact,wireframe");
+    let sheet_fmt = flag_value(args, "--sheet-format");
     let autofix = has_flag(args, "--autofix");
     let autocrop = has_flag(args, "--autocrop");
 
@@ -365,6 +372,9 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
             std::fs::read_to_string(json_path).map_err(|e| format!("read {json_path}: {e}"))?;
         tendo::spine_io::import_spine_json(&json_text, stem)?
     };
+    if let Some(skin_spec) = flag_value(args, "--skin") {
+        apply_skin_flag(&mut rig, skin_spec)?;
+    }
     let atlas = tendo::atlas::TextureAtlas::load_spine_atlas(atlas_path)?;
 
     if autofix {
@@ -438,7 +448,7 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if want("sheet") || want("godot") || want("unity") || want("css") || want("html") || want("apng") || want("gif") || want("mp4") {
+    if want("sheet") || sheet_fmt.is_some() || want("godot") || want("unity") || want("css") || want("html") || want("apng") || want("gif") || want("mp4") {
         let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(8, 240);
         let mut st = AnimationState::default();
         st.set_track(TrackEntry::new(0, anim_idx));
@@ -452,14 +462,16 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
             None,
             None,
         );
-        if want("sheet") {
-            export_sprite_sheet_ex(
+        if want("sheet") || sheet_fmt.is_some() {
+            export_cli_sheet_formats(
                 &frames,
-                8,
                 fps as f32,
                 autocrop,
-                out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
-                out_p.join(format!("{stem}_{}_spritesheet.json", clip.name)),
+                &clip.name,
+                &format!("{stem}_{}", clip.name),
+                out_p,
+                sheet_fmt,
+                want("sheet"),
             )?;
         }
         if want("godot") {
@@ -832,6 +844,87 @@ fn run_blend(args: &[String]) -> Result<(), String> {
     }
     let sz = write_rig_output(&rig, out_path)?;
     println!("blend -> {out_path} ({out_name}, {sz} B)");
+    Ok(())
+}
+
+fn apply_skin_flag(rig: &mut tendo::animation::RigAsset, skin_spec: &str) -> Result<(), String> {
+    let mut names: Vec<&str> = skin_spec
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    if !names.contains(&"default") {
+        names.insert(0, "default");
+    }
+    *rig = compose_skins(rig, &names, "default", true)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_cli_sheet_formats(
+    frames: &[tendo::image::RgbaImage],
+    fps: f32,
+    autocrop: bool,
+    anim_name: &str,
+    prefix: &str,
+    out_p: &Path,
+    sheet_fmt: Option<&str>,
+    want_default_sheet: bool,
+) -> Result<(), String> {
+    let spng = out_p.join(format!("{prefix}_spritesheet.png"));
+    let sjson = out_p.join(format!("{prefix}_spritesheet.json"));
+    let fmt = sheet_fmt.unwrap_or("");
+    let want_tp = fmt.eq_ignore_ascii_case("texturepacker") || fmt.eq_ignore_ascii_case("all");
+    let want_ase = fmt.eq_ignore_ascii_case("aseprite") || fmt.eq_ignore_ascii_case("all");
+    if !fmt.is_empty() && !want_tp && !want_ase {
+        return Err(format!("unknown --sheet-format '{fmt}' (expected texturepacker|aseprite|all)"));
+    }
+    if want_default_sheet && (fmt.is_empty() || fmt.eq_ignore_ascii_case("all")) {
+        export_sprite_sheet_ex(frames, 8, fps, autocrop, &spng, &sjson)?;
+    }
+    if want_tp || want_ase {
+        let tag = SheetAnimTag {
+            name: anim_name.to_string(),
+            from: 0,
+            to: frames.len().saturating_sub(1),
+            fps,
+        };
+        let tp_path = out_p.join(format!("{prefix}_texturepacker.json"));
+        let as_path = out_p.join(format!("{prefix}_aseprite.json"));
+        export_engine_sprite_sheets(
+            frames,
+            8,
+            fps,
+            autocrop,
+            &[tag],
+            &spng,
+            want_tp.then_some(tp_path.as_path()),
+            want_ase.then_some(as_path.as_path()),
+        )?;
+    }
+    Ok(())
+}
+
+fn run_skin_bake(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo skin-bake <in> --skins \"skinA,skinB\" [--name combined] [--prune] --out <out>")?;
+    let skins_str = flag_value(args, "--skins").ok_or("missing --skins")?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out")?;
+    let out_name = flag_value(args, "--name").unwrap_or("combined");
+    let prune = has_flag(args, "--prune");
+    let names: Vec<&str> = skins_str
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (rig, _) = load_rig_for_inspection(input_path, args)?;
+    let baked = compose_skins(&rig, &names, out_name, prune)?;
+    let sz = write_rig_output(&baked, out_path)?;
+    println!("skin-bake -> {out_path} ({out_name}, {sz} B)");
     Ok(())
 }
 
@@ -1284,6 +1377,7 @@ fn main() -> ExitCode {
         "diff" => run_diff(&args[1..]),
         "mirror" => run_mirror(&args[1..]),
         "blend" => run_blend(&args[1..]),
+        "skin-bake" => run_skin_bake(&args[1..]),
         "optimize" => run_optimize(&args[1..]),
         "atlas-unpack" => run_atlas_unpack(&args[1..]),
         #[cfg(feature = "psd")]
