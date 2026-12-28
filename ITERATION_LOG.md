@@ -405,3 +405,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **865 KB** (`885,824 B`, `<= 880 KB`), `release` (full): **1,029 KB** (`1,053,728 B`, `<= 1.12 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **96/96 full tests** (78 unit + 9 E2E integration + 9 stress/fuzz) & **78/78 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.5 — Unity 2D `.png.meta` Auto-Slicer, Zero-JS CSS `@keyframes`, WASM Live Hitbox/Point Queries & 100+ Tests Milestone
+- **Zero-Plugin Unity 2D `.png.meta` Auto-Slicer (`--formats unity`) (`src/export.rs`, `src/main.rs`)**:
+  - Added `generate_unity_sprite_meta`, `export_unity_sprite_meta`, and `--formats unity` on `tendo build` & `tendo render-spine`, emitting standards-compliant Unity `TextureImporter` YAML (`spriteMode: 2`, `alignment: 9`, deterministic 32-hex GUIDs, exact bottom-left Y-up `rect` coordinates, and exact `--autocrop`-adjusted Y-up `pivot`).
+- **Pure CSS `@keyframes` Zero-JS Sprite Animation Export (`--formats css`) (`src/export.rs`, `src/main.rs`)**:
+  - Added `generate_css_sprite_animation`, `export_css_sprite_animation`, and `--formats css`, emitting a dedicated `_strip.png` + `.css` (`steps(N)` for single-row strips, `steps(1, end)` per-frame coordinates for multi-row grids) + zero-JS `.html` snippet.
+- **WASM API Parity Upgrade (`src/wasm_api.rs`)**:
+  - Exposed `WasmSession::inspect_json()`, `WasmSession::world_hitboxes_json()`, and `WasmSession::world_points_json()` enabling live frame-accurate gameplay hitbox & VFX socket queries from browser WASM.
+- **Verified Footprint & Tests (100+ Test Milestone!)**:
+  - `release-lite`: **865 KB** (`885,856 B`, `<= 895 KB`), `release` (full): **1,045 KB** (`1,070,272 B`, `<= 1.14 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **100/100 full tests** (81 unit + 10 E2E integration + 9 stress/fuzz) & **81/81 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

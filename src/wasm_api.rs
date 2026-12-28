@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use crate::animation::{AnimationState, EventKeyframe, RigAsset, TrackEntry};
 use crate::atlas::TextureAtlas;
 use crate::constraints::ConstraintRig;
+use crate::eval::inspect_rig_with_atlas;
+use crate::json::JsonValue;
 use crate::math::Vec2;
 use crate::physics::PhysicsWorld;
 use crate::renderer::{RenderConfig, render_frame};
@@ -183,6 +185,63 @@ impl WasmSession {
     #[inline]
     pub fn height(&self) -> u32 {
         self.render_cfg.height
+    }
+
+    /// Return zero-render structural inspection telemetry JSON for the loaded rig & atlas.
+    pub fn inspect_json(&self) -> String {
+        inspect_rig_with_atlas(&self.rig, Some(&self.atlas))
+            .to_json()
+            .to_json_string(false)
+    }
+
+    /// Return live world-space evaluated `Attachment::BoundingBox` hitboxes/hurtboxes as JSON.
+    pub fn world_hitboxes_json(&self) -> String {
+        let items: Vec<JsonValue> = self
+            .rig
+            .skeleton
+            .compute_world_hitboxes(&self.pose)
+            .into_iter()
+            .map(|hb| {
+                let verts: Vec<JsonValue> = hb
+                    .vertices
+                    .into_iter()
+                    .map(|v| JsonValue::Array(vec![JsonValue::num(v.x), JsonValue::num(v.y)]))
+                    .collect();
+                let aabb = JsonValue::Array(vec![
+                    JsonValue::num(hb.aabb.min.x),
+                    JsonValue::num(hb.aabb.min.y),
+                    JsonValue::num(hb.aabb.max.x),
+                    JsonValue::num(hb.aabb.max.y),
+                ]);
+                JsonValue::obj(vec![
+                    ("slot", JsonValue::String(hb.slot_name)),
+                    ("attachment", JsonValue::String(hb.attachment_name)),
+                    ("aabb", aabb),
+                    ("vertices", JsonValue::Array(verts)),
+                ])
+            })
+            .collect();
+        JsonValue::Array(items).to_json_string(false)
+    }
+
+    /// Return live world-space evaluated `Attachment::Point` VFX/weapon sockets as JSON.
+    pub fn world_points_json(&self) -> String {
+        let items: Vec<JsonValue> = self
+            .rig
+            .skeleton
+            .compute_world_points(&self.pose)
+            .into_iter()
+            .map(|pt| {
+                JsonValue::obj(vec![
+                    ("slot", JsonValue::String(pt.slot_name)),
+                    ("attachment", JsonValue::String(pt.attachment_name)),
+                    ("x", JsonValue::num(pt.position.x)),
+                    ("y", JsonValue::num(pt.position.y)),
+                    ("rotation", JsonValue::num(pt.rotation)),
+                ])
+            })
+            .collect();
+        JsonValue::Array(items).to_json_string(false)
     }
 }
 
@@ -373,5 +432,71 @@ mod tests {
         session.step(1.0 / 60.0);
         let fb1 = session.render_rgba_frame();
         assert_ne!(fb0.as_slice(), fb1);
+    }
+
+    #[test]
+    fn wasm_session_queries_inspect_live_hitboxes_and_socket_points_json() {
+        use crate::animation::{AnimationClip, Curve, Vec2Keyframe};
+        use crate::json::parse_json;
+        use crate::skeleton::{BoundingBoxAttachment, PointAttachment};
+
+        let mut skel = SkeletonData::new("wasm_combat");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let arm = skel.add_bone(BoneData::new("arm", Some(root)).with_pos(10.0, 0.0));
+        skel.add_slot(SlotData::new("hurtbox", arm));
+        skel.add_slot(SlotData::new("muzzle", arm));
+        skel.default_skin.insert(
+            "hurtbox",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "hurtbox".into(),
+                vertices: vec![
+                    Vec2::new(-5.0, -5.0),
+                    Vec2::new(5.0, -5.0),
+                    Vec2::new(5.0, 5.0),
+                    Vec2::new(-5.0, 5.0),
+                ],
+                weights: Vec::new(),
+            }),
+        );
+        skel.default_skin.insert(
+            "muzzle",
+            Attachment::Point(PointAttachment::new("muzzle", 12.0, 0.0, 25.0)),
+        );
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("thrust", 1.0, false);
+        clip.add_translate(
+            arm,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear),
+                Vec2Keyframe::new(0.5, 20.0, 0.0, Curve::Linear),
+            ],
+        );
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+        let mut session = WasmSession::from_rig(rig, TextureAtlas::empty("empty.png"), 64, 64);
+
+        let insp = parse_json(&session.inspect_json()).expect("parse inspect_json");
+        assert_eq!(insp.get("bones").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(insp.get("hitboxes").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(insp.get("points").and_then(|v| v.as_i64()), Some(1));
+
+        session.step(0.5);
+        let hbs = parse_json(&session.world_hitboxes_json()).expect("parse hitboxes json");
+        let hb0 = &hbs.as_array().expect("hb array")[0];
+        let aabb = hb0.get("aabb").and_then(|v| v.as_array()).expect("aabb");
+        // arm setup x=10 + translate 20 = 30 -> hitbox x in [25, 35]
+        assert!((aabb[0].as_f64().unwrap() - 25.0).abs() < 1e-3);
+        assert!((aabb[2].as_f64().unwrap() - 35.0).abs() < 1e-3);
+
+        let pts = parse_json(&session.world_points_json()).expect("parse points json");
+        let pt0 = &pts.as_array().expect("pt array")[0];
+        // arm x=30 + point local x=12 -> world x=42, rotation=25
+        assert!((pt0.get("x").and_then(|v| v.as_f64()).unwrap() - 42.0).abs() < 1e-3);
+        assert!((pt0.get("rotation").and_then(|v| v.as_f64()).unwrap() - 25.0).abs() < 1e-3);
     }
 }

@@ -747,3 +747,71 @@ fn cli_diff_and_godot_spriteframes_tres_export_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_unity_meta_and_css_keyframes_export_end_to_end() {
+    use std::process::Command;
+
+    let dir = temp_test_dir("unity_css_e2e");
+    let layers_dir = dir.join("layers");
+    fs::create_dir_all(&layers_dir).unwrap();
+    let mut img = RgbaImage::new(64, 64);
+    for y in 12..44 {
+        for x in 12..44 {
+            img.set_pixel(x, y, [240, 120, 60, 255]);
+        }
+    }
+    img.save_png(layers_dir.join("badge.png")).unwrap();
+    let dsl_path = dir.join("badge.tendo");
+    fs::write(
+        &dsl_path,
+        format!(
+            "rig mascot size=64x64 fps=24 source={}\nbone root at 0,0 len=12\nslot badge bone=root bind=root spacing=16\nanim bounce duration=0.5 loop=true\n  key root.translate 0.0=(0,0) 0.25=(0,4) 0.5=(0,0)\n",
+            portable_path(&layers_dir)
+        ),
+    )
+    .unwrap();
+
+    let out_dir = dir.join("dist");
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let out = Command::new(bin)
+        .args([
+            "build",
+            dsl_path.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--fps",
+            "12",
+            "--ssaa",
+            "1",
+            "--autocrop",
+            "--formats",
+            "unity,css",
+        ])
+        .output()
+        .expect("run tendo build --formats unity,css");
+    assert!(
+        out.status.success(),
+        "unity,css build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let meta_p = out_dir.join("mascot_bounce_spritesheet.png.meta");
+    let css_p = out_dir.join("mascot_bounce.css");
+    let html_p = out_dir.join("mascot_bounce_css.html");
+    assert!(meta_p.exists() && css_p.exists() && html_p.exists());
+
+    let meta = fs::read_to_string(&meta_p).unwrap();
+    assert!(meta.contains("spriteMode: 2") && meta.contains("alignment: 9"));
+    assert!(meta.contains("name: mascot_bounce_0000"));
+    assert!(meta.contains("pivot: {x:"));
+
+    let css = fs::read_to_string(&css_p).unwrap();
+    assert!(css.contains("@keyframes mascot-bounce-play"));
+    assert!(css.contains("mascot_bounce_strip.png"));
+    assert!(css.contains("steps(6) infinite"));
+    let html = fs::read_to_string(&html_p).unwrap();
+    assert!(html.contains("mascot_bounce.css") && !html.contains("<script"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

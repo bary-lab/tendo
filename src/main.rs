@@ -16,8 +16,9 @@ use tendo::export::export_video_ffmpeg;
 #[cfg(feature = "vector-synth")]
 use tendo::export::export_sprite_sheet;
 use tendo::export::{
-    build_html_inspector_bundle, export_godot_spriteframes_tres, export_html_preview_with_params,
-    export_png_sequence, export_sprite_sheet_ex,
+    build_html_inspector_bundle, export_css_sprite_animation, export_godot_spriteframes_tres,
+    export_html_preview_with_params, export_png_sequence, export_sprite_sheet_ex,
+    export_unity_sprite_meta,
 };
 use tendo::lipsync::{
     LipSyncConfig, generate_lipsync_clip, lipsync_to_json, lipsync_to_tendo_dsl,
@@ -38,12 +39,12 @@ fn print_help() {
 
 USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--autocrop] [--formats spine,skel,sheet,godot,html,apng,gif,mp4,contact,wireframe] [--autofix]
+                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--autocrop] [--formats spine,skel,sheet,godot,unity,css,html,apng,gif,mp4,contact,wireframe] [--autofix]
   tendo auto-rig     <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]
   tendo import-svg   <character.svg> --out <layers_dir> [--size 512] [--auto-rig] [--rig-out <rig.tendo>] [--fps 60]
   tendo lipsync      <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
   tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
-                     [--autocrop] [--formats contact,wireframe,sheet,godot,html,apng,gif,mp4] [--autofix]
+                     [--autocrop] [--formats contact,wireframe,sheet,godot,unity,css,html,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
   tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
   tendo diff         <old.tendo|json|skel> <new.tendo|json|skel> [--json]
@@ -180,7 +181,7 @@ fn run_build(args: &[String]) -> Result<(), String> {
             }
         }
 
-        if want("sheet") || want("godot") || want("html") || want("seq") || want("apng") || want("gif") || want("mp4") {
+        if want("sheet") || want("godot") || want("unity") || want("css") || want("html") || want("seq") || want("apng") || want("gif") || want("mp4") {
             let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(4, 300);
             let mut st = AnimationState::default();
             st.set_track(TrackEntry::new(0, anim_idx));
@@ -220,6 +221,39 @@ fn run_build(args: &[String]) -> Result<(), String> {
                 println!(
                     "  exported Godot 4 SpriteFrames -> {} ({sw}x{sh})",
                     gtres.display()
+                );
+            }
+            if want("unity") {
+                let upng = out_p.join(format!("{}_{}_spritesheet.png", rig.skeleton.name, clip.name));
+                let umeta = out_p.join(format!("{}_{}_spritesheet.png.meta", rig.skeleton.name, clip.name));
+                let base = format!("{}_{}", rig.skeleton.name, clip.name);
+                let (sw, sh) =
+                    export_unity_sprite_meta(&frames, 8, &base, autocrop, &upng, &umeta)?;
+                println!(
+                    "  exported Unity 2D .png.meta -> {} ({sw}x{sh})",
+                    umeta.display()
+                );
+            }
+            if want("css") {
+                let cpng = out_p.join(format!("{}_{}_strip.png", rig.skeleton.name, clip.name));
+                let ccss = out_p.join(format!("{}_{}.css", rig.skeleton.name, clip.name));
+                let chtm = out_p.join(format!("{}_{}_css.html", rig.skeleton.name, clip.name));
+                let cls = format!("{}-{}", rig.skeleton.name, clip.name);
+                let (sw, sh) = export_css_sprite_animation(
+                    &frames,
+                    frames.len(),
+                    fps as f32,
+                    clip.looped,
+                    &cls,
+                    autocrop,
+                    &cpng,
+                    &ccss,
+                    &chtm,
+                )?;
+                println!(
+                    "  exported CSS @keyframes -> {} + {} ({sw}x{sh})",
+                    ccss.display(),
+                    chtm.display()
                 );
             }
             if want("html") {
@@ -369,7 +403,7 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if want("sheet") || want("godot") || want("html") || want("apng") || want("gif") || want("mp4") {
+    if want("sheet") || want("godot") || want("unity") || want("css") || want("html") || want("apng") || want("gif") || want("mp4") {
         let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(8, 240);
         let mut st = AnimationState::default();
         st.set_track(TrackEntry::new(0, anim_idx));
@@ -403,6 +437,31 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
                 autocrop,
                 out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
                 out_p.join(format!("{stem}_{}_spriteframes.tres", clip.name)),
+            )?;
+        }
+        if want("unity") {
+            let base = format!("{stem}_{}", clip.name);
+            export_unity_sprite_meta(
+                &frames,
+                8,
+                &base,
+                autocrop,
+                out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
+                out_p.join(format!("{stem}_{}_spritesheet.png.meta", clip.name)),
+            )?;
+        }
+        if want("css") {
+            let cls = format!("{stem}-{}", clip.name);
+            export_css_sprite_animation(
+                &frames,
+                frames.len(),
+                fps as f32,
+                clip.looped,
+                &cls,
+                autocrop,
+                out_p.join(format!("{stem}_{}_strip.png", clip.name)),
+                out_p.join(format!("{stem}_{}.css", clip.name)),
+                out_p.join(format!("{stem}_{}_css.html", clip.name)),
             )?;
         }
         if want("html") {

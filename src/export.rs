@@ -325,6 +325,165 @@ pub fn export_godot_spriteframes_tres(
     Ok((sw, sh))
 }
 
+fn deterministic_guid(seed: &str) -> String {
+    let fnv = |init: u64, salt: u8| -> u64 {
+        let mut h = init ^ (salt as u64);
+        for &b in seed.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(1_099_511_628_211);
+        }
+        h
+    };
+    let hi = fnv(0xcbf2_9ce4_8422_2325, 0x31);
+    let lo = fnv(0x8422_2325_cbf2_9ce4, 0x7a);
+    format!("{hi:016x}{lo:016x}")
+}
+
+/// Generate a zero-plugin Unity 2D `TextureImporter` `.png.meta` YAML slicing every frame
+/// in Unity bottom-left Y-up coordinates (`spriteMode: 2`, `alignment: 9`, exact `pivot`).
+pub fn generate_unity_sprite_meta(
+    base_name: &str,
+    sheet_height: u32,
+    frame_rects: &[(u32, u32, u32, u32)],
+    pivot: (f32, f32),
+) -> String {
+    use std::fmt::Write as _;
+    let file_guid = deterministic_guid(&format!("unity_file:{base_name}"));
+    let mut s = String::with_capacity(frame_rects.len() * 240 + 320);
+    let _ = write!(
+        s,
+        "fileFormatVersion: 2\nguid: {file_guid}\nTextureImporter:\n  internalIDToNameTable: []\n  externalObjects: {{}}\n  serializedVersion: 12\n  textureType: 8\n  spriteMode: 2\n  spritePixelsToUnits: 100\n  alphaIsTransparency: 1\n  spriteSheet:\n    serializedVersion: 2\n    sprites:\n"
+    );
+    for (i, &(ox, oy, fw, fh)) in frame_rects.iter().enumerate() {
+        let uy = sheet_height.saturating_sub(oy.saturating_add(fh));
+        let sid = deterministic_guid(&format!("unity_sprite:{base_name}:{i}"));
+        let _ = write!(
+            s,
+            "    - serializedVersion: 2\n      name: {base_name}_{i:04}\n      rect:\n        serializedVersion: 2\n        x: {ox}\n        y: {uy}\n        width: {fw}\n        height: {fh}\n      alignment: 9\n      pivot: {{x: {:.6}, y: {:.6}}}\n      border: {{x: 0, y: 0, z: 0, w: 0}}\n      spriteID: {sid}\n",
+            pivot.0, pivot.1
+        );
+    }
+    s
+}
+
+/// Export a zero-plugin Unity 2D sprite sheet PNG + auto-sliced `.png.meta` YAML,
+/// honoring `--autocrop` with exact bottom-left Y-up rect & pivot coordinates.
+pub fn export_unity_sprite_meta(
+    frames: &[RgbaImage],
+    cols: usize,
+    base_name: &str,
+    autocrop: bool,
+    out_png: impl AsRef<Path>,
+    out_meta: impl AsRef<Path>,
+) -> Result<(u32, u32), String> {
+    let (sheet, rects, crop_x, crop_y, src_w, src_h, fw, fh) =
+        pack_sprite_sheet_grid(frames, cols, autocrop)?;
+    let (sw, sh) = (sheet.width, sheet.height);
+    let px = (src_w as f32 * 0.5 - crop_x as f32) / fw.max(1) as f32;
+    let py_top = (src_h as f32 * 0.5 - crop_y as f32) / fh.max(1) as f32;
+    let py_unity = 1.0 - py_top;
+
+    sheet.save_png(&out_png)?;
+    let yaml = generate_unity_sprite_meta(base_name, sh, &rects, (px, py_unity));
+    if let Some(parent) = out_meta.as_ref().parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create unity meta dir: {e}"))?;
+    }
+    fs::write(out_meta.as_ref(), yaml.as_bytes())
+        .map_err(|e| format!("write unity meta: {e}"))?;
+    Ok((sw, sh))
+}
+
+/// Generate a pure CSS `@keyframes` zero-JS sprite animation stylesheet and minimal drop-in HTML snippet.
+/// Uses `steps(N)` for single-row strips and exact `steps(1, end)` per-frame coordinates for multi-row grids.
+pub fn generate_css_sprite_animation(
+    image_filename: &str,
+    class_name: &str,
+    sheet_w: u32,
+    frame_rects: &[(u32, u32, u32, u32)],
+    fps: f32,
+    looped: bool,
+) -> (String, String) {
+    use std::fmt::Write as _;
+    let n = frame_rects.len().max(1);
+    let (fw, fh) = frame_rects.first().map_or((64, 64), |r| (r.2, r.3));
+    let dur = (n as f32 / fps.max(1.0)).max(0.05);
+    let iter_mode = if looped { "infinite" } else { "1 forwards" };
+    let safe_cls: String = class_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let cls = if safe_cls.is_empty() { "tendo-sprite".to_string() } else { safe_cls };
+    let safe_img = image_filename.replace('\\', "/").replace('"', "\\\"");
+    let single_row = frame_rects.iter().all(|r| r.1 == 0);
+
+    let mut css = String::with_capacity(n * 48 + 256);
+    if single_row {
+        let _ = write!(
+            css,
+            "@keyframes {cls}-play {{\n  from {{ background-position: 0px 0px; }}\n  to {{ background-position: -{sheet_w}px 0px; }}\n}}\n.{cls} {{\n  width: {fw}px;\n  height: {fh}px;\n  background-image: url(\"{safe_img}\");\n  background-repeat: no-repeat;\n  animation: {cls}-play {dur:.3}s steps({n}) {iter_mode};\n}}\n"
+        );
+    } else {
+        let _ = writeln!(css, "@keyframes {cls}-play {{");
+        for (i, &(x, y, _, _)) in frame_rects.iter().enumerate() {
+            let pct = (i as f32 / n as f32) * 100.0;
+            let _ = writeln!(css, "  {pct:.2}% {{ background-position: -{x}px -{y}px; }}");
+        }
+        if let Some(&(lx, ly, _, _)) = frame_rects.last() {
+            let _ = writeln!(css, "  100% {{ background-position: -{lx}px -{ly}px; }}");
+        }
+        let _ = write!(
+            css,
+            "}}\n.{cls} {{\n  width: {fw}px;\n  height: {fh}px;\n  background-image: url(\"{safe_img}\");\n  background-repeat: no-repeat;\n  animation: {cls}-play {dur:.3}s steps(1, end) {iter_mode};\n}}\n"
+        );
+    }
+
+    let html = format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{cls}</title>\n<link rel=\"stylesheet\" href=\"{cls}.css\">\n</head>\n<body style=\"background:#141822;display:grid;place-items:center;min-height:100vh;margin:0\">\n  <div class=\"{cls}\"></div>\n</body>\n</html>\n"
+    );
+    (css, html)
+}
+
+/// Export a pure CSS `@keyframes` zero-JS sprite bundle: sprite sheet PNG + `.css` + minimal `.html`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_css_sprite_animation(
+    frames: &[RgbaImage],
+    cols: usize,
+    fps: f32,
+    looped: bool,
+    class_name: &str,
+    autocrop: bool,
+    out_png: impl AsRef<Path>,
+    out_css: impl AsRef<Path>,
+    out_html: impl AsRef<Path>,
+) -> Result<(u32, u32), String> {
+    let (sheet, rects, _, _, _, _, _, _) = pack_sprite_sheet_grid(frames, cols, autocrop)?;
+    let (sw, sh) = (sheet.width, sheet.height);
+    sheet.save_png(&out_png)?;
+    let img_name = out_png
+        .as_ref()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("spritesheet.png");
+    let (css, mut html) =
+        generate_css_sprite_animation(img_name, class_name, sw, &rects, fps, looped);
+    if let Some(css_name) = out_css.as_ref().file_name().and_then(|s| s.to_str()) {
+        let default_href = format!("href=\"{class_name}.css\"");
+        let actual_href = format!("href=\"{css_name}\"");
+        html = html.replace(&default_href, &actual_href);
+    }
+    for (path, content) in [(out_css.as_ref(), css), (out_html.as_ref(), html)] {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| format!("create css export dir: {e}"))?;
+        }
+        fs::write(path, content.as_bytes()).map_err(|e| format!("write css export: {e}"))?;
+    }
+    Ok((sw, sh))
+}
+
 /// Encode arbitrary bytes into standard RFC 4648 Base64 (zero external dependencies).
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2086,6 +2245,63 @@ mod html_tests {
         assert!(tres.contains("\"loop\": true"));
         assert!(tres.contains("\"speed\": 24.00"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unity_sprite_meta_y_up_rects_and_autocrop_pivot_math() {
+        let mut f0 = RgbaImage::new(64, 64);
+        let mut f1 = RgbaImage::new(64, 64);
+        // Sprite sits in top-left quadrant: x in [0..32), y in [0..32)
+        for y in 0..32 {
+            for x in 0..32 {
+                f0.set_pixel(x, y, [240, 80, 50, 255]);
+                f1.set_pixel(x, y, [50, 180, 240, 255]);
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("tendo_unity_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let png_p = tmp.join("hero.png");
+        let meta_p = tmp.join("hero.png.meta");
+
+        // 1. With autocrop=true (1 col x 2 rows => 32x64 sheet; crop=(0,0,32,32))
+        // Original center (32, 32) is at right-bottom corner of cropped (0..32, 0..32) -> Unity pivot (1.0, 0.0)!
+        let (sw, sh) =
+            export_unity_sprite_meta(&[f0.clone(), f1.clone()], 1, "hero", true, &png_p, &meta_p)
+                .expect("unity autocrop");
+        assert_eq!((sw, sh), (32, 64));
+        let yaml = fs::read_to_string(&meta_p).expect("read meta");
+        assert!(yaml.contains("spriteMode: 2"));
+        assert!(yaml.contains("alignment: 9"));
+        // Frame 0 (top row oy=0, fh=32) -> Unity bottom-left y = 64 - 0 - 32 = 32
+        assert!(yaml.contains("name: hero_0000") && yaml.contains("y: 32"));
+        // Frame 1 (bottom row oy=32, fh=32) -> Unity bottom-left y = 64 - 32 - 32 = 0
+        assert!(yaml.contains("name: hero_0001") && yaml.contains("y: 0"));
+        assert!(yaml.contains("pivot: {x: 1.000000, y: 0.000000}"));
+
+        // 2. Without autocrop (pivot must be exact center 0.5, 0.5)
+        let (_, _) =
+            export_unity_sprite_meta(&[f0, f1], 2, "hero_raw", false, &png_p, &meta_p)
+                .expect("unity raw");
+        let yaml_raw = fs::read_to_string(&meta_p).expect("read raw meta");
+        assert!(yaml_raw.contains("pivot: {x: 0.500000, y: 0.500000}"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn css_keyframes_single_row_and_multi_row_syntax() {
+        let rects_1row = vec![(0, 0, 32, 32), (32, 0, 32, 32), (64, 0, 32, 32)];
+        let (css1, html1) =
+            generate_css_sprite_animation("badge.png", "hero-badge", 96, &rects_1row, 12.0, true);
+        assert!(css1.contains("@keyframes hero-badge-play"));
+        assert!(css1.contains("steps(3) infinite"));
+        assert!(css1.contains("background-position: -96px 0px"));
+        assert!(html1.contains("<div class=\"hero-badge\"></div>") && !html1.contains("<script"));
+
+        let rects_2row = vec![(0, 0, 32, 32), (32, 0, 32, 32), (0, 32, 32, 32)];
+        let (css2, _) =
+            generate_css_sprite_animation("grid.png", "grid-bot", 64, &rects_2row, 10.0, false);
+        assert!(css2.contains("steps(1, end) 1 forwards"));
+        assert!(css2.contains("background-position: -0px -32px"));
     }
 }
 
