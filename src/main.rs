@@ -5,11 +5,12 @@ use std::process::ExitCode;
 
 use tendo::animation::{
     AnimationState, ApplyParams, MixBlend, ProceduralAnimConfig, ProceduralAnimKind, PruneOptions,
-    TrackEntry, add_procedural_clip, bake_physics_to_keyframes, bake_transition_clip,
+    RenameSpec, TrackEntry, add_procedural_clip, bake_physics_to_keyframes, bake_transition_clip,
     compose_skins, concat_clips, count_clip_keyframes, event_cue_sheet_to_json,
     export_hitboxes_json, extract_event_cue_sheet, extract_frame_hitboxes, extract_pose_clip,
     filter_clips, format_event_cue_sheet_csv, heal_loop_seam, merge_clips, mirror_rig_x,
-    optimize_rig, prune_rig_assets, retarget_animation, retime_clip, scale_rig, slice_clip,
+    optimize_rig, prune_rig_assets, rename_rig_symbols, retarget_animation, retime_clip, scale_rig,
+    slice_clip,
 };
 use tendo::atlas::{scale_atlas, unpack_atlas_file};
 use tendo::autorig::infer_auto_rig_from_path;
@@ -26,10 +27,10 @@ use tendo::export::export_video_ffmpeg;
 #[cfg(feature = "vector-synth")]
 use tendo::export::export_sprite_sheet;
 use tendo::export::{
-    BindingLang, SheetAnimTag, build_html_inspector_bundle, export_css_sprite_animation,
-    export_engine_sprite_sheets, export_godot_spriteframes_tres, export_html_preview_with_params,
-    export_png_sequence, export_rig_svg, export_sprite_sheet_ex, export_unity_sprite_meta,
-    generate_bindings,
+    BindingLang, MasterSheetConfig, MasterSheetFormat, SheetAnimTag, build_html_inspector_bundle,
+    export_css_sprite_animation, export_engine_sprite_sheets, export_godot_spriteframes_tres,
+    export_html_preview_with_params, export_master_sprite_sheet, export_png_sequence,
+    export_rig_svg, export_sprite_sheet_ex, export_unity_sprite_meta, generate_bindings,
 };
 use tendo::lipsync::{
     LipSyncConfig, generate_lipsync_clip, lipsync_to_json, lipsync_to_tendo_dsl,
@@ -80,6 +81,8 @@ USAGE:
   tendo slice        <in.tendo|json|skel> --clip <name> --start <sec> --end <sec> --name <new_clip> [--only] --out <out.json|skel>
   tendo concat       <in.tendo|json|skel> --clips <a,b,c> [--crossfade 0.0] --name <combo> [--only] --out <out.json|skel>
   tendo pose         <in.tendo|json|skel> --clip <name> --time <sec> [--name <pose>] [--out <out.json|skel>] [--png <portrait.png> --autocrop]
+  tendo sheet        <in.tendo|json|skel> [--clips a,b,c] [--fps 24] [--size 256] [--autocrop] [--format all|aseprite|texturepacker|godot] --out <dir>
+  tendo rename       <in.tendo|json|skel> [--bones a=b] [--slots a=b] [--clips a=b] [--skins a=b] --out <out.json|skel>
   tendo budget       <file_or_dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]
   tendo codegen      <in.tendo|json|skel> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]
   tendo convert      <in.tendo|json|skel> --out <out.json|skel> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
@@ -1041,15 +1044,10 @@ fn run_retarget(args: &[String]) -> Result<(), String> {
     let clip_filter = flag_value(args, "--clip");
     let scale_trans = has_flag(args, "--scale-translations");
     let as_json = has_flag(args, "--json");
-    let mut bone_remap: Vec<(String, String)> = Vec::new();
-    if let Some(m) = flag_value(args, "--map") {
-        for pair in split_csv(m) {
-            let (s, d) = pair
-                .split_once('=')
-                .ok_or_else(|| format!("invalid --map entry '{pair}' (expected src=dst)"))?;
-            bone_remap.push((s.trim().to_string(), d.trim().to_string()));
-        }
-    }
+    let bone_remap = match flag_value(args, "--map") {
+        Some(m) => parse_kv_pairs(m, "--map")?,
+        None => Vec::new(),
+    };
 
     let (src_rig, _) = load_rig_for_inspection(src_path, args)?;
     let (mut dst_rig, _) = load_rig_for_inspection(dst_path, args)?;
@@ -1406,6 +1404,91 @@ fn run_pose(args: &[String]) -> Result<(), String> {
         upsert_clip(&mut rig, pose_clip, has_flag(args, "--only"));
         let sz = write_rig_output_ver(&rig, out_path, v38)?;
         println!("pose -> {out_path} ({pose_name}, {sz} B)");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn parse_kv_pairs(raw: &str, flag: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for pair in split_csv(raw) {
+        let (s, d) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("invalid {flag} entry '{pair}' (expected old=new)"))?;
+        out.push((s.trim().to_string(), d.trim().to_string()));
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn run_sheet(args: &[String]) -> Result<(), String> {
+    let input_path = req_input(args, "sheet")?;
+    let out_dir = flag_req(args, "--out")?;
+    let clips = flag_value(args, "--clips")
+        .map(|s| split_csv(s).into_iter().map(String::from).collect())
+        .unwrap_or_default();
+    let fps = flag_f32(args, "--fps", 24.0);
+    let size = flag_usize(args, "--size", 256) as u32;
+    let ssaa = flag_usize(args, "--ssaa", 1) as u32;
+    let cols = flag_usize(args, "--cols", 0);
+    let autocrop = has_flag(args, "--autocrop");
+    let format = MasterSheetFormat::parse(flag_value(args, "--format").unwrap_or("all"))?;
+    let as_json = has_flag(args, "--json");
+
+    let (rig, maybe_atlas) = load_rig_for_inspection(input_path, args)?;
+    let atlas = maybe_atlas.ok_or(
+        "tendo sheet requires a sibling or --atlas <file.atlas> texture atlas",
+    )?;
+    let cfg = MasterSheetConfig {
+        clips,
+        fps,
+        size,
+        ssaa,
+        cols,
+        autocrop,
+        format,
+    };
+    let rep = export_master_sprite_sheet(&rig, &atlas, &cfg, out_dir)?;
+    if as_json {
+        println!("{}", rep.to_json().to_json_string(true));
+    } else {
+        println!("sheet -> {out_dir} ({})", rep.format_human());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_rename(args: &[String]) -> Result<(), String> {
+    let input_path = req_input(args, "rename")?;
+    let out_path = flag_req(args, "--out")?;
+    let v38 = parse_spine_v38(args)?;
+    let as_json = has_flag(args, "--json");
+
+    let spec = RenameSpec {
+        bones: match flag_value(args, "--bones") {
+            Some(s) => parse_kv_pairs(s, "--bones")?,
+            None => Vec::new(),
+        },
+        slots: match flag_value(args, "--slots") {
+            Some(s) => parse_kv_pairs(s, "--slots")?,
+            None => Vec::new(),
+        },
+        clips: match flag_value(args, "--clips") {
+            Some(s) => parse_kv_pairs(s, "--clips")?,
+            None => Vec::new(),
+        },
+        skins: match flag_value(args, "--skins") {
+            Some(s) => parse_kv_pairs(s, "--skins")?,
+            None => Vec::new(),
+        },
+    };
+    let (rig, _) = load_rig_for_inspection(input_path, args)?;
+    let (renamed, rep) = rename_rig_symbols(&rig, &spec)?;
+    let sz = write_rig_output_ver(&renamed, out_path, v38)?;
+    if as_json {
+        println!("{}", rep.to_json().to_json_string(true));
+    } else {
+        println!("rename -> {out_path} ({}, {sz} B)", rep.format_human());
     }
     Ok(())
 }
@@ -2152,6 +2235,8 @@ fn main() -> ExitCode {
         "slice" => run_slice(&args[1..]),
         "concat" => run_concat(&args[1..]),
         "pose" => run_pose(&args[1..]),
+        "sheet" => run_sheet(&args[1..]),
+        "rename" => run_rename(&args[1..]),
         "budget" => run_budget(&args[1..]),
         "codegen" => run_codegen(&args[1..]),
         "convert" => run_convert(&args[1..]),

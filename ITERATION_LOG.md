@@ -645,3 +645,19 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release` (full): **`1,126 KB → 1,110 KB`** (`1,153,104 B → 1,136,192 B`, **`-16.5 KB` net reduction**, `<= 1.11 MB`!).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; sole external dependency remains `miniz_oxide`.
   - **173/173 full tests** (132 unit + 32 E2E integration + 9 stress/fuzz) & **132/132 lite tests** (124 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.24 — All-Clip Master Sprite Sheet Batcher (`tendo sheet`) & Safe Symbol Renamer (`tendo rename`)
+- **All-Clip Master Sprite Sheet Batcher (`export_master_sprite_sheet`, `generate_godot_spriteframes_tres_multi` + `tendo sheet`) (`src/export.rs`, `src/main.rs`)**:
+  - Bakes all (or selected `--clips a,b,c`) animations of a rig onto a **single shared `master_sheet.png`** with unified camera scale & union-alpha `--autocrop` (zero origin jitter across clips!), simultaneously emitting unified multi-animation manifests:
+    - **Aseprite JSON** (`master_sheet_aseprite.json` with contiguous non-overlapping `meta.frameTags` `[from..=to]` & per-frame ms durations);
+    - **TexturePacker JSON-Hash** (`master_sheet_texturepacker.json` with `animations` map ready for PixiJS / Phaser 3 / Cocos);
+    - **Godot 4 `SpriteFrames` `.tres`** (`master_sheet_godot.tres` packing ALL animations & loop flags into one drop-in `AnimatedSprite2D` resource sharing `AtlasTexture` sub-resources!).
+  - Wired CLI `tendo sheet <in.tendo|json|skel> [--clips a,b,c] [--fps 24] [--size 256] [--ssaa 1] [--autocrop] [--format all|aseprite|texturepacker|godot] --out <dir> [--json]`.
+- **Safe Rig Symbol Renamer & Refactorer (`RenameSpec`, `RenameReport`, `rename_rig_symbols` + `tendo rename`) (`src/animation.rs`, `src/spine_skel.rs`, `src/main.rs`)**:
+  - Atomically renames bones, slots, animation clips, and named skins while updating every internal reference (`Skin::bones`, `Skin::attachments`, `ClippingAttachment::end_slot`, `PathConstraintData::target_slot`, `WarpDeformer::targets`, `ParamRig` `BoneDelta`/`MeshFfdDelta`, `BlendShapeTimeline`, `DeformTimeline`), supporting simultaneous swaps (`a=b,b=a`) and rejecting missing sources, reserved `"default"` skin renames, or target collisions with zero panics and **`< 1e-5`** world-transform parity across all frames!
+  - Upgraded binary `.skel` writer/reader in `src/spine_skel.rs` to preserve named skin-required `bones` dependencies losslessly across binary roundtrips.
+  - Wired CLI `tendo rename <in.tendo|json|skel> [--bones "a=b,c=d"] [--slots "..."] [--clips "..."] [--skins "..."] [--spine-version 3.8|4.2] --out <out.json|skel> [--json]`.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **946 KB** (`968,480 B`, `<= 960 KB`), `release` (full): **1,126 KB** (`1,152,784 B`, `1.10 MB <= 1.13 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
+  - **179/179 full tests** (136 unit + 34 E2E integration + 9 stress/fuzz) & **136/136 lite tests** (128 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

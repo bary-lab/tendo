@@ -550,7 +550,15 @@ pub fn export_spine_skel(rig: &RigAsset) -> Vec<u8> {
     body.write_varint(skel.skins.len() as i32, true);
     for skin in &skel.skins {
         body.write_string(Some(&skin.name));
-        body.write_varint(0, true); // skin-required bones
+        let req_bones: Vec<usize> = skin
+            .bones
+            .iter()
+            .filter_map(|bn| skel.find_bone(bn))
+            .collect();
+        body.write_varint(req_bones.len() as i32, true); // skin-required bones
+        for bi in req_bones {
+            body.write_varint(bi as i32, true);
+        }
         body.write_varint(0, true); // skin-required ik
         body.write_varint(0, true); // skin-required transform
         body.write_varint(0, true); // skin-required path
@@ -1540,14 +1548,21 @@ fn import_spine_skel_inner(data: &[u8], name: String) -> Result<RigAsset, String
     let extra_skins = r.read_count(256, "extra skins")?;
     for _ in 0..extra_skins {
         let skin_name = r.read_string()?.unwrap_or_else(|| "skin".into());
-        // Skip optional skin-required bones/ik/transform/path/physics index lists
-        for _ in 0..5 {
+        let mut skin = Skin::new(skin_name);
+        let req_bone_cnt = r.read_count(4096, "skin required bones")?;
+        for _ in 0..req_bone_cnt {
+            let bi = r.read_varint(true)? as usize;
+            if let Some(b) = skel.bones.get(bi) {
+                skin.bones.push(b.name.clone());
+            }
+        }
+        // Skip optional skin-required ik/transform/path/physics index lists
+        for _ in 0..4 {
             let skip_cnt = r.read_count(4096, "skin required")?;
             for _ in 0..skip_cnt {
                 let _ = r.read_varint(true)?;
             }
         }
-        let mut skin = Skin::new(skin_name);
         read_skin_slots(&mut r, &skel, &mut skin, nonessential)?;
         skel.add_skin(skin);
     }

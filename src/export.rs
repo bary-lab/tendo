@@ -505,22 +505,18 @@ pub fn export_engine_sprite_sheets(
 }
 
 /// Generate a zero-plugin Godot 4 `SpriteFrames` (`.tres`, `format=3`) resource string
-/// referencing `image_filename` via `[sub_resource type="AtlasTexture"]` entries.
-/// Optional `margin = Some((crop_x, crop_y, w_loss, h_loss))` preserves exact original pivot
-/// alignment in Godot 4 `AnimatedSprite2D` when `--autocrop` trims transparent borders.
-pub fn generate_godot_spriteframes_tres(
+/// containing one or more animations referencing shared `[sub_resource type="AtlasTexture"]` entries.
+/// Each entry in `anims` is `(name, from_frame_inclusive, to_frame_inclusive, fps, looped)`.
+pub fn generate_godot_spriteframes_tres_multi(
     image_filename: &str,
-    anim_name: &str,
     frame_rects: &[(u32, u32, u32, u32)],
     margin: Option<(u32, u32, u32, u32)>,
-    fps: f32,
-    looped: bool,
+    anims: &[(&str, usize, usize, f32, bool)],
 ) -> String {
     use std::fmt::Write as _;
     let load_steps = frame_rects.len() + 2;
     let safe_img = image_filename.replace('\\', "/").replace('"', "\\\"");
-    let safe_anim = anim_name.replace('"', "\\\"");
-    let mut s = String::with_capacity(frame_rects.len() * 140 + 256);
+    let mut s = String::with_capacity(frame_rects.len() * 140 + anims.len() * 128 + 256);
 
     let _ = write!(
         s,
@@ -539,23 +535,314 @@ pub fn generate_godot_spriteframes_tres(
         s.push('\n');
     }
 
-    s.push_str("[resource]\nanimations = [{\n\"frames\": [");
-    for i in 0..frame_rects.len() {
-        if i > 0 {
+    s.push_str("[resource]\nanimations = [");
+    for (ai, &(anim_name, from, to, fps, looped)) in anims.iter().enumerate() {
+        if ai > 0 {
             s.push_str(", ");
+        }
+        let safe_anim = anim_name.replace('"', "\\\"");
+        s.push_str("{\n\"frames\": [");
+        let hi = if frame_rects.is_empty() {
+            0
+        } else {
+            to.min(frame_rects.len() - 1)
+        };
+        if !frame_rects.is_empty() && from <= hi {
+            for (k, fi) in (from..=hi).enumerate() {
+                if k > 0 {
+                    s.push_str(", ");
+                }
+                let _ = write!(
+                    s,
+                    "{{\n\"duration\": 1.0,\n\"texture\": SubResource(\"AtlasTexture_{fi:04}\")\n}}"
+                );
+            }
         }
         let _ = write!(
             s,
-            "{{\n\"duration\": 1.0,\n\"texture\": SubResource(\"AtlasTexture_{i:04}\")\n}}"
+            "],\n\"loop\": {},\n\"name\": &\"{safe_anim}\",\n\"speed\": {:.2}\n}}",
+            if looped { "true" } else { "false" },
+            fps.max(1.0)
         );
     }
-    let _ = writeln!(
-        s,
-        "],\n\"loop\": {},\n\"name\": &\"{safe_anim}\",\n\"speed\": {:.2}\n}}]",
-        if looped { "true" } else { "false" },
-        fps.max(1.0)
-    );
+    s.push_str("]\n");
     s
+}
+
+/// Generate a zero-plugin Godot 4 `SpriteFrames` (`.tres`, `format=3`) resource string
+/// referencing `image_filename` via `[sub_resource type="AtlasTexture"]` entries.
+/// Optional `margin = Some((crop_x, crop_y, w_loss, h_loss))` preserves exact original pivot
+/// alignment in Godot 4 `AnimatedSprite2D` when `--autocrop` trims transparent borders.
+pub fn generate_godot_spriteframes_tres(
+    image_filename: &str,
+    anim_name: &str,
+    frame_rects: &[(u32, u32, u32, u32)],
+    margin: Option<(u32, u32, u32, u32)>,
+    fps: f32,
+    looped: bool,
+) -> String {
+    let last = frame_rects.len().saturating_sub(1);
+    generate_godot_spriteframes_tres_multi(
+        image_filename,
+        frame_rects,
+        margin,
+        &[(anim_name, 0, last, fps, looped)],
+    )
+}
+
+/// Output manifest selector for [`export_master_sprite_sheet`] / `tendo sheet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MasterSheetFormat {
+    #[default]
+    All,
+    Aseprite,
+    TexturePacker,
+    Godot,
+}
+
+impl MasterSheetFormat {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        if s.eq_ignore_ascii_case("all") {
+            Ok(Self::All)
+        } else if s.eq_ignore_ascii_case("aseprite") {
+            Ok(Self::Aseprite)
+        } else if s.eq_ignore_ascii_case("texturepacker") || s.eq_ignore_ascii_case("tp") {
+            Ok(Self::TexturePacker)
+        } else if s.eq_ignore_ascii_case("godot") {
+            Ok(Self::Godot)
+        } else {
+            Err(format!(
+                "unknown --format '{s}' (expected all|aseprite|texturepacker|godot)"
+            ))
+        }
+    }
+}
+
+/// Configuration for batching multiple animations into one shared `master_sheet.png`.
+#[derive(Debug, Clone)]
+pub struct MasterSheetConfig {
+    /// Specific clip names to bake (empty = all animations in the rig).
+    pub clips: Vec<String>,
+    pub fps: f32,
+    pub size: u32,
+    pub ssaa: u32,
+    /// Grid columns (`0` chooses a balanced near-square column count).
+    pub cols: usize,
+    pub autocrop: bool,
+    pub format: MasterSheetFormat,
+}
+
+impl Default for MasterSheetConfig {
+    fn default() -> Self {
+        Self {
+            clips: Vec::new(),
+            fps: 24.0,
+            size: 256,
+            ssaa: 1,
+            cols: 0,
+            autocrop: false,
+            format: MasterSheetFormat::All,
+        }
+    }
+}
+
+/// Summary report emitted by [`export_master_sprite_sheet`] / `tendo sheet`.
+#[derive(Debug, Clone)]
+pub struct MasterSheetReport {
+    pub sheet_width: u32,
+    pub sheet_height: u32,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub total_frames: usize,
+    /// `(clip_name, from_frame_inclusive, to_frame_inclusive)` entries.
+    pub clips: Vec<(String, usize, usize)>,
+    pub files: Vec<String>,
+}
+
+impl MasterSheetReport {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("sheetWidth", JsonValue::int(self.sheet_width as i64)),
+            ("sheetHeight", JsonValue::int(self.sheet_height as i64)),
+            ("frameWidth", JsonValue::int(self.frame_width as i64)),
+            ("frameHeight", JsonValue::int(self.frame_height as i64)),
+            ("totalFrames", JsonValue::int(self.total_frames as i64)),
+            (
+                "clips",
+                JsonValue::Array(
+                    self.clips
+                        .iter()
+                        .map(|(name, from, to)| {
+                            JsonValue::obj(vec![
+                                ("name", JsonValue::String(name.clone())),
+                                ("from", JsonValue::int(*from as i64)),
+                                ("to", JsonValue::int(*to as i64)),
+                                ("frames", JsonValue::int((to - from + 1) as i64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "files",
+                JsonValue::Array(
+                    self.files
+                        .iter()
+                        .map(|f| JsonValue::String(f.clone()))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "{}x{} ({} frames @ {}x{}, {} clip(s), {} file(s))",
+            self.sheet_width,
+            self.sheet_height,
+            self.total_frames,
+            self.frame_width,
+            self.frame_height,
+            self.clips.len(),
+            self.files.len()
+        )
+    }
+}
+
+/// Bake multiple (or all) animations of `rig` into a single shared `master_sheet.png`
+/// with unified multi-animation Aseprite JSON, TexturePacker JSON-Hash, and/or Godot 4
+/// `SpriteFrames` `.tres` metadata.
+pub fn export_master_sprite_sheet(
+    rig: &RigAsset,
+    atlas: &TextureAtlas,
+    cfg: &MasterSheetConfig,
+    out_dir: impl AsRef<Path>,
+) -> Result<MasterSheetReport, String> {
+    use crate::animation::{AnimationState, TrackEntry};
+    use crate::renderer::render_sequence_parallel;
+
+    if rig.animations.is_empty() {
+        return Err("rig contains no animations to export into master sprite sheet".into());
+    }
+    let fps = cfg.fps.max(1.0);
+    let size = cfg.size.max(16);
+    let ssaa = cfg.ssaa.clamp(1, 4);
+
+    let clip_indices: Vec<usize> = if cfg.clips.is_empty() {
+        (0..rig.animations.len()).collect()
+    } else {
+        let mut out = Vec::with_capacity(cfg.clips.len());
+        for name in &cfg.clips {
+            let idx = rig
+                .find_animation(name)
+                .ok_or_else(|| format!("animation '{name}' not found"))?;
+            out.push(idx);
+        }
+        out
+    };
+
+    let render_cfg = RenderConfig {
+        width: size,
+        height: size,
+        ssaa,
+        camera_center: Vec2::ZERO,
+        zoom: size as f32 / rig.skeleton.width.max(rig.skeleton.height).max(64.0),
+        background: [0, 0, 0, 0],
+        ground_shadow: None,
+    };
+
+    let has_phys = !rig.physics_chains.is_empty() || !rig.constraints.physics.is_empty();
+    let mut all_frames: Vec<RgbaImage> = Vec::new();
+    let mut tags: Vec<SheetAnimTag> = Vec::with_capacity(clip_indices.len());
+    let mut looped_flags: Vec<bool> = Vec::with_capacity(clip_indices.len());
+
+    for ci in clip_indices {
+        let Some(clip) = rig.animations.get(ci) else {
+            continue;
+        };
+        let frame_count = ((clip.duration * fps).round() as usize).max(1);
+        let warmup = if clip.looped && has_phys { 2 } else { 0 };
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, ci));
+        let (poses, _) = rig.bake_sequence(&st, clip.duration, frame_count, warmup, false);
+        let rendered = render_sequence_parallel(
+            &rig.skeleton,
+            &poses,
+            atlas,
+            &render_cfg,
+            None,
+            None,
+            None,
+        );
+        let from = all_frames.len();
+        all_frames.extend(rendered);
+        let to = all_frames.len().saturating_sub(1);
+        tags.push(SheetAnimTag {
+            name: clip.name.clone(),
+            from,
+            to,
+            fps,
+        });
+        looped_flags.push(clip.looped);
+    }
+
+    let cols = if cfg.cols > 0 {
+        cfg.cols
+    } else {
+        (all_frames.len() as f32).sqrt().ceil().max(1.0) as usize
+    };
+    let (sheet, rects, crop_x, crop_y, src_w, src_h, fw, fh) =
+        pack_sprite_sheet_grid(&all_frames, cols, cfg.autocrop)?;
+    let (sw, sh) = (sheet.width, sheet.height);
+
+    let out_p = out_dir.as_ref();
+    fs::create_dir_all(out_p).map_err(|e| format!("mkdir {}: {e}", out_p.display()))?;
+    let png_name = "master_sheet.png";
+    let png_path = out_p.join(png_name);
+    sheet.save_png(&png_path)?;
+
+    let mut files = vec![png_name.to_string()];
+    let crop = (crop_x, crop_y, src_w, src_h);
+    let want_all = cfg.format == MasterSheetFormat::All;
+
+    if want_all || cfg.format == MasterSheetFormat::Aseprite {
+        let f = "master_sheet_aseprite.json";
+        let j = generate_aseprite_json(png_name, sw, sh, &rects, crop, &tags, fps);
+        write_file_bytes(&out_p.join(f), j.to_json_string(true).as_bytes())?;
+        files.push(f.to_string());
+    }
+    if want_all || cfg.format == MasterSheetFormat::TexturePacker {
+        let f = "master_sheet_texturepacker.json";
+        let j = generate_texturepacker_json(png_name, sw, sh, &rects, crop, &tags, fps);
+        write_file_bytes(&out_p.join(f), j.to_json_string(true).as_bytes())?;
+        files.push(f.to_string());
+    }
+    if want_all || cfg.format == MasterSheetFormat::Godot {
+        let f = "master_sheet_godot.tres";
+        let margin = if fw < src_w || fh < src_h {
+            Some((crop_x, crop_y, src_w - fw, src_h - fh))
+        } else {
+            None
+        };
+        let godot_anims: Vec<(&str, usize, usize, f32, bool)> = tags
+            .iter()
+            .zip(looped_flags.iter())
+            .map(|(t, &lp)| (t.name.as_str(), t.from, t.to, t.fps, lp))
+            .collect();
+        let tres = generate_godot_spriteframes_tres_multi(png_name, &rects, margin, &godot_anims);
+        write_file_bytes(&out_p.join(f), tres.as_bytes())?;
+        files.push(f.to_string());
+    }
+
+    Ok(MasterSheetReport {
+        sheet_width: sw,
+        sheet_height: sh,
+        frame_width: fw,
+        frame_height: fh,
+        total_frames: all_frames.len(),
+        clips: tags.into_iter().map(|t| (t.name, t.from, t.to)).collect(),
+        files,
+    })
 }
 
 fn write_file_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -3118,6 +3405,232 @@ mod html_tests {
         assert!(rs.contains("pub const _2ND_HIT: &str = \"2nd-hit\";"));
         assert!(rs.contains("pub const FOO_BAR: &str = \"foo-bar\";"));
         assert!(rs.contains("pub const FOO_BAR_2: &str = \"foo_bar\";"));
+    }
+
+    #[test]
+    fn export_master_sprite_sheet_packs_3_clips_with_contiguous_tags_and_unified_manifests() {
+        use crate::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+        use crate::atlas::pack_atlas;
+        use crate::constraints::ConstraintRig;
+        use crate::image::LayerImage;
+        use crate::json::parse_json;
+        use crate::math::Color;
+        use crate::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, SlotData};
+
+        let mut tex = RgbaImage::new(32, 32);
+        for y in 4..28 {
+            for x in 4..28 {
+                tex.set_pixel(x, y, [80, 220, 140, 255]);
+            }
+        }
+        let atlas = pack_atlas(
+            "m.png",
+            &[LayerImage {
+                name: "body".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: tex,
+            }],
+            2,
+            true,
+            true,
+        )
+        .unwrap();
+
+        let mut s = SkeletonData::new("multi");
+        s.width = 128.0;
+        s.height = 128.0;
+        let root = s.add_bone(BoneData::new("root", None));
+        let body = s.add_bone(BoneData::new("body", Some(root)).with_length(24.0));
+        s.add_slot(SlotData::new("body", body));
+        s.default_skin.insert(
+            "body",
+            Attachment::Region(RegionAttachment {
+                name: "body".into(),
+                region_name: "body".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 32.0,
+                height: 32.0,
+                color: Color::WHITE,
+            }),
+        );
+        s.compute_bind_poses();
+
+        let mk = |name: &str, dur: f32, looped: bool, ang: f32| {
+            let mut c = AnimationClip::new(name, dur, looped);
+            c.add_rotate(
+                body,
+                vec![
+                    ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+                    ScalarKeyframe::new(dur, ang, Curve::Linear),
+                ],
+            );
+            c
+        };
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![
+                mk("idle", 0.25, true, 15.0),
+                mk("walk", 0.5, true, 45.0),
+                mk("attack", 0.25, false, -90.0),
+            ],
+        };
+
+        let dir = std::env::temp_dir().join("tendo_unit_v4524_master_sheet");
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = MasterSheetConfig {
+            clips: Vec::new(),
+            fps: 12.0,
+            size: 96,
+            ssaa: 1,
+            cols: 4,
+            autocrop: true,
+            format: MasterSheetFormat::All,
+        };
+        let rep = export_master_sprite_sheet(&rig, &atlas, &cfg, &dir).unwrap();
+        // idle: 3f [0..=2], walk: 6f [3..=8], attack: 3f [9..=11] -> total 12 frames
+        assert_eq!(rep.total_frames, 12);
+        assert_eq!(
+            rep.clips,
+            vec![
+                ("idle".into(), 0, 2),
+                ("walk".into(), 3, 8),
+                ("attack".into(), 9, 11),
+            ]
+        );
+        assert!(rep.frame_width < 96 && rep.frame_height < 96);
+
+        // Verify Aseprite frameTags are contiguous and non-overlapping
+        let ase = parse_json(&fs::read_to_string(dir.join("master_sheet_aseprite.json")).unwrap()).unwrap();
+        let tags = ase.get("meta").unwrap().get("frameTags").unwrap().as_array().unwrap();
+        assert_eq!(tags.len(), 3);
+        assert_eq!(tags[0].get("from").unwrap().as_i64(), Some(0));
+        assert_eq!(tags[0].get("to").unwrap().as_i64(), Some(2));
+        assert_eq!(tags[1].get("from").unwrap().as_i64(), Some(3));
+        assert_eq!(tags[1].get("to").unwrap().as_i64(), Some(8));
+        assert_eq!(tags[2].get("from").unwrap().as_i64(), Some(9));
+        assert_eq!(tags[2].get("to").unwrap().as_i64(), Some(11));
+
+        // Verify TexturePacker animations dictionary maps all 3 clips
+        let tp = parse_json(&fs::read_to_string(dir.join("master_sheet_texturepacker.json")).unwrap()).unwrap();
+        let anims = tp.get("animations").unwrap();
+        assert_eq!(anims.get("idle").unwrap().as_array().unwrap().len(), 3);
+        assert_eq!(anims.get("walk").unwrap().as_array().unwrap().len(), 6);
+        assert_eq!(anims.get("attack").unwrap().as_array().unwrap().len(), 3);
+
+        // Verify single Godot 4 SpriteFrames .tres embeds all 3 animations + loop flags
+        let tres = fs::read_to_string(dir.join("master_sheet_godot.tres")).unwrap();
+        assert!(tres.contains("[gd_resource type=\"SpriteFrames\" load_steps=14 format=3]"));
+        assert!(tres.contains("\"name\": &\"idle\""));
+        assert!(tres.contains("\"name\": &\"walk\""));
+        assert!(tres.contains("\"name\": &\"attack\""));
+        assert!(tres.contains("\"loop\": true"));
+        assert!(tres.contains("\"loop\": false"));
+        assert!(tres.contains("AtlasTexture_0011"));
+
+        // Verify missing clip returns clean Err
+        let bad = MasterSheetConfig {
+            clips: vec!["nonexistent".into()],
+            ..cfg
+        };
+        assert!(export_master_sprite_sheet(&rig, &atlas, &bad, &dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn master_sheet_format_filter_and_clip_subset_emit_only_requested_outputs() {
+        use crate::animation::{AnimationClip, RigAsset};
+        use crate::atlas::pack_atlas;
+        use crate::constraints::ConstraintRig;
+        use crate::image::LayerImage;
+        use crate::math::Color;
+        use crate::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, SlotData};
+
+        assert_eq!(MasterSheetFormat::parse("all").unwrap(), MasterSheetFormat::All);
+        assert_eq!(MasterSheetFormat::parse("aseprite").unwrap(), MasterSheetFormat::Aseprite);
+        assert_eq!(MasterSheetFormat::parse("texturepacker").unwrap(), MasterSheetFormat::TexturePacker);
+        assert_eq!(MasterSheetFormat::parse("godot").unwrap(), MasterSheetFormat::Godot);
+        assert!(MasterSheetFormat::parse("unknown").is_err());
+
+        let mut tex = RgbaImage::new(24, 24);
+        for y in 4..20 {
+            for x in 4..20 {
+                tex.set_pixel(x, y, [250, 140, 60, 255]);
+            }
+        }
+        let atlas = pack_atlas(
+            "sub.png",
+            &[LayerImage {
+                name: "dot".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: tex,
+            }],
+            2,
+            true,
+            true,
+        )
+        .unwrap();
+        let mut s = SkeletonData::new("sub");
+        s.width = 64.0;
+        s.height = 64.0;
+        let r = s.add_bone(BoneData::new("root", None));
+        s.add_slot(SlotData::new("dot", r));
+        s.default_skin.insert(
+            "dot",
+            Attachment::Region(RegionAttachment {
+                name: "dot".into(),
+                region_name: "dot".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 20.0,
+                height: 20.0,
+                color: Color::WHITE,
+            }),
+        );
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![
+                AnimationClip::new("idle", 0.2, true),
+                AnimationClip::new("jump", 0.3, false),
+            ],
+        };
+
+        let dir = std::env::temp_dir().join("tendo_unit_v4524_subset_godot");
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = MasterSheetConfig {
+            clips: vec!["jump".into()],
+            fps: 10.0,
+            size: 64,
+            ssaa: 1,
+            cols: 0,
+            autocrop: false,
+            format: MasterSheetFormat::Godot,
+        };
+        let rep = export_master_sprite_sheet(&rig, &atlas, &cfg, &dir).unwrap();
+        assert_eq!(rep.total_frames, 3);
+        assert_eq!(rep.clips, vec![("jump".into(), 0, 2)]);
+        assert!(dir.join("master_sheet.png").exists());
+        assert!(dir.join("master_sheet_godot.tres").exists());
+        assert!(!dir.join("master_sheet_aseprite.json").exists());
+        assert!(!dir.join("master_sheet_texturepacker.json").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

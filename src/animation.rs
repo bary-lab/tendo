@@ -6180,6 +6180,235 @@ pub fn extract_pose_clip(
     Ok(out)
 }
 
+/// Specification of symbol renames across bones, slots, clips, and named skins (`(old, new)`).
+#[derive(Debug, Clone, Default)]
+pub struct RenameSpec {
+    pub bones: Vec<(String, String)>,
+    pub slots: Vec<(String, String)>,
+    pub clips: Vec<(String, String)>,
+    pub skins: Vec<(String, String)>,
+}
+
+/// Summary report returned by [`rename_rig_symbols`] / `tendo rename`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenameReport {
+    pub bones_renamed: usize,
+    pub slots_renamed: usize,
+    pub clips_renamed: usize,
+    pub skins_renamed: usize,
+}
+
+impl RenameReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        JsonValue::obj(vec![
+            ("bonesRenamed", JsonValue::int(self.bones_renamed as i64)),
+            ("slotsRenamed", JsonValue::int(self.slots_renamed as i64)),
+            ("clipsRenamed", JsonValue::int(self.clips_renamed as i64)),
+            ("skinsRenamed", JsonValue::int(self.skins_renamed as i64)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "renamed bones={} slots={} clips={} skins={}",
+            self.bones_renamed, self.slots_renamed, self.clips_renamed, self.skins_renamed
+        )
+    }
+}
+
+fn validate_rename_table(
+    kind: &str,
+    existing: &[&str],
+    pairs: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut active: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+    for (old, new_name) in pairs {
+        let old_t = old.trim();
+        let new_t = new_name.trim();
+        if old_t.is_empty() || new_t.is_empty() {
+            return Err(format!("empty symbol name in {kind} rename '{old}={new_name}'"));
+        }
+        if !existing.contains(&old_t) {
+            return Err(format!("{kind} '{old_t}' not found in rig"));
+        }
+        if active.iter().any(|(o, _)| o == old_t) {
+            return Err(format!("duplicate source {kind} '{old_t}' in rename spec"));
+        }
+        if old_t != new_t {
+            active.push((old_t.to_string(), new_t.to_string()));
+        }
+    }
+    // Verify resulting name table has zero collisions (supports simultaneous swaps like a=b,b=a!)
+    let mut final_names: Vec<&str> = Vec::with_capacity(existing.len());
+    for &cur in existing {
+        let mapped = active
+            .iter()
+            .find(|(o, _)| o == cur)
+            .map(|(_, n)| n.as_str())
+            .unwrap_or(cur);
+        if final_names.contains(&mapped) {
+            return Err(format!(
+                "rename conflict in {kind}: duplicate target name '{mapped}'"
+            ));
+        }
+        final_names.push(mapped);
+    }
+    Ok(active)
+}
+
+fn lookup_renamed<'a>(map: &'a [(String, String)], cur: &str) -> Option<&'a str> {
+    map.iter()
+        .find(|(o, _)| o == cur)
+        .map(|(_, n)| n.as_str())
+}
+
+fn apply_skin_renames(
+    skin: &mut crate::skeleton::Skin,
+    bone_map: &[(String, String)],
+    slot_map: &[(String, String)],
+) {
+    if !bone_map.is_empty() {
+        for b in &mut skin.bones {
+            if let Some(n) = lookup_renamed(bone_map, b) {
+                *b = n.to_string();
+            }
+        }
+    }
+    if !slot_map.is_empty() {
+        let old_atts = std::mem::take(&mut skin.attachments);
+        for ((slot, att_name), mut att) in old_atts {
+            let new_slot = lookup_renamed(slot_map, &slot)
+                .map(str::to_string)
+                .unwrap_or(slot);
+            if let crate::skeleton::Attachment::Clipping(ref mut clip) = att
+                && let Some(n) = lookup_renamed(slot_map, &clip.end_slot)
+            {
+                clip.end_slot = n.to_string();
+            }
+            skin.attachments.insert((new_slot, att_name), att);
+        }
+    }
+}
+
+/// Safely rename bones, slots, animation clips, and named skins across an entire `RigAsset`,
+/// updating every internal string reference (`Skin`, `Clipping`, `PathConstraint`, `WarpDeformer`,
+/// `ParamRig`, `BlendShapeTimeline`, `DeformTimeline`) while rejecting missing sources or target
+/// name collisions with a descriptive `Err` (zero panics, exact `< 1e-5` pose preservation).
+pub fn rename_rig_symbols(
+    rig: &RigAsset,
+    spec: &RenameSpec,
+) -> Result<(RigAsset, RenameReport), String> {
+    let existing_bones: Vec<&str> = rig.skeleton.bones.iter().map(|b| b.name.as_str()).collect();
+    let existing_slots: Vec<&str> = rig.skeleton.slots.iter().map(|s| s.name.as_str()).collect();
+    let existing_clips: Vec<&str> = rig.animations.iter().map(|a| a.name.as_str()).collect();
+    let existing_skins: Vec<&str> = rig.skeleton.skins.iter().map(|s| s.name.as_str()).collect();
+
+    for (old, new_name) in &spec.skins {
+        if old.trim() == "default" || new_name.trim() == "default" {
+            return Err("reserved skin 'default' cannot be renamed or targeted".into());
+        }
+    }
+
+    let bone_map = validate_rename_table("bone", &existing_bones, &spec.bones)?;
+    let slot_map = validate_rename_table("slot", &existing_slots, &spec.slots)?;
+    let clip_map = validate_rename_table("clip", &existing_clips, &spec.clips)?;
+    let skin_map = validate_rename_table("skin", &existing_skins, &spec.skins)?;
+
+    let mut out = rig.clone();
+
+    // 1. Bones + bone-name references
+    if !bone_map.is_empty() {
+        for b in &mut out.skeleton.bones {
+            if let Some(n) = lookup_renamed(&bone_map, &b.name) {
+                b.name = n.to_string();
+            }
+        }
+        for grid in &mut out.skeleton.param_rig.grids {
+            for cell in &mut grid.cells {
+                for bd in &mut cell.bone_deltas {
+                    if let Some(n) = lookup_renamed(&bone_map, &bd.bone_name) {
+                        bd.bone_name = n.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Slots + slot-name references
+    if !slot_map.is_empty() {
+        for s in &mut out.skeleton.slots {
+            if let Some(n) = lookup_renamed(&slot_map, &s.name) {
+                s.name = n.to_string();
+            }
+        }
+        for pc in &mut out.constraints.path {
+            if let Some(n) = lookup_renamed(&slot_map, &pc.target_slot) {
+                pc.target_slot = n.to_string();
+            }
+        }
+        for wd in &mut out.skeleton.warp_deformers {
+            for t in &mut wd.targets {
+                if let Some(n) = lookup_renamed(&slot_map, t) {
+                    *t = n.to_string();
+                }
+            }
+        }
+        for grid in &mut out.skeleton.param_rig.grids {
+            for cell in &mut grid.cells {
+                for fd in &mut cell.ffd_deltas {
+                    if let Some(n) = lookup_renamed(&slot_map, &fd.slot_name) {
+                        fd.slot_name = n.to_string();
+                    }
+                }
+            }
+        }
+        for clip in &mut out.animations {
+            for bs in &mut clip.blendshapes {
+                if let Some(n) = lookup_renamed(&slot_map, &bs.slot_name) {
+                    bs.slot_name = n.to_string();
+                }
+            }
+            for df in &mut clip.deforms {
+                if let Some(n) = lookup_renamed(&slot_map, &df.slot_name) {
+                    df.slot_name = n.to_string();
+                }
+            }
+        }
+    }
+
+    // 3. Skins (default + named)
+    apply_skin_renames(&mut out.skeleton.default_skin, &bone_map, &slot_map);
+    for sk in &mut out.skeleton.skins {
+        if let Some(n) = lookup_renamed(&skin_map, &sk.name) {
+            sk.name = n.to_string();
+        }
+        apply_skin_renames(sk, &bone_map, &slot_map);
+    }
+
+    // 4. Animation clip names
+    if !clip_map.is_empty() {
+        for clip in &mut out.animations {
+            if let Some(n) = lookup_renamed(&clip_map, &clip.name) {
+                clip.name = n.to_string();
+            }
+        }
+    }
+
+    Ok((
+        out,
+        RenameReport {
+            bones_renamed: bone_map.len(),
+            slots_renamed: slot_map.len(),
+            clips_renamed: clip_map.len(),
+            skins_renamed: skin_map.len(),
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8327,5 +8556,240 @@ mod tests {
         assert!(
             pa.bones[wing].world.transform_point(probe).distance(pb.bones[wing].world.transform_point(probe)) < 1e-4
         );
+    }
+
+    #[test]
+    fn rename_rig_symbols_updates_all_internal_refs_with_zero_pose_drift() {
+        use crate::constraints::{PathConstraintData, TransformConstraintData};
+        use crate::deformer::WarpDeformer;
+        use crate::math::Color;
+        use crate::param_rig::{BoneDelta, KeyformPose, MeshFfdDelta, ParamDef, ParamGrid2D};
+        use crate::skeleton::{
+            Attachment, ClippingAttachment, PathAttachment, RegionAttachment, Skin, SlotData,
+        };
+
+        let mut s = SkeletonData::new("legacy_char");
+        let root = s.add_bone(BoneData::new("root", None));
+        let arm_l = s.add_bone(BoneData::new("ArmL", Some(root)).with_pos(10.0, 20.0).with_length(30.0));
+        let arm_r = s.add_bone(BoneData::new("ArmR", Some(root)).with_pos(-10.0, 20.0).with_length(30.0));
+        let mut sl_arm = SlotData::new("SlotArmL", arm_l);
+        sl_arm.attachment = Some("arm_tex".into());
+        let mut sl_mask = SlotData::new("SlotMask", root);
+        sl_mask.attachment = Some("clip_mask".into());
+        let mut sl_path = SlotData::new("SlotPath", root);
+        sl_path.attachment = Some("ribbon_path".into());
+        s.add_slot(sl_arm);
+        s.add_slot(sl_mask);
+        s.add_slot(sl_path);
+
+        s.default_skin.insert(
+            "SlotArmL",
+            Attachment::Region(RegionAttachment {
+                name: "arm_tex".into(),
+                region_name: "arm_tex".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 24.0,
+                height: 24.0,
+                color: Color::WHITE,
+            }),
+        );
+        s.default_skin.insert(
+            "SlotMask",
+            Attachment::Clipping(ClippingAttachment {
+                name: "clip_mask".into(),
+                end_slot: "SlotArmL".into(),
+                vertices: vec![Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(0.0, 10.0)],
+                weights: Vec::new(),
+                blendshapes: Vec::new(),
+            }),
+        );
+        s.default_skin.insert(
+            "SlotPath",
+            Attachment::Path(PathAttachment {
+                name: "ribbon_path".into(),
+                closed: false,
+                constant_speed: true,
+                vertices: vec![
+                    Vec2::new(0.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0),
+                    Vec2::new(20.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(40.0, 0.0),
+                ],
+                lengths: vec![30.0],
+            }),
+        );
+        let mut alt = Skin::new("Skin_01");
+        alt.bones.push("ArmL".into());
+        alt.insert(
+            "SlotArmL",
+            Attachment::Region(RegionAttachment {
+                name: "arm_tex".into(),
+                region_name: "arm_tex_alt".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 24.0,
+                height: 24.0,
+                color: Color::WHITE,
+            }),
+        );
+        s.add_skin(alt);
+        s.add_warp_deformer(WarpDeformer::new("cage", 3, 3, Vec2::new(-20.0, -20.0), Vec2::new(20.0, 20.0), vec!["SlotArmL".into()]));
+        s.param_rig.add_grid(ParamGrid2D::new_1d(
+            ParamDef::new("ParamX", -1.0, 1.0, 0.0),
+            vec![-1.0, 1.0],
+            vec![
+                KeyformPose {
+                    bone_deltas: vec![BoneDelta { bone_name: "ArmL".into(), drot: -10.0, ..Default::default() }],
+                    ffd_deltas: vec![MeshFfdDelta { slot_name: "SlotArmL".into(), attachment_name: "arm_tex".into(), offsets: vec![], uniform_shift: Some(Vec2::new(-2.0, 0.0)) }],
+                    warp_deltas: vec![],
+                },
+                KeyformPose {
+                    bone_deltas: vec![BoneDelta { bone_name: "ArmL".into(), drot: 10.0, ..Default::default() }],
+                    ffd_deltas: vec![MeshFfdDelta { slot_name: "SlotArmL".into(), attachment_name: "arm_tex".into(), offsets: vec![], uniform_shift: Some(Vec2::new(2.0, 0.0)) }],
+                    warp_deltas: vec![],
+                },
+            ],
+        ));
+        s.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("Anim_01", 1.0, true);
+        clip.add_rotate(arm_l, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(0.5, 40.0, Curve::Linear), ScalarKeyframe::new(1.0, 0.0, Curve::Linear)]);
+        clip.deforms.push(DeformTimeline {
+            slot_name: "SlotArmL".into(),
+            attachment_name: "arm_tex".into(),
+            frames: vec![DeformKeyframe { time: 0.0, offsets: vec![Vec2::new(1.0, 2.0)], curve: Curve::Linear }],
+        });
+        clip.blendshapes.push(BlendShapeTimeline {
+            slot_name: "SlotArmL".into(),
+            attachment_name: "arm_tex".into(),
+            shape_name: "flex".into(),
+            frames: vec![ScalarKeyframe::new(0.0, 0.5, Curve::Linear)],
+        });
+
+        let mut constraints = ConstraintRig::default();
+        constraints.transform.push(TransformConstraintData::new("xf", vec![arm_r], arm_l));
+        constraints.path.push(PathConstraintData::new("pth", vec![arm_r], "SlotPath"));
+
+        let rig = RigAsset {
+            skeleton: s,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let spec = RenameSpec {
+            bones: vec![("ArmL".into(), "arm_l".into()), ("ArmR".into(), "arm_r".into())],
+            slots: vec![("SlotArmL".into(), "arm_l".into()), ("SlotPath".into(), "path_slot".into())],
+            clips: vec![("Anim_01".into(), "idle".into())],
+            skins: vec![("Skin_01".into(), "knight".into())],
+        };
+        let (renamed, rep) = rename_rig_symbols(&rig, &spec).unwrap();
+        assert_eq!(rep.bones_renamed, 2);
+        assert_eq!(rep.slots_renamed, 2);
+        assert_eq!(rep.clips_renamed, 1);
+        assert_eq!(rep.skins_renamed, 1);
+
+        // Verify every internal string reference updated with 0 dangling refs
+        assert_eq!(renamed.skeleton.find_bone("arm_l"), Some(arm_l));
+        assert_eq!(renamed.skeleton.find_slot("arm_l"), Some(0));
+        assert!(renamed.skeleton.default_skin.get("arm_l", "arm_tex").is_some());
+        assert!(renamed.skeleton.default_skin.get("SlotArmL", "arm_tex").is_none());
+        if let Some(Attachment::Clipping(c)) = renamed.skeleton.default_skin.get("SlotMask", "clip_mask") {
+            assert_eq!(c.end_slot, "arm_l");
+        } else {
+            panic!("clipping attachment missing");
+        }
+        assert_eq!(renamed.constraints.path[0].target_slot, "path_slot");
+        assert_eq!(renamed.skeleton.warp_deformers[0].targets, vec!["arm_l".to_string()]);
+        assert_eq!(renamed.skeleton.param_rig.grids[0].cells[0].bone_deltas[0].bone_name, "arm_l");
+        assert_eq!(renamed.skeleton.param_rig.grids[0].cells[0].ffd_deltas[0].slot_name, "arm_l");
+        assert_eq!(renamed.skeleton.skins[0].name, "knight");
+        assert_eq!(renamed.skeleton.skins[0].bones, vec!["arm_l".to_string()]);
+        assert!(renamed.skeleton.skins[0].get("arm_l", "arm_tex").is_some());
+        assert_eq!(renamed.animations[0].name, "idle");
+        assert_eq!(renamed.animations[0].deforms[0].slot_name, "arm_l");
+        assert_eq!(renamed.animations[0].blendshapes[0].slot_name, "arm_l");
+
+        // Verify < 1e-5 world-transform identity across sampled frames
+        for &t in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let mut p0 = SkeletonPose::from_data(&rig.skeleton);
+            let mut p1 = SkeletonPose::from_data(&renamed.skeleton);
+            let mut c0 = rig.constraints.clone();
+            let mut c1 = renamed.constraints.clone();
+            rig.animations[0].apply(&rig.skeleton, &mut p0, Some(&mut c0), ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            renamed.animations[0].apply(&renamed.skeleton, &mut p1, Some(&mut c1), ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p0.update_world_transforms(&rig.skeleton);
+            p1.update_world_transforms(&renamed.skeleton);
+            c0.apply_all(&rig.skeleton, &mut p0);
+            c1.apply_all(&renamed.skeleton, &mut p1);
+            for bi in 0..rig.skeleton.bones.len() {
+                let d_origin = p0.bones[bi].world_origin().distance(p1.bones[bi].world_origin());
+                let d_rot = shortest_angle_delta_deg(
+                    p0.bones[bi].world.world_rotation_x_deg(),
+                    p1.bones[bi].world.world_rotation_x_deg(),
+                ).abs();
+                assert!(d_origin < 1e-5 && d_rot < 1e-5, "drift at t={t} bone={bi}: pos={d_origin} rot={d_rot}");
+            }
+        }
+    }
+
+    #[test]
+    fn rename_rig_symbols_supports_swaps_and_rejects_conflicts_and_missing() {
+        let mut s = SkeletonData::new("swap_test");
+        let root = s.add_bone(BoneData::new("root", None));
+        let _a = s.add_bone(BoneData::new("arm_l", Some(root)));
+        let _b = s.add_bone(BoneData::new("arm_r", Some(root)));
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![AnimationClip::new("idle", 1.0, true)],
+        };
+
+        // Simultaneous swap a=b,b=a succeeds cleanly!
+        let (swapped, rep) = rename_rig_symbols(
+            &rig,
+            &RenameSpec {
+                bones: vec![("arm_l".into(), "arm_r".into()), ("arm_r".into(), "arm_l".into())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.bones_renamed, 2);
+        assert_eq!(swapped.skeleton.bones[1].name, "arm_r");
+        assert_eq!(swapped.skeleton.bones[2].name, "arm_l");
+
+        // Collision with existing unrenamed bone -> Err
+        assert!(rename_rig_symbols(
+            &rig,
+            &RenameSpec {
+                bones: vec![("arm_l".into(), "arm_r".into())],
+                ..Default::default()
+            },
+        ).is_err());
+
+        // Missing source bone -> Err
+        assert!(rename_rig_symbols(
+            &rig,
+            &RenameSpec {
+                bones: vec![("ghost".into(), "arm_x".into())],
+                ..Default::default()
+            },
+        ).is_err());
+
+        // Renaming reserved "default" skin -> Err
+        assert!(rename_rig_symbols(
+            &rig,
+            &RenameSpec {
+                skins: vec![("default".into(), "base".into())],
+                ..Default::default()
+            },
+        ).is_err());
     }
 }

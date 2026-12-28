@@ -3068,3 +3068,243 @@ fn cli_pose_exports_single_frame_skel_and_autocropped_rgba_png_portrait_end_to_e
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_sheet_batches_multi_clip_master_sheet_aseprite_tp_and_godot_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::atlas::pack_atlas;
+    use tendo::constraints::ConstraintRig;
+    use tendo::image::{LayerImage, RgbaImage};
+    use tendo::json::parse_json;
+    use tendo::math::Color;
+    use tendo::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4524_sheet");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut tex = RgbaImage::new(32, 32);
+    for y in 4..28 {
+        for x in 4..28 {
+            tex.set_pixel(x, y, [255, 90, 160, 255]);
+        }
+    }
+    let atlas = pack_atlas(
+        "hero.png",
+        &[LayerImage {
+            name: "core".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: tex,
+        }],
+        2,
+        true,
+        true,
+    )
+    .unwrap();
+    atlas.save(&dir, "hero.atlas").unwrap();
+
+    let mut s = SkeletonData::new("hero");
+    s.width = 128.0;
+    s.height = 128.0;
+    let root = s.add_bone(BoneData::new("root", None));
+    let body = s.add_bone(BoneData::new("body", Some(root)).with_length(24.0));
+    s.add_slot(SlotData::new("core", body));
+    s.default_skin.insert(
+        "core",
+        Attachment::Region(RegionAttachment {
+            name: "core".into(),
+            region_name: "core".into(),
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 32.0,
+            height: 32.0,
+            color: Color::WHITE,
+        }),
+    );
+    s.compute_bind_poses();
+
+    let mk = |name: &str, dur: f32, looped: bool, deg: f32| {
+        let mut c = AnimationClip::new(name, dur, looped);
+        c.add_rotate(
+            body,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+                ScalarKeyframe::new(dur, deg, Curve::Linear),
+            ],
+        );
+        c
+    };
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![
+            mk("idle", 0.25, true, 10.0),
+            mk("walk", 0.25, true, 30.0),
+            mk("slash", 0.25, false, -80.0),
+        ],
+    };
+
+    let in_json = dir.join("hero.json");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+    let out_dir = dir.join("master_out");
+
+    let o = Command::new(bin)
+        .args([
+            "sheet",
+            in_json.to_str().unwrap(),
+            "--fps",
+            "12",
+            "--size",
+            "128",
+            "--autocrop",
+            "--format",
+            "all",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tendo sheet");
+    assert!(o.status.success(), "sheet failed: {}", String::from_utf8_lossy(&o.stderr));
+
+    let rep = parse_json(&String::from_utf8_lossy(&o.stdout)).expect("parse sheet json");
+    assert_eq!(rep.get("totalFrames").and_then(|v| v.as_i64()), Some(9));
+    assert_eq!(rep.get("clips").and_then(|v| v.as_array()).map(|a| a.len()), Some(3));
+
+    let png = RgbaImage::load_png(out_dir.join("master_sheet.png")).unwrap();
+    assert!(png.data.chunks_exact(4).any(|px| px[3] > 200));
+
+    let ase = parse_json(&fs::read_to_string(out_dir.join("master_sheet_aseprite.json")).unwrap()).unwrap();
+    assert_eq!(
+        ase.get("meta").unwrap().get("frameTags").unwrap().as_array().unwrap().len(),
+        3
+    );
+    let tp = parse_json(&fs::read_to_string(out_dir.join("master_sheet_texturepacker.json")).unwrap()).unwrap();
+    assert!(tp.get("animations").unwrap().get("slash").is_some());
+    let tres = fs::read_to_string(out_dir.join("master_sheet_godot.tres")).unwrap();
+    assert!(tres.contains("\"name\": &\"idle\"") && tres.contains("\"name\": &\"walk\"") && tres.contains("\"name\": &\"slash\""));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_rename_refactors_symbols_passes_validate_and_rejects_conflicts_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::math::Color;
+    use tendo::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, Skin, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4524_rename");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("outsource");
+    let root = s.add_bone(BoneData::new("root", None));
+    let arm_l = s.add_bone(BoneData::new("ArmL", Some(root)).with_length(30.0));
+    let mut sl_arm = SlotData::new("SlotArmL", arm_l);
+    sl_arm.attachment = Some("arm".into());
+    s.add_slot(sl_arm);
+    s.default_skin.insert(
+        "SlotArmL",
+        Attachment::Region(RegionAttachment {
+            name: "arm".into(),
+            region_name: "arm".into(),
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 24.0,
+            height: 24.0,
+            color: Color::WHITE,
+        }),
+    );
+    let mut alt = Skin::new("Skin_A");
+    alt.bones.push("ArmL".into());
+    s.add_skin(alt);
+    s.compute_bind_poses();
+
+    let mut c = AnimationClip::new("Anim_01", 1.0, true);
+    c.add_rotate(
+        arm_l,
+        vec![
+            ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+            ScalarKeyframe::new(0.5, 25.0, Curve::Linear),
+            ScalarKeyframe::new(1.0, 0.0, Curve::Linear),
+        ],
+    );
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![c],
+    };
+
+    let in_p = dir.join("in.json");
+    let out_p = dir.join("clean.skel");
+    fs::write(&in_p, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let o = Command::new(bin)
+        .args([
+            "rename",
+            in_p.to_str().unwrap(),
+            "--bones",
+            "ArmL=arm_l",
+            "--slots",
+            "SlotArmL=arm_l",
+            "--clips",
+            "Anim_01=idle",
+            "--skins",
+            "Skin_A=knight",
+            "--out",
+            out_p.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tendo rename");
+    assert!(o.status.success(), "rename failed: {}", String::from_utf8_lossy(&o.stderr));
+
+    let rt = tendo::spine_skel::import_spine_skel(&fs::read(&out_p).unwrap(), "rt").unwrap();
+    assert_eq!(rt.skeleton.find_bone("arm_l"), Some(1));
+    assert_eq!(rt.skeleton.find_slot("arm_l"), Some(0));
+    assert!(rt.skeleton.default_skin.get("arm_l", "arm").is_some());
+    assert_eq!(rt.skeleton.skins[0].name, "knight");
+    assert_eq!(rt.skeleton.skins[0].bones, vec!["arm_l".to_string()]);
+    assert_eq!(rt.animations[0].name, "idle");
+
+    // Passes `tendo validate --strict` with 0 dangling refs or QA errors!
+    let val = Command::new(bin)
+        .args(["validate", out_p.to_str().unwrap(), "--strict"])
+        .output()
+        .expect("run tendo validate");
+    assert!(val.status.success(), "validate failed: {}", String::from_utf8_lossy(&val.stderr));
+
+    // Conflict rename fails cleanly with non-zero exit code (zero panic)
+    let bad = Command::new(bin)
+        .args([
+            "rename",
+            in_p.to_str().unwrap(),
+            "--bones",
+            "ArmL=root",
+            "--out",
+            out_p.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run conflicting rename");
+    assert!(!bad.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
