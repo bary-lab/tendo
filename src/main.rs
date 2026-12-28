@@ -35,7 +35,9 @@ use tendo::renderer::{
     DebugOverlayConfig, RenderConfig, apply_onion_skin_sequence, compose_contact_sheet,
     export_contact_sheet_ex, render_motion_blur_sequence_parallel, render_sequence_parallel,
 };
-use tendo::spine_io::{export_spine_bundle, export_spine_json_value};
+use tendo::spine_io::{
+    export_spine_38_json, export_spine_bundle_versioned, export_spine_json_value,
+};
 use tendo::spine_skel::{export_spine_skel, export_spine_skel_bundle, import_spine_skel};
 use tendo::svg_io::{SvgImportConfig, export_svg_layers_to_dir, import_svg_file};
 
@@ -53,6 +55,7 @@ USAGE:
                      [--onion-skin 0..3] [--autocrop] [--sheet-format texturepacker|aseprite|all] [--formats contact,wireframe,sheet,godot,unity,css,html,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
   tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
+  tendo validate     <file_or_dir> [--max-draw-calls <N>] [--strict] [--json]
   tendo diff         <old.tendo|json|skel> <new.tendo|json|skel> [--json]
   tendo mirror       <in.tendo|json|skel> --out <out.json|skel> [--source <layers_or_psd>]
   tendo blend        <in.tendo|json|skel> --from <clipA> --to <clipB> [--duration 0.25] [--fps 30] [--mask-bone <bone>] --out <out.json|skel>
@@ -92,6 +95,14 @@ fn flag_f32(args: &[String], key: &str, def: f32) -> f32 {
 
 fn flag_usize(args: &[String], key: &str, def: usize) -> usize {
     flag_value(args, key).and_then(|s| s.parse().ok()).unwrap_or(def)
+}
+
+fn parse_spine_v38(args: &[String]) -> Result<bool, String> {
+    match flag_value(args, "--spine-version") {
+        None | Some("4.2") => Ok(false),
+        Some("3.8") => Ok(true),
+        Some(v) => Err(format!("unsupported --spine-version '{v}' (expected 3.8|4.2)")),
+    }
 }
 
 fn write_text_file(path: &str, text: &str) -> Result<(), String> {
@@ -153,10 +164,13 @@ fn run_build(args: &[String]) -> Result<(), String> {
     let want = |k: &str| formats.split(',').any(|f| f.trim().eq_ignore_ascii_case(k));
 
     if want("spine") {
-        export_spine_bundle(&rig, &atlas, out_p, &rig.skeleton.name)?;
+        let v38 = parse_spine_v38(args)?;
+        export_spine_bundle_versioned(&rig, &atlas, out_p, &rig.skeleton.name, v38)?;
         println!(
-            "  exported Spine 4.2 bundle -> {}/{}.json + .atlas + .png",
-            out_dir, rig.skeleton.name
+            "  exported Spine {} bundle -> {}/{}.json + .atlas + .png",
+            if v38 { "3.8" } else { "4.2" },
+            out_dir,
+            rig.skeleton.name
         );
     }
     if want("skel") {
@@ -744,6 +758,14 @@ fn run_diff(args: &[String]) -> Result<(), String> {
 }
 
 fn write_rig_output(rig: &tendo::animation::RigAsset, out_path: &str) -> Result<usize, String> {
+    write_rig_output_ver(rig, out_path, false)
+}
+
+fn write_rig_output_ver(
+    rig: &tendo::animation::RigAsset,
+    out_path: &str,
+    v38: bool,
+) -> Result<usize, String> {
     let out_p = Path::new(out_path);
     if let Some(parent) = out_p.parent()
         && !parent.as_os_str().is_empty()
@@ -751,11 +773,18 @@ fn write_rig_output(rig: &tendo::animation::RigAsset, out_path: &str) -> Result<
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir out: {e}"))?;
     }
     if out_path.ends_with(".skel") {
+        if v38 {
+            return Err("--spine-version 3.8 only supports JSON output (.json)".into());
+        }
         let bytes = export_spine_skel(rig);
         std::fs::write(out_p, &bytes).map_err(|e| format!("write {out_path}: {e}"))?;
         Ok(bytes.len())
     } else {
-        let json = export_spine_json_value(rig).to_json_string(true);
+        let json = if v38 {
+            export_spine_38_json(rig)
+        } else {
+            export_spine_json_value(rig).to_json_string(true)
+        };
         std::fs::write(out_p, json.as_bytes()).map_err(|e| format!("write {out_path}: {e}"))?;
         Ok(json.len())
     }
@@ -887,9 +916,10 @@ fn run_optimize(args: &[String]) -> Result<(), String> {
     let out_path = flag_value(args, "--out").ok_or("missing --out")?;
     let tol = flag_f32(args, "--tolerance", 0.001);
     let as_json = has_flag(args, "--json");
+    let v38 = parse_spine_v38(args)?;
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
     let (opt, report) = optimize_rig(&rig, tol);
-    let sz = write_rig_output(&opt, out_path)?;
+    let sz = write_rig_output_ver(&opt, out_path, v38)?;
     if as_json {
         println!("{}", report.to_json().to_json_string(true));
     } else {
@@ -1100,6 +1130,7 @@ fn run_bake_physics(args: &[String]) -> Result<(), String> {
     let tol = flag_f32(args, "--tolerance", 0.05);
     let strip = has_flag(args, "--strip-physics");
     let as_json = has_flag(args, "--json");
+    let v38 = parse_spine_v38(args)?;
 
     let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
     let names: Vec<String> = if let Some(cn) = clip_filter {
@@ -1117,7 +1148,7 @@ fn run_bake_physics(args: &[String]) -> Result<(), String> {
         rig = next;
         reports.push(rep);
     }
-    let sz = write_rig_output(&rig, out_path)?;
+    let sz = write_rig_output_ver(&rig, out_path, v38)?;
     if as_json {
         let val = if reports.len() == 1 {
             reports[0].to_json()
@@ -1146,6 +1177,144 @@ fn run_rig_svg(args: &[String]) -> Result<(), String> {
     let sz = export_rig_svg(&rig, clip, time, out_path)?;
     println!("rig-svg -> {out_path} ({sz} B)");
     Ok(())
+}
+
+fn collect_rig_files(p: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+    if p.is_file() {
+        out.push(p.to_path_buf());
+        return Ok(());
+    }
+    if !p.is_dir() {
+        return Err(format!("path '{}' does not exist", p.display()));
+    }
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(p)
+        .map_err(|e| format!("read_dir {}: {e}", p.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            collect_rig_files(&entry, out)?;
+        } else if let Some(ext) = entry.extension().and_then(|s| s.to_str()) {
+            if ext.eq_ignore_ascii_case("tendo") || ext.eq_ignore_ascii_case("skel") {
+                out.push(entry);
+            } else if ext.eq_ignore_ascii_case("json")
+                && let Ok(txt) = std::fs::read_to_string(&entry)
+                && (txt.contains("\"skeleton\"") || txt.contains("\"armature\""))
+            {
+                out.push(entry);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_validate(args: &[String]) -> Result<(), String> {
+    use tendo::json::JsonValue;
+    let target = args
+        .first()
+        .ok_or("usage: tendo validate <file_or_dir> [--max-draw-calls <N>] [--strict] [--json]")?;
+    let max_dc: Option<usize> = flag_value(args, "--max-draw-calls").and_then(|s| s.parse().ok());
+    let strict = has_flag(args, "--strict");
+    let as_json = has_flag(args, "--json");
+
+    let mut files = Vec::new();
+    collect_rig_files(Path::new(target), &mut files)?;
+    if files.is_empty() {
+        return Err(format!("no .tendo/.json/.skel rig files found in '{target}'"));
+    }
+
+    let mut failed = 0usize;
+    let mut results_json = Vec::with_capacity(files.len());
+    for f in &files {
+        let fstr = f.to_string_lossy().into_owned();
+        let mut violations: Vec<String> = Vec::new();
+        let mut draw_calls = 0usize;
+        match load_rig_for_inspection(&fstr, args) {
+            Err(e) => violations.push(format!("load error: {e}")),
+            Ok((rig, atlas)) => {
+                let info = inspect_rig_with_atlas(&rig, atlas.as_ref());
+                draw_calls = info.draw_calls.estimated_draw_calls;
+                if info.bone_count == 0 {
+                    violations.push("skeleton has 0 bones".into());
+                }
+                if let Some(lim) = max_dc
+                    && draw_calls > lim
+                {
+                    violations.push(format!(
+                        "draw calls {draw_calls} exceed --max-draw-calls {lim} (breaks: [{}])",
+                        info.draw_calls.break_slots.join(", ")
+                    ));
+                }
+                if info.motion_qa.loop_pop {
+                    violations.push(format!(
+                        "loop seam pop detected ({} issue(s))",
+                        info.motion_qa.loop_seam_issues.len()
+                    ));
+                }
+                if !info.motion_qa.angular_spikes.is_empty() {
+                    violations.push(format!(
+                        "angular velocity / IK flip spikes ({})",
+                        info.motion_qa.angular_spikes.len()
+                    ));
+                }
+                if strict && !info.motion_qa.dead_bones.is_empty() {
+                    violations.push(format!(
+                        "strict: dead bones [{}]",
+                        info.motion_qa.dead_bones.join(", ")
+                    ));
+                }
+                if strict && !info.motion_qa.empty_slots.is_empty() {
+                    violations.push(format!(
+                        "strict: empty slots [{}]",
+                        info.motion_qa.empty_slots.join(", ")
+                    ));
+                }
+            }
+        }
+        let ok = violations.is_empty();
+        if !ok {
+            failed += 1;
+        }
+        if !as_json {
+            let tag = if ok { "PASS" } else { "FAIL" };
+            println!("[{tag}] {fstr} (draw_calls={draw_calls})");
+            for v in &violations {
+                println!("       - {v}");
+            }
+        }
+        results_json.push(JsonValue::obj(vec![
+            ("file", JsonValue::String(fstr)),
+            ("passed", JsonValue::Bool(ok)),
+            ("drawCalls", JsonValue::int(draw_calls as i64)),
+            (
+                "violations",
+                JsonValue::Array(violations.into_iter().map(JsonValue::String).collect()),
+            ),
+        ]));
+    }
+
+    if as_json {
+        let out = JsonValue::obj(vec![
+            ("passed", JsonValue::Bool(failed == 0)),
+            ("checked", JsonValue::int(files.len() as i64)),
+            ("failed", JsonValue::int(failed as i64)),
+            ("results", JsonValue::Array(results_json)),
+        ]);
+        println!("{}", out.to_json_string(true));
+    } else {
+        println!(
+            "validate summary: {}/{} passed ({failed} failed)",
+            files.len() - failed,
+            files.len()
+        );
+    }
+
+    if failed > 0 {
+        Err(format!("validation failed: {failed}/{} rig(s) violated CI gates", files.len()))
+    } else {
+        Ok(())
+    }
 }
 
 fn resolve_inspect_atlas(args: &[String], rig_path: &Path) -> Option<tendo::atlas::TextureAtlas> {
@@ -1183,7 +1352,7 @@ fn export_one_showcase(
     );
 
     // 2. Export Spine 4.2 runtime bundles (.json + .skel + .atlas + .png)
-    let json_str = export_spine_bundle(&asset.rig, &asset.atlas, &char_dir, name)?;
+    let json_str = export_spine_bundle_versioned(&asset.rig, &asset.atlas, &char_dir, name, false)?;
     let skel_sz = export_spine_skel_bundle(&asset.rig, &asset.atlas, &char_dir, name)?;
     println!(
         "[{name}] spine4.2: json={:.1} KB vs binary .skel={:.1} KB ({:.1}x smaller)",
@@ -1568,6 +1737,7 @@ fn main() -> ExitCode {
         "render-spine" => run_render_spine(&args[1..]),
         "eval" => run_eval(&args[1..]),
         "inspect" => run_inspect(&args[1..]),
+        "validate" => run_validate(&args[1..]),
         "diff" => run_diff(&args[1..]),
         "mirror" => run_mirror(&args[1..]),
         "blend" => run_blend(&args[1..]),

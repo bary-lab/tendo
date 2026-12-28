@@ -350,6 +350,92 @@ pub fn audit_motion_qa(rig: &RigAsset) -> MotionQaReport {
     rep
 }
 
+/// Mobile GPU draw-call batch-break telemetry computed along visible slot draw order.
+#[derive(Debug, Clone, Default)]
+pub struct DrawCallAudit {
+    pub estimated_draw_calls: usize,
+    pub blend_mode_switches: usize,
+    pub clipping_count: usize,
+    pub total_mesh_vertices: usize,
+    pub break_slots: Vec<String>,
+}
+
+impl DrawCallAudit {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("estimatedDrawCalls", JsonValue::int(self.estimated_draw_calls as i64)),
+            ("blendModeSwitches", JsonValue::int(self.blend_mode_switches as i64)),
+            ("clippingCount", JsonValue::int(self.clipping_count as i64)),
+            ("totalMeshVertices", JsonValue::int(self.total_mesh_vertices as i64)),
+            (
+                "breakSlots",
+                JsonValue::Array(self.break_slots.iter().cloned().map(JsonValue::String).collect()),
+            ),
+        ])
+    }
+}
+
+/// Audit mobile GPU draw-call batching along setup slot draw order: counts blend-mode state
+/// switches (`Normal`/`Additive`/`Multiply`/`Screen`/`Overlay`), stencil `Clipping` mask breaks,
+/// and total drawable mesh vertices.
+pub fn audit_draw_calls(rig: &RigAsset) -> DrawCallAudit {
+    let skel = &rig.skeleton;
+    let mut rep = DrawCallAudit::default();
+    let mut active_blend: Option<crate::skeleton::BlendMode> = None;
+    let mut active_clip_end: Option<&str> = None;
+
+    for slot in &skel.slots {
+        let att = slot
+            .attachment
+            .as_deref()
+            .and_then(|an| skel.get_attachment(None, &slot.name, an));
+        match att {
+            Some(Attachment::Clipping(cl)) => {
+                rep.clipping_count += 1;
+                rep.estimated_draw_calls += 1;
+                rep.break_slots.push(slot.name.clone());
+                active_blend = None;
+                active_clip_end = Some(cl.end_slot.as_str());
+            }
+            Some(Attachment::Mesh(m)) => {
+                rep.total_mesh_vertices += m.vertices.len();
+                match active_blend {
+                    None => {
+                        rep.estimated_draw_calls += 1;
+                        active_blend = Some(slot.blend);
+                    }
+                    Some(prev) if prev != slot.blend => {
+                        rep.blend_mode_switches += 1;
+                        rep.estimated_draw_calls += 1;
+                        rep.break_slots.push(slot.name.clone());
+                        active_blend = Some(slot.blend);
+                    }
+                    _ => {}
+                }
+            }
+            Some(Attachment::Region(_)) => match active_blend {
+                None => {
+                    rep.estimated_draw_calls += 1;
+                    active_blend = Some(slot.blend);
+                }
+                Some(prev) if prev != slot.blend => {
+                    rep.blend_mode_switches += 1;
+                    rep.estimated_draw_calls += 1;
+                    rep.break_slots.push(slot.name.clone());
+                    active_blend = Some(slot.blend);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if active_clip_end == Some(slot.name.as_str()) {
+            active_clip_end = None;
+            active_blend = None;
+        }
+    }
+    rep
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalIssue {
     pub kind: IssueKind,
@@ -365,6 +451,7 @@ pub struct EvalReport {
     pub issues: Vec<EvalIssue>,
     pub fixes_applied: Vec<String>,
     pub motion_qa: MotionQaReport,
+    pub draw_calls: DrawCallAudit,
 }
 
 impl EvalReport {
@@ -393,6 +480,7 @@ impl EvalReport {
             ("issues", JsonValue::Array(issues_arr)),
             ("fixesApplied", JsonValue::Array(fixes_arr)),
             ("motionQa", self.motion_qa.to_json()),
+            ("drawCalls", self.draw_calls.to_json()),
         ])
     }
 }
@@ -707,6 +795,7 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
         issues,
         fixes_applied: Vec::new(),
         motion_qa,
+        draw_calls: audit_draw_calls(rig),
     }
 }
 
@@ -939,6 +1028,7 @@ pub struct RigInspection {
     pub warp_deformer_count: usize,
     pub atlas: Option<AtlasTelemetry>,
     pub motion_qa: MotionQaReport,
+    pub draw_calls: DrawCallAudit,
 }
 
 impl RigInspection {
@@ -1009,6 +1099,7 @@ impl RigInspection {
             ("warpDeformers", JsonValue::int(self.warp_deformer_count as i64)),
             ("atlas", atlas_val),
             ("motionQa", self.motion_qa.to_json()),
+            ("drawCalls", self.draw_calls.to_json()),
         ])
     }
 
@@ -1067,12 +1158,16 @@ impl RigInspection {
         }
         let _ = writeln!(
             s,
-            "  motionQa:   loopPop={}, seams={}, spikes={}, deadBones={}, emptySlots={}",
+            "  motionQa:   loopPop={}, seams={}, spikes={}, deadBones={}, emptySlots={}\n  drawCalls:  est={}, blendSwitches={}, clippings={}, meshVerts={}",
             self.motion_qa.loop_pop,
             self.motion_qa.loop_seam_issues.len(),
             self.motion_qa.angular_spikes.len(),
             self.motion_qa.dead_bones.len(),
-            self.motion_qa.empty_slots.len()
+            self.motion_qa.empty_slots.len(),
+            self.draw_calls.estimated_draw_calls,
+            self.draw_calls.blend_mode_switches,
+            self.draw_calls.clipping_count,
+            self.draw_calls.total_mesh_vertices
         );
         s
     }
@@ -1198,6 +1293,7 @@ pub fn inspect_rig_with_atlas(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> R
         warp_deformer_count: skel.warp_deformers.len(),
         atlas: atlas_tel,
         motion_qa: audit_motion_qa(rig),
+        draw_calls: audit_draw_calls(rig),
     }
 }
 
@@ -2085,5 +2181,69 @@ mod tests {
             info.get("motionQa").and_then(|m| m.get("loopPop")).and_then(|v| v.as_bool()),
             Some(true)
         );
+    }
+
+    #[test]
+    fn audit_draw_calls_counts_blend_switches_clipping_breaks_and_vertices() {
+        use crate::skeleton::{BlendMode, ClippingAttachment, RegionAttachment};
+        let mk_reg = |n: &str| {
+            Attachment::Region(RegionAttachment {
+                name: n.into(),
+                region_name: n.into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 16.0,
+                height: 16.0,
+                color: Color::WHITE,
+            })
+        };
+
+        let mut skel = SkeletonData::new("gpu_test");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let specs = [
+            ("bg", BlendMode::Normal),
+            ("glow", BlendMode::Additive),
+            ("body", BlendMode::Normal),
+            ("mask", BlendMode::Normal),
+            ("eye", BlendMode::Normal),
+            ("hair", BlendMode::Normal),
+        ];
+        for (name, bm) in specs {
+            let mut sd = SlotData::new(name, root);
+            sd.blend = bm;
+            sd.attachment = Some(name.into());
+            skel.add_slot(sd);
+            if name == "mask" {
+                skel.default_skin.insert(
+                    name,
+                    Attachment::Clipping(ClippingAttachment {
+                        name: name.into(),
+                        end_slot: "eye".into(),
+                        vertices: vec![Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(5.0, 10.0)],
+                        weights: Vec::new(),
+                        blendshapes: Vec::new(),
+                    }),
+                );
+            } else {
+                skel.default_skin.insert(name, mk_reg(name));
+            }
+        }
+        skel.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: Default::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let dc = audit_draw_calls(&rig);
+        assert_eq!(dc.blend_mode_switches, 2); // Normal->Additive, Additive->Normal
+        assert_eq!(dc.clipping_count, 1);
+        // bg(1) + glow(2) + body(3) + mask(4) + eye(5) + hair(6)
+        assert_eq!(dc.estimated_draw_calls, 6);
+        assert_eq!(dc.break_slots, vec!["glow", "body", "mask"]);
     }
 }

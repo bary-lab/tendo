@@ -543,3 +543,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **979 KB** (`1,002,224 B`, `<= 985 KB`; `__DATA_CONST` held at `32,768 B`), `release` (full): **1,159 KB** (`1,186,608 B`, `<= 1.18 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **133/133 full tests** (104 unit + 20 E2E integration + 9 stress/fuzz) & **104/104 lite tests** (96 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.16 — Classic Spine 3.8 Exporter (`--spine-version 3.8`), GPU Draw-Call Auditor & CI Gate (`tendo validate`)
+- **Spine 3.8.99 Classic Runtime Exporter (`export_spine_38_json` / `export_spine_38_json_value` + `--spine-version 3.8|4.2`) (`src/spine_io.rs`, `src/main.rs`)**:
+  - Extended shared Spine JSON serialization to emit compliant classic **Spine 3.8.99** JSON (`skeleton.spine: "3.8.99"`, `bones[].transform`, `rotate[].angle`, `slots.<slot>.color` / `twoColor` 8-hex RGBA, normalized `[cx1, cy1, cx2, cy2]` cubic Bézier handles, top-level `deform`, `path.mix` `rotateMix`/`translateMix`, and physics-free output) — pairing directly with `tendo bake-physics --strip-physics --spine-version 3.8` so modern physics rigs deploy cleanly onto legacy Spine 3.8 Unity / Cocos / LayaAir / Godot runtimes!
+  - Wired `--spine-version 3.8|4.2` (default `4.2`, 100% backwards compatible) into `tendo build`, `tendo bake-physics`, and `tendo optimize`.
+- **Mobile GPU Draw-Call Batch-Break Auditor & Studio CI Gate (`audit_draw_calls` + `tendo validate`) (`src/eval.rs`, `src/main.rs`)**:
+  - Implemented `DrawCallAudit` & `audit_draw_calls(&RigAsset)` tracking estimated GPU draw calls, adjacent blend-mode switches (`Normal`/`Additive`/`Multiply`/`Screen`/`Overlay`), stencil `Clipping` batch breaks, total mesh vertices, and exact `breakSlots`; surfaced as `"drawCalls"` in both `tendo inspect --json` and `tendo eval --json`.
+  - Added CI gate command `tendo validate <file_or_dir> [--max-draw-calls <N>] [--strict] [--json]` recursively scanning `.tendo`/`.json`/`.skel` assets against structural integrity, GPU draw-call budgets, `motionQa` loop-seam / angular-spike checks, and `--strict` dead-bone / empty-slot checks, returning non-zero exit code on violations.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **995 KB** (`1,018,816 B`, `<= 995 KB`; `__DATA_CONST` held at `32,768 B`), `release` (full): **1,159 KB** (`1,186,672 B`, `<= 1.19 MB`, **0 KB growth** vs `v4.5.15`!).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **136/136 full tests** (106 unit + 21 E2E integration + 9 stress/fuzz) & **106/106 lite tests** (98 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

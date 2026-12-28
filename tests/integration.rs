@@ -2075,3 +2075,118 @@ fn cli_bake_physics_deterministic_loop_and_rig_svg_diagram_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_spine_38_export_and_validate_ci_gate_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::math::Color;
+    use tendo::physics::PhysicsConstraintData;
+    use tendo::skeleton::{Attachment, BlendMode, BoneData, RegionAttachment, SkeletonData, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4516_spine38_validate");
+    let _ = fs::remove_dir_all(&dir);
+    let scan_dir = dir.join("rigs");
+    fs::create_dir_all(&scan_dir).unwrap();
+
+    let mk_reg = |n: &str| {
+        Attachment::Region(RegionAttachment {
+            name: n.into(),
+            region_name: n.into(),
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 20.0,
+            height: 20.0,
+            color: Color::WHITE,
+        })
+    };
+
+    // Rig A: Clean 1-draw-call looped rig with physics -> bake-physics --strip-physics --spine-version 3.8!
+    let mut s_good = SkeletonData::new("good_hero");
+    let gr = s_good.add_bone(BoneData::new("root", None).with_length(20.0));
+    let ga = s_good.add_bone(BoneData::new("cape", Some(gr)).with_length(35.0));
+    let mut gs = SlotData::new("cape_slot", ga);
+    gs.attachment = Some("cape_img".into());
+    s_good.add_slot(gs);
+    s_good.default_skin.insert("cape_slot", mk_reg("cape_img"));
+    s_good.compute_bind_poses();
+    let mut gclip = AnimationClip::new("idle", 1.0, true);
+    gclip.add_rotate(
+        gr,
+        vec![
+            ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(0.5, 12.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(1.0, 0.0, Curve::Linear),
+        ],
+    );
+    let mut gc = ConstraintRig::default();
+    gc.physics.push(PhysicsConstraintData::new("cape_phys", ga));
+    let good_rig = RigAsset { skeleton: s_good, constraints: gc, physics_chains: Vec::new(), animations: vec![gclip] };
+    let good_in = dir.join("good_in.json");
+    let good_38 = scan_dir.join("good_38.json");
+    fs::write(&good_in, export_spine_json_value(&good_rig).to_json_string(true)).unwrap();
+
+    let bp38 = Command::new(bin)
+        .args([
+            "bake-physics",
+            good_in.to_str().unwrap(),
+            "--clip",
+            "idle",
+            "--strip-physics",
+            "--spine-version",
+            "3.8",
+            "--out",
+            good_38.to_str().unwrap(),
+        ])
+        .output()
+        .expect("bake-physics --spine-version 3.8");
+    assert!(bp38.status.success(), "bake-physics 3.8 failed: {}", String::from_utf8_lossy(&bp38.stderr));
+    let j38 = parse_json(&fs::read_to_string(&good_38).unwrap()).unwrap();
+    assert_eq!(j38.get("skeleton").and_then(|s| s.get("spine")).and_then(|v| v.as_str()), Some("3.8.99"));
+    assert!(j38.get("physics").is_none());
+
+    // Validate passing single file -> exit 0!
+    let val_ok = Command::new(bin)
+        .args(["validate", good_38.to_str().unwrap(), "--max-draw-calls", "2", "--strict", "--json"])
+        .output()
+        .expect("validate ok");
+    assert!(val_ok.status.success(), "validate should pass: {}", String::from_utf8_lossy(&val_ok.stdout));
+    let vok = parse_json(&String::from_utf8_lossy(&val_ok.stdout)).unwrap();
+    assert_eq!(vok.get("passed").and_then(|v| v.as_bool()), Some(true));
+
+    // Rig B: 5-draw-call blend-mode ping-pong + loop seam pop -> validate directory MUST exit non-zero!
+    let mut s_bad = SkeletonData::new("heavy_boss");
+    let br = s_bad.add_bone(BoneData::new("root", None).with_length(20.0));
+    for (i, bm) in [BlendMode::Normal, BlendMode::Additive, BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen].iter().enumerate() {
+        let nm = format!("s{i}");
+        let mut sd = SlotData::new(&nm, br);
+        sd.blend = *bm;
+        sd.attachment = Some(nm.clone());
+        s_bad.add_slot(sd);
+        s_bad.default_skin.insert(&nm, mk_reg(&nm));
+    }
+    s_bad.compute_bind_poses();
+    let mut bclip = AnimationClip::new("bad_loop", 1.0, true);
+    bclip.add_rotate(br, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(1.0, 40.0, Curve::Linear)]);
+    let bad_rig = RigAsset { skeleton: s_bad, constraints: ConstraintRig::default(), physics_chains: Vec::new(), animations: vec![bclip] };
+    fs::write(scan_dir.join("bad_boss.json"), export_spine_json_value(&bad_rig).to_json_string(true)).unwrap();
+
+    let val_fail = Command::new(bin)
+        .args(["validate", scan_dir.to_str().unwrap(), "--max-draw-calls", "3", "--json"])
+        .output()
+        .expect("validate dir fail");
+    assert!(!val_fail.status.success(), "validate dir must exit non-zero on budget + loop violations");
+    let vfj = parse_json(&String::from_utf8_lossy(&val_fail.stdout)).unwrap();
+    assert_eq!(vfj.get("checked").and_then(|v| v.as_i64()), Some(2));
+    assert_eq!(vfj.get("failed").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(vfj.get("passed").and_then(|v| v.as_bool()), Some(false));
+
+    let _ = fs::remove_dir_all(&dir);
+}

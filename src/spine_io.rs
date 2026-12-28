@@ -24,6 +24,23 @@ const SPINE_VERSION: &str = "4.2.36";
 
 /// Serialize a `RigAsset` into a Spine 4.2-compliant `JsonValue`.
 pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
+    export_spine_json_value_ex(rig, false)
+}
+
+/// Serialize a `RigAsset` into a classic **Spine 3.8.99**-compliant `JsonValue`
+/// (`rotate.angle`, `slots.<slot>.color`, normalized `[cx1, cy1, cx2, cy2]` Bézier curves,
+/// `bones[].transform`, `deform` top-level block, and physics-free runtime compatibility).
+pub fn export_spine_38_json_value(rig: &RigAsset) -> JsonValue {
+    export_spine_json_value_ex(rig, true)
+}
+
+/// Export a `RigAsset` as a pretty-printed **Spine 3.8.99** JSON string.
+pub fn export_spine_38_json(rig: &RigAsset) -> String {
+    export_spine_38_json_value(rig).to_json_string(true)
+}
+
+#[inline(never)]
+fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
     let skel = &rig.skeleton;
     let mut bounds = Aabb::EMPTY;
     for att in skel.default_skin.attachments.values() {
@@ -47,7 +64,7 @@ pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
         "skeleton".into(),
         JsonValue::obj(vec![
             ("hash", JsonValue::String(hash_str)),
-            ("spine", JsonValue::String(SPINE_VERSION.into())),
+            ("spine", JsonValue::String(if v38 { "3.8.99" } else { SPINE_VERSION }.into())),
             ("x", JsonValue::num(bx)),
             ("y", JsonValue::num(by)),
             ("width", JsonValue::num(bw)),
@@ -91,7 +108,10 @@ pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
                 e.push(("shearY", JsonValue::num(b.shear_y)));
             }
             if b.inherit != InheritMode::Normal {
-                e.push(("inherit", JsonValue::String(b.inherit.as_spine_str().into())));
+                e.push((
+                    if v38 { "transform" } else { "inherit" },
+                    JsonValue::String(b.inherit.as_spine_str().into()),
+                ));
             }
             JsonValue::obj(e)
         })
@@ -283,7 +303,7 @@ pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
             ord += 1;
         }
     }
-    if !phys_records.is_empty() {
+    if !v38 && !phys_records.is_empty() {
         let phys_arr: Vec<JsonValue> = phys_records
             .iter()
             .filter(|p| p.bone_index < skel.bones.len())
@@ -361,7 +381,7 @@ pub fn export_spine_json_value(rig: &RigAsset) -> JsonValue {
     // Animations
     let mut anim_entries = Vec::new();
     for clip in &rig.animations {
-        anim_entries.push((clip.name.clone(), serialize_animation(rig, clip)));
+        anim_entries.push((clip.name.clone(), serialize_animation(rig, clip, v38)));
     }
     root_entries.push(("animations".into(), JsonValue::Object(anim_entries)));
 
@@ -593,7 +613,25 @@ fn push_spine_curve(
     }
 }
 
-fn serialize_scalar_keys_json(frames: &[ScalarKeyframe]) -> JsonValue {
+fn push_spine_38_curve(entries: &mut Vec<(&str, JsonValue)>, curve: Curve) {
+    match curve {
+        Curve::Linear => {}
+        Curve::Stepped => entries.push(("curve", JsonValue::String("stepped".into()))),
+        Curve::Bezier(cx1, cy1, cx2, cy2) => {
+            entries.push((
+                "curve",
+                JsonValue::Array(vec![
+                    JsonValue::num(cx1),
+                    JsonValue::num(cy1),
+                    JsonValue::num(cx2),
+                    JsonValue::num(cy2),
+                ]),
+            ));
+        }
+    }
+}
+
+fn serialize_scalar_keys_json(frames: &[ScalarKeyframe], v38: bool) -> JsonValue {
     let mut keys = Vec::with_capacity(frames.len());
     for (i, k) in frames.iter().enumerate() {
         let mut e = vec![
@@ -601,7 +639,11 @@ fn serialize_scalar_keys_json(frames: &[ScalarKeyframe]) -> JsonValue {
             ("value", JsonValue::num(k.value)),
         ];
         if let Some(nxt) = frames.get(i + 1) {
-            push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
+            if v38 {
+                push_spine_38_curve(&mut e, k.curve);
+            } else {
+                push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
+            }
         }
         keys.push(JsonValue::obj(e));
     }
@@ -624,7 +666,8 @@ fn parse_scalar_keys_json(arr: &[JsonValue], alt_key: &str, duration: &mut f32) 
     frames
 }
 
-fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
+#[inline(never)]
+fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonValue {
     let skel = &rig.skeleton;
     let mut anim_obj: Vec<(String, JsonValue)> = Vec::new();
 
@@ -634,9 +677,16 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
     for tl in &clip.bone_rotate {
         let mut keys = Vec::with_capacity(tl.frames.len());
         for (i, k) in tl.frames.iter().enumerate() {
-            let mut e = vec![("time", JsonValue::num(k.time)), ("value", JsonValue::num(k.value))];
+            let mut e = vec![
+                ("time", JsonValue::num(k.time)),
+                (if v38 { "angle" } else { "value" }, JsonValue::num(k.value)),
+            ];
             if let Some(nxt) = tl.frames.get(i + 1) {
-                push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
+                if v38 {
+                    push_spine_38_curve(&mut e, k.curve);
+                } else {
+                    push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
+                }
             }
             keys.push(JsonValue::obj(e));
         }
@@ -655,26 +705,30 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
                 ("y", JsonValue::num(k.y)),
             ];
             if let Some(nxt) = tl.frames.get(i + 1) {
-                match k.curve {
-                    Curve::Linear => {}
-                    Curve::Stepped => e.push(("curve", JsonValue::String("stepped".into()))),
-                    Curve::Bezier(c1, c2, c3, c4) => {
-                        let dt = nxt.time - k.time;
-                        let dx = nxt.x - k.x;
-                        let dy = nxt.y - k.y;
-                        e.push((
-                            "curve",
-                            JsonValue::Array(vec![
-                                JsonValue::num(k.time + c1 * dt),
-                                JsonValue::num(k.x + c2 * dx),
-                                JsonValue::num(k.time + c3 * dt),
-                                JsonValue::num(k.x + c4 * dx),
-                                JsonValue::num(k.time + c1 * dt),
-                                JsonValue::num(k.y + c2 * dy),
-                                JsonValue::num(k.time + c3 * dt),
-                                JsonValue::num(k.y + c4 * dy),
-                            ]),
-                        ));
+                if v38 {
+                    push_spine_38_curve(&mut e, k.curve);
+                } else {
+                    match k.curve {
+                        Curve::Linear => {}
+                        Curve::Stepped => e.push(("curve", JsonValue::String("stepped".into()))),
+                        Curve::Bezier(c1, c2, c3, c4) => {
+                            let dt = nxt.time - k.time;
+                            let dx = nxt.x - k.x;
+                            let dy = nxt.y - k.y;
+                            e.push((
+                                "curve",
+                                JsonValue::Array(vec![
+                                    JsonValue::num(k.time + c1 * dt),
+                                    JsonValue::num(k.x + c2 * dx),
+                                    JsonValue::num(k.time + c3 * dt),
+                                    JsonValue::num(k.x + c4 * dx),
+                                    JsonValue::num(k.time + c1 * dt),
+                                    JsonValue::num(k.y + c2 * dy),
+                                    JsonValue::num(k.time + c3 * dt),
+                                    JsonValue::num(k.y + c4 * dy),
+                                ]),
+                            ));
+                        }
                     }
                 }
             }
@@ -694,11 +748,12 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
                 ("x", JsonValue::num(k.x)),
                 ("y", JsonValue::num(k.y)),
             ];
-            if let Some(nxt) = tl.frames.get(i + 1)
-                && matches!(k.curve, Curve::Stepped)
-            {
-                let _ = nxt;
-                e.push(("curve", JsonValue::String("stepped".into())));
+            if tl.frames.get(i + 1).is_some() {
+                if v38 {
+                    push_spine_38_curve(&mut e, k.curve);
+                } else if matches!(k.curve, Curve::Stepped) {
+                    e.push(("curve", JsonValue::String("stepped".into())));
+                }
             }
             keys.push(JsonValue::obj(e));
         }
@@ -710,12 +765,16 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
 
     for tl in &clip.bone_shear {
         let mut keys = Vec::with_capacity(tl.frames.len());
-        for k in &tl.frames {
-            keys.push(JsonValue::obj(vec![
+        for (i, k) in tl.frames.iter().enumerate() {
+            let mut e = vec![
                 ("time", JsonValue::num(k.time)),
                 ("x", JsonValue::num(k.x)),
                 ("y", JsonValue::num(k.y)),
-            ]));
+            ];
+            if v38 && tl.frames.get(i + 1).is_some() {
+                push_spine_38_curve(&mut e, k.curve);
+            }
+            keys.push(JsonValue::obj(e));
         }
         bone_timelines
             .entry(tl.bone_index)
@@ -729,7 +788,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
         let entries: Vec<(String, JsonValue)> = b_indices
             .into_iter()
             .filter_map(|bi| {
-                let bname = skel.bones[bi].name.clone();
+                let bname = skel.bones.get(bi)?.name.clone();
                 bone_timelines
                     .remove(&bi)
                     .map(|tl| (bname, JsonValue::Object(tl)))
@@ -744,30 +803,14 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
         let keys: Vec<JsonValue> = tl
             .frames
             .iter()
-            .map(|k| {
-                JsonValue::obj(vec![
-                    ("time", JsonValue::num(k.time)),
-                    ("color", JsonValue::String(k.color.to_hex_string())),
-                ])
-            })
-            .collect();
-        slot_timelines
-            .entry(tl.slot_index)
-            .or_default()
-            .push(("rgba".into(), JsonValue::Array(keys)));
-    }
-    for tl in &clip.slot_two_color {
-        let keys: Vec<JsonValue> = tl
-            .frames
-            .iter()
-            .map(|k| {
+            .enumerate()
+            .map(|(i, k)| {
                 let mut e = vec![
                     ("time", JsonValue::num(k.time)),
-                    ("light", JsonValue::String(k.light.to_hex_string())),
-                    ("dark", JsonValue::String(k.dark.to_rgb_hex_string())),
+                    ("color", JsonValue::String(k.color.to_hex_string())),
                 ];
-                if matches!(k.curve, Curve::Stepped) {
-                    e.push(("curve", JsonValue::String("stepped".into())));
+                if v38 && tl.frames.get(i + 1).is_some() {
+                    push_spine_38_curve(&mut e, k.curve);
                 }
                 JsonValue::obj(e)
             })
@@ -775,7 +818,33 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
         slot_timelines
             .entry(tl.slot_index)
             .or_default()
-            .push(("rgba2".into(), JsonValue::Array(keys)));
+            .push((if v38 { "color" } else { "rgba" }.into(), JsonValue::Array(keys)));
+    }
+    for tl in &clip.slot_two_color {
+        let keys: Vec<JsonValue> = tl
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let mut e = vec![
+                    ("time", JsonValue::num(k.time)),
+                    ("light", JsonValue::String(k.light.to_hex_string())),
+                    ("dark", JsonValue::String(k.dark.to_rgb_hex_string())),
+                ];
+                if tl.frames.get(i + 1).is_some() {
+                    if v38 {
+                        push_spine_38_curve(&mut e, k.curve);
+                    } else if matches!(k.curve, Curve::Stepped) {
+                        e.push(("curve", JsonValue::String("stepped".into())));
+                    }
+                }
+                JsonValue::obj(e)
+            })
+            .collect();
+        slot_timelines
+            .entry(tl.slot_index)
+            .or_default()
+            .push((if v38 { "twoColor" } else { "rgba2" }.into(), JsonValue::Array(keys)));
     }
     for tl in &clip.slot_attachment {
         let keys: Vec<JsonValue> = tl
@@ -880,10 +949,12 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
     if !deform_slots.is_empty() {
         let mut by_slot: HashMap<String, Vec<(String, JsonValue)>> = HashMap::new();
         for ((sname, aname), keys) in deform_slots {
-            by_slot.entry(sname).or_default().push((
-                aname,
-                JsonValue::obj(vec![("deform", JsonValue::Array(keys))]),
-            ));
+            let val = if v38 {
+                JsonValue::Array(keys)
+            } else {
+                JsonValue::obj(vec![("deform", JsonValue::Array(keys))])
+            };
+            by_slot.entry(sname).or_default().push((aname, val));
         }
         let mut slot_entries: Vec<(String, JsonValue)> = by_slot
             .into_iter()
@@ -894,7 +965,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
             .collect();
         slot_entries.sort_by(|a, b| a.0.cmp(&b.0));
         anim_obj.push((
-            "attachments".into(),
+            if v38 { "deform" } else { "attachments" }.into(),
             JsonValue::obj(vec![("default", JsonValue::Object(slot_entries))]),
         ));
     }
@@ -944,46 +1015,58 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
             let mix_tl = clip.path_mix.iter().find(|t| t.path_index == pi);
             let mut sub: Vec<(String, JsonValue)> = Vec::new();
             if let Some(tl) = pos_tl {
-                sub.push(("position".into(), serialize_scalar_keys_json(&tl.frames)));
+                sub.push(("position".into(), serialize_scalar_keys_json(&tl.frames, v38)));
             }
             if let Some(tl) = sp_tl {
-                sub.push(("spacing".into(), serialize_scalar_keys_json(&tl.frames)));
+                sub.push(("spacing".into(), serialize_scalar_keys_json(&tl.frames, v38)));
             }
             if let Some(tl) = mix_tl {
                 let mut keys = Vec::with_capacity(tl.frames.len());
                 for (i, k) in tl.frames.iter().enumerate() {
-                    let mut e = vec![
-                        ("time", JsonValue::num(k.time)),
-                        ("mixRotate", JsonValue::num(k.mix_rotate)),
-                        ("mixX", JsonValue::num(k.mix_x)),
-                        ("mixY", JsonValue::num(k.mix_y)),
-                    ];
+                    let mut e = if v38 {
+                        vec![
+                            ("time", JsonValue::num(k.time)),
+                            ("rotateMix", JsonValue::num(k.mix_rotate)),
+                            ("translateMix", JsonValue::num(k.mix_x)),
+                        ]
+                    } else {
+                        vec![
+                            ("time", JsonValue::num(k.time)),
+                            ("mixRotate", JsonValue::num(k.mix_rotate)),
+                            ("mixX", JsonValue::num(k.mix_x)),
+                            ("mixY", JsonValue::num(k.mix_y)),
+                        ]
+                    };
                     if let Some(nxt) = tl.frames.get(i + 1) {
-                        match k.curve {
-                            Curve::Linear => {}
-                            Curve::Stepped => e.push(("curve", JsonValue::String("stepped".into()))),
-                            Curve::Bezier(c1, c2, c3, c4) => {
-                                let dt = nxt.time - k.time;
-                                let dr = nxt.mix_rotate - k.mix_rotate;
-                                let dx = nxt.mix_x - k.mix_x;
-                                let dy = nxt.mix_y - k.mix_y;
-                                e.push((
-                                    "curve",
-                                    JsonValue::Array(vec![
-                                        JsonValue::num(k.time + c1 * dt),
-                                        JsonValue::num(k.mix_rotate + c2 * dr),
-                                        JsonValue::num(k.time + c3 * dt),
-                                        JsonValue::num(k.mix_rotate + c4 * dr),
-                                        JsonValue::num(k.time + c1 * dt),
-                                        JsonValue::num(k.mix_x + c2 * dx),
-                                        JsonValue::num(k.time + c3 * dt),
-                                        JsonValue::num(k.mix_x + c4 * dx),
-                                        JsonValue::num(k.time + c1 * dt),
-                                        JsonValue::num(k.mix_y + c2 * dy),
-                                        JsonValue::num(k.time + c3 * dt),
-                                        JsonValue::num(k.mix_y + c4 * dy),
-                                    ]),
-                                ));
+                        if v38 {
+                            push_spine_38_curve(&mut e, k.curve);
+                        } else {
+                            match k.curve {
+                                Curve::Linear => {}
+                                Curve::Stepped => e.push(("curve", JsonValue::String("stepped".into()))),
+                                Curve::Bezier(c1, c2, c3, c4) => {
+                                    let dt = nxt.time - k.time;
+                                    let dr = nxt.mix_rotate - k.mix_rotate;
+                                    let dx = nxt.mix_x - k.mix_x;
+                                    let dy = nxt.mix_y - k.mix_y;
+                                    e.push((
+                                        "curve",
+                                        JsonValue::Array(vec![
+                                            JsonValue::num(k.time + c1 * dt),
+                                            JsonValue::num(k.mix_rotate + c2 * dr),
+                                            JsonValue::num(k.time + c3 * dt),
+                                            JsonValue::num(k.mix_rotate + c4 * dr),
+                                            JsonValue::num(k.time + c1 * dt),
+                                            JsonValue::num(k.mix_x + c2 * dx),
+                                            JsonValue::num(k.time + c3 * dt),
+                                            JsonValue::num(k.mix_x + c4 * dx),
+                                            JsonValue::num(k.time + c1 * dt),
+                                            JsonValue::num(k.mix_y + c2 * dy),
+                                            JsonValue::num(k.time + c3 * dt),
+                                            JsonValue::num(k.mix_y + c4 * dy),
+                                        ]),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1000,8 +1083,8 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
         }
     }
 
-    // 4c. Physics constraint timelines (Spine 4.2 "physics": { "<name>": { reset, wind, gravity, mix, ... } })
-    if !clip.physics.is_empty() {
+    // 4c. Physics constraint timelines (Spine 4.2 only; omitted in Spine 3.8)
+    if !v38 && !clip.physics.is_empty() {
         let mut ph_idxs: Vec<usize> = clip.physics.iter().map(|t| t.physics_index).collect();
         ph_idxs.sort_unstable();
         ph_idxs.dedup();
@@ -1022,7 +1105,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
                 } else {
                     sub.push((
                         tl.property.as_spine_key().into(),
-                        serialize_scalar_keys_json(&tl.frames),
+                        serialize_scalar_keys_json(&tl.frames, false),
                     ));
                 }
             }
@@ -1125,13 +1208,25 @@ pub fn export_spine_bundle(
     out_dir: impl AsRef<Path>,
     base_name: &str,
 ) -> Result<String, String> {
-    let out_dir = out_dir.as_ref();
-    std::fs::create_dir_all(out_dir).map_err(|e| format!("create spine dir: {e}"))?;
-    let json_val = export_spine_json_value(rig);
-    let json_str = json_val.to_json_string(true);
-    // Self-check round-trip schema validation before writing!
-    validate_spine_json(&json_str)?;
+    export_spine_bundle_versioned(rig, atlas, out_dir.as_ref(), base_name, false)
+}
 
+/// Export a Spine 4.2 (`v38 == false`) or classic Spine 3.8.99 (`v38 == true`) runtime bundle.
+pub fn export_spine_bundle_versioned(
+    rig: &RigAsset,
+    atlas: &TextureAtlas,
+    out_dir: &Path,
+    base_name: &str,
+    v38: bool,
+) -> Result<String, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create spine dir: {e}"))?;
+    let json_str = if v38 {
+        export_spine_38_json(rig)
+    } else {
+        let s = export_spine_json_value(rig).to_json_string(true);
+        validate_spine_json(&s)?;
+        s
+    };
     std::fs::write(out_dir.join(format!("{base_name}.json")), &json_str)
         .map_err(|e| format!("write spine json: {e}"))?;
     atlas.save(out_dir, &format!("{base_name}.atlas"))?;
@@ -3439,5 +3534,87 @@ mod tests {
         let rt_skel = crate::spine_skel::import_spine_skel(&skel_bytes, "wyvern_skel").expect("reimport skel");
         assert!((rt_skel.skeleton.bones[1].rotation - (-30.0)).abs() < 1e-4);
         assert!((rt_skel.animations[0].bone_rotate[0].frames[1].value - (-45.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn export_spine_38_json_emits_angle_color_normalized_bezier_and_omits_physics() {
+        use crate::animation::{
+            AnimationClip, ColorKeyframe, Curve, RigAsset, ScalarKeyframe, SlotColorTimeline,
+            Vec2Keyframe,
+        };
+        use crate::constraints::ConstraintRig;
+        use crate::physics::PhysicsConstraintData;
+        use crate::skeleton::{BoneData, InheritMode, SkeletonData, SlotData};
+
+        let mut skel = SkeletonData::new("classic_hero");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let mut arm_b = BoneData::new("arm", Some(root)).with_length(40.0);
+        arm_b.inherit = InheritMode::NoRotationOrReflection;
+        let arm = skel.add_bone(arm_b);
+        let slot = skel.add_slot(SlotData::new("sword", arm));
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("slash", 1.0, false);
+        clip.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::Bezier(0.25, 0.1, 0.75, 0.9)),
+                ScalarKeyframe::new(1.0, 90.0, Curve::Linear),
+            ],
+        );
+        clip.add_translate(
+            arm,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Bezier(0.2, 0.0, 0.8, 1.0)),
+                Vec2Keyframe::new(1.0, 20.0, -10.0, Curve::Linear),
+            ],
+        );
+        clip.slot_color.push(SlotColorTimeline {
+            slot_index: slot,
+            frames: vec![ColorKeyframe {
+                time: 0.0,
+                color: Color::from_rgba8(255, 128, 0, 255),
+                curve: Curve::Linear,
+            }],
+        });
+        let mut constraints = ConstraintRig::default();
+        constraints.physics.push(PhysicsConstraintData::new("cape", arm));
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let s38 = export_spine_38_json(&rig);
+        let root_v = parse_json(&s38).expect("valid JSON");
+        assert_eq!(
+            root_v.get("skeleton").and_then(|s| s.get("spine")).and_then(|v| v.as_str()),
+            Some("3.8.99")
+        );
+        assert!(root_v.get("physics").is_none(), "Spine 3.8 must omit physics array");
+        let bones = root_v.get("bones").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(bones[1].get("transform").and_then(|v| v.as_str()), Some("noRotationOrReflection"));
+        assert!(bones[1].get("inherit").is_none());
+
+        let slash = root_v.get("animations").and_then(|a| a.get("slash")).unwrap();
+        let rot0 = &slash.get("bones").and_then(|b| b.get("arm")).and_then(|a| a.get("rotate")).and_then(|v| v.as_array()).unwrap()[0];
+        assert!(rot0.get("angle").is_some(), "Spine 3.8 rotate must use 'angle'");
+        assert!(rot0.get("value").is_none());
+        let curve = rot0.get("curve").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(curve.len(), 4);
+        assert!((curve[0].as_f64().unwrap() - 0.25).abs() < 1e-4);
+        assert!((curve[1].as_f64().unwrap() - 0.10).abs() < 1e-4);
+        assert!((curve[2].as_f64().unwrap() - 0.75).abs() < 1e-4);
+        assert!((curve[3].as_f64().unwrap() - 0.90).abs() < 1e-4);
+
+        let tr0 = &slash.get("bones").and_then(|b| b.get("arm")).and_then(|a| a.get("translate")).and_then(|v| v.as_array()).unwrap()[0];
+        assert_eq!(tr0.get("curve").and_then(|v| v.as_array()).map(<[_]>::len), Some(4));
+
+        let slot_tl = slash.get("slots").and_then(|s| s.get("sword")).unwrap();
+        assert!(slot_tl.get("color").is_some(), "Spine 3.8 slot color must use 'color'");
+        assert!(slot_tl.get("rgba").is_none());
+        let col0 = &slot_tl.get("color").and_then(|v| v.as_array()).unwrap()[0];
+        assert_eq!(col0.get("color").and_then(|v| v.as_str()), Some("ff8000ff"));
     }
 }
