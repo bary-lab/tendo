@@ -9,6 +9,7 @@ use tendo::animation::{
     count_clip_keyframes, event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet,
     extract_frame_hitboxes, filter_clips, format_event_cue_sheet_csv, heal_loop_seam, merge_clips,
     mirror_rig_x, optimize_rig, prune_rig_assets, retarget_animation, retime_clip, scale_rig,
+    slice_clip,
 };
 use tendo::atlas::{scale_atlas, unpack_atlas_file};
 use tendo::autorig::infer_auto_rig_from_path;
@@ -23,9 +24,10 @@ use tendo::export::export_video_ffmpeg;
 #[cfg(feature = "vector-synth")]
 use tendo::export::export_sprite_sheet;
 use tendo::export::{
-    SheetAnimTag, build_html_inspector_bundle, export_css_sprite_animation,
+    BindingLang, SheetAnimTag, build_html_inspector_bundle, export_css_sprite_animation,
     export_engine_sprite_sheets, export_godot_spriteframes_tres, export_html_preview_with_params,
     export_png_sequence, export_rig_svg, export_sprite_sheet_ex, export_unity_sprite_meta,
+    generate_bindings,
 };
 use tendo::lipsync::{
     LipSyncConfig, generate_lipsync_clip, lipsync_to_json, lipsync_to_tendo_dsl,
@@ -71,6 +73,8 @@ USAGE:
   tendo auto-weight  <in.tendo|json|skel> --slot <slot> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] --out <out.json|skel> [--json]
   tendo auto-anim    <in.tendo|json|skel> --kind idle|walk|run|jump|attack|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out.json|skel> [--json]
   tendo prune        <in.tendo|json|skel> [--keep-dead-bones] [--keep-empty-slots] [--keep-unused-events] --out <out.json|skel> [--json]
+  tendo slice        <in.tendo|json|skel> --clip <name> --start <sec> --end <sec> --name <new_clip> [--only] --out <out.json|skel>
+  tendo codegen      <in.tendo|json|skel> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]
   tendo convert      <in.tendo|json|skel> --out <out.json|skel> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
   tendo rig-svg      <in.tendo|json|skel> [--clip <name>] [--time 0.0] --out <rig.svg>
   tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
@@ -1316,6 +1320,56 @@ fn run_prune(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_slice(args: &[String]) -> Result<(), String> {
+    let input_path = args.first().ok_or(
+        "usage: tendo slice <in> --clip <name> --start <sec> --end <sec> --name <new_clip> [--only] --out <out>",
+    )?;
+    let clip_name = flag_value(args, "--clip").ok_or("missing --clip <name>")?;
+    let start_s: f32 = flag_value(args, "--start")
+        .ok_or("missing --start <sec>")?
+        .parse()
+        .map_err(|_| "invalid --start value".to_string())?;
+    let end_s: f32 = flag_value(args, "--end")
+        .ok_or("missing --end <sec>")?
+        .parse()
+        .map_err(|_| "invalid --end value".to_string())?;
+    let out_name = flag_value(args, "--name").ok_or("missing --name <new_clip>")?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let only = has_flag(args, "--only");
+    let v38 = parse_spine_v38(args)?;
+
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let sliced = slice_clip(&rig, clip_name, start_s, end_s, out_name)?;
+    let dur = sliced.duration;
+    if only {
+        rig.animations = vec![sliced];
+    } else if let Some(existing) = rig.animations.iter_mut().find(|a| a.name == sliced.name) {
+        *existing = sliced;
+    } else {
+        rig.animations.push(sliced);
+    }
+    let sz = write_rig_output_ver(&rig, out_path, v38)?;
+    println!("slice -> {out_path} ({out_name}, {dur:.3}s, {sz} B)");
+    Ok(())
+}
+
+fn run_codegen(args: &[String]) -> Result<(), String> {
+    let input_path = args.first().ok_or(
+        "usage: tendo codegen <in> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]",
+    )?;
+    let lang = BindingLang::parse(flag_value(args, "--lang").ok_or("missing --lang rust|ts|csharp|gdscript")?)?;
+    let prefix = flag_value(args, "--name");
+    let (rig, _) = load_rig_for_inspection(input_path, args)?;
+    let code = generate_bindings(&rig, lang, prefix);
+    if let Some(out_path) = flag_value(args, "--out") {
+        write_text_file(out_path, &code)?;
+        println!("codegen -> {out_path} ({} B)", code.len());
+    } else {
+        print!("{code}");
+    }
+    Ok(())
+}
+
 fn detect_input_format(path: &str) -> &'static str {
     let p = Path::new(path);
     match p.extension().and_then(|e| e.to_str()) {
@@ -1977,6 +2031,8 @@ fn main() -> ExitCode {
         "auto-weight" => run_auto_weight(&args[1..]),
         "auto-anim" => run_auto_anim(&args[1..]),
         "prune" => run_prune(&args[1..]),
+        "slice" => run_slice(&args[1..]),
+        "codegen" => run_codegen(&args[1..]),
         "convert" => run_convert(&args[1..]),
         "rig-svg" => run_rig_svg(&args[1..]),
         "events" => run_events(&args[1..]),

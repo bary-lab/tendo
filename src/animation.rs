@@ -5072,6 +5072,485 @@ pub fn prune_rig_assets(rig: &RigAsset, opts: PruneOptions) -> (RigAsset, PruneR
     (out, report)
 }
 
+/// Exact de Casteljau subdivision of a normalized Spine cubic Bézier easing curve
+/// `(0,0) - (cx1,cy1) - (cx2,cy2) - (1,1)` at horizontal fraction `target_x ∈ (0, 1)`.
+/// Returns `(left_curve, mid_y, right_curve)`.
+fn split_bezier_at_x(cx1: f32, cy1: f32, cx2: f32, cy2: f32, target_x: f32) -> (Curve, f32, Curve) {
+    let bx = |u: f32| {
+        let iu = 1.0 - u;
+        3.0 * iu * iu * u * cx1 + 3.0 * iu * u * u * cx2 + u * u * u
+    };
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let mut u = target_x.clamp(0.0, 1.0);
+    for _ in 0..24 {
+        let x = bx(u);
+        if (x - target_x).abs() < 1e-6 {
+            break;
+        }
+        if x < target_x {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    let lerp = |a: f32, b: f32| a + (b - a) * u;
+    let x01 = lerp(0.0, cx1);
+    let y01 = lerp(0.0, cy1);
+    let x12 = lerp(cx1, cx2);
+    let y12 = lerp(cy1, cy2);
+    let x23 = lerp(cx2, 1.0);
+    let y23 = lerp(cy2, 1.0);
+    let x012 = lerp(x01, x12);
+    let y012 = lerp(y01, y12);
+    let x123 = lerp(x12, x23);
+    let y123 = lerp(y12, y23);
+    let mx = lerp(x012, x123);
+    let my = lerp(y012, y123);
+
+    let left = if mx > 1e-4 && my.abs() > 1e-4 {
+        Curve::Bezier(x01 / mx, y01 / my, x012 / mx, y012 / my)
+    } else {
+        Curve::Linear
+    };
+    let rx = 1.0 - mx;
+    let ry = 1.0 - my;
+    let right = if rx > 1e-4 && ry.abs() > 1e-4 {
+        Curve::Bezier((x123 - mx) / rx, (y123 - my) / ry, (x23 - mx) / rx, (y23 - my) / ry)
+    } else {
+        Curve::Linear
+    };
+    (left, my, right)
+}
+
+enum SliceStep {
+    Copy { idx: usize, time: f32, curve: Curve },
+    Lerp { i0: usize, i1: usize, y: f32, time: f32, curve: Curve },
+}
+
+/// Non-generic slice plan shared across all curved keyframe types (prevents 6x monomorphization).
+#[inline(never)]
+fn compute_slice_plan(times: &[f32], curves: &[Curve], start_s: f32, end_s: f32) -> Vec<SliceStep> {
+    let n = times.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let eps = 1e-5f32;
+    let dur = (end_s - start_s).max(0.0);
+    let get_c = |i: usize| curves.get(i).copied().unwrap_or(Curve::Linear);
+
+    let cut_at = |t_cut: f32| -> (SliceStep, Option<Curve>) {
+        let t0 = times.first().copied().unwrap_or(0.0);
+        if t_cut <= t0 + eps || n == 1 {
+            return (
+                SliceStep::Copy { idx: 0, time: 0.0, curve: get_c(0) },
+                None,
+            );
+        }
+        for i in 0..(n - 1) {
+            let ta = times.get(i).copied().unwrap_or(0.0);
+            let tb = times.get(i + 1).copied().unwrap_or(ta);
+            if t_cut <= tb + eps {
+                if (t_cut - tb).abs() <= eps {
+                    return (
+                        SliceStep::Copy { idx: i + 1, time: 0.0, curve: get_c(i + 1) },
+                        Some(get_c(i)),
+                    );
+                }
+                let span = (tb - ta).max(1e-6);
+                let frac = ((t_cut - ta) / span).clamp(0.0, 1.0);
+                return match get_c(i) {
+                    Curve::Stepped => (
+                        SliceStep::Copy { idx: i, time: 0.0, curve: Curve::Stepped },
+                        Some(Curve::Stepped),
+                    ),
+                    Curve::Linear => (
+                        SliceStep::Lerp { i0: i, i1: i + 1, y: frac, time: 0.0, curve: Curve::Linear },
+                        Some(Curve::Linear),
+                    ),
+                    Curve::Bezier(x1, y1, x2, y2) => {
+                        let (lc, my, rc) = split_bezier_at_x(x1, y1, x2, y2, frac);
+                        (
+                            SliceStep::Lerp { i0: i, i1: i + 1, y: my, time: 0.0, curve: rc },
+                            Some(lc),
+                        )
+                    }
+                };
+            }
+        }
+        (
+            SliceStep::Copy { idx: n - 1, time: 0.0, curve: Curve::Linear },
+            Some(Curve::Linear),
+        )
+    };
+
+    let interior: Vec<usize> = times
+        .iter()
+        .enumerate()
+        .filter(|&(_, &tk)| tk > start_s + eps && tk < end_s - eps)
+        .map(|(i, _)| i)
+        .collect();
+
+    let (mut s_start, _) = cut_at(start_s);
+    let (mut s_end, c_into_end) = cut_at(end_s);
+    match &mut s_end {
+        SliceStep::Copy { time, curve, .. } | SliceStep::Lerp { time, curve, .. } => {
+            *time = dur;
+            *curve = Curve::Linear;
+        }
+    }
+
+    if interior.is_empty() {
+        for i in 0..n.saturating_sub(1) {
+            let ta = times.get(i).copied().unwrap_or(0.0);
+            let tb = times.get(i + 1).copied().unwrap_or(ta);
+            if start_s >= ta - eps && end_s <= tb + eps && tb > ta + eps {
+                let span = (tb - ta).max(1e-6);
+                let f0 = ((start_s - ta) / span).clamp(0.0, 1.0);
+                let f1 = ((end_s - ta) / span).clamp(0.0, 1.0);
+                if let Curve::Bezier(x1, y1, x2, y2) = get_c(i) {
+                    let (_, my0, right) = split_bezier_at_x(x1, y1, x2, y2, f0);
+                    let rel = if 1.0 - f0 > 1e-5 {
+                        ((f1 - f0) / (1.0 - f0)).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    if let Curve::Bezier(rx1, ry1, rx2, ry2) = right {
+                        let (mid_c, rmy, _) = split_bezier_at_x(rx1, ry1, rx2, ry2, rel);
+                        let my1 = lerp_f32(my0, 1.0, rmy);
+                        return vec![
+                            SliceStep::Lerp { i0: i, i1: i + 1, y: my0, time: 0.0, curve: mid_c },
+                            SliceStep::Lerp { i0: i, i1: i + 1, y: my1, time: dur, curve: Curve::Linear },
+                        ];
+                    }
+                    let mut dense = Vec::with_capacity(9);
+                    for k in 0..=8 {
+                        let u = k as f32 / 8.0;
+                        let y = Curve::Bezier(x1, y1, x2, y2).evaluate(f0 + (f1 - f0) * u);
+                        dense.push(SliceStep::Lerp { i0: i, i1: i + 1, y, time: dur * u, curve: Curve::Linear });
+                    }
+                    return dense;
+                }
+            }
+        }
+        return vec![s_start, s_end];
+    }
+
+    if start_s < times.first().copied().unwrap_or(0.0) - eps {
+        match &mut s_start {
+            SliceStep::Copy { curve, .. } | SliceStep::Lerp { curve, .. } => {
+                *curve = Curve::Linear;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(interior.len() + 2);
+    out.push(s_start);
+    for (pos, &i) in interior.iter().enumerate() {
+        let tk = times.get(i).copied().unwrap_or(start_s) - start_s;
+        let curve = if pos + 1 == interior.len() {
+            c_into_end.unwrap_or_else(|| get_c(i))
+        } else {
+            get_c(i)
+        };
+        out.push(SliceStep::Copy { idx: i, time: tk, curve });
+    }
+    out.push(s_end);
+    out
+}
+
+/// Apply [`compute_slice_plan`] to any curved keyframe slice.
+fn slice_curved_frames<T, V, FTime, FVal, FCurve, FMake, FLerp>(
+    frames: &[T],
+    (start_s, end_s): (f32, f32),
+    get_time: FTime,
+    get_val: FVal,
+    get_curve: FCurve,
+    make: FMake,
+    lerp_val: FLerp,
+) -> Vec<T>
+where
+    FTime: Fn(&T) -> f32,
+    FVal: Fn(&T) -> V,
+    FCurve: Fn(&T) -> Curve,
+    FMake: Fn(f32, V, Curve) -> T,
+    FLerp: Fn(&V, &V, f32) -> V,
+{
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let times: Vec<f32> = frames.iter().map(&get_time).collect();
+    let curves: Vec<Curve> = frames.iter().map(&get_curve).collect();
+    let plan = compute_slice_plan(&times, &curves, start_s, end_s);
+    plan.into_iter()
+        .filter_map(|step| match step {
+            SliceStep::Copy { idx, time, curve } => {
+                frames.get(idx).map(|k| make(time, get_val(k), curve))
+            }
+            SliceStep::Lerp { i0, i1, y, time, curve } => {
+                let a = get_val(frames.get(i0)?);
+                let b = get_val(frames.get(i1)?);
+                Some(make(time, lerp_val(&a, &b, y), curve))
+            }
+        })
+        .collect()
+}
+
+fn slice_scalar_frames(frames: &[ScalarKeyframe], start_s: f32, end_s: f32) -> Vec<ScalarKeyframe> {
+    slice_curved_frames(
+        frames,
+        (start_s, end_s),
+        |k| k.time,
+        |k| k.value,
+        |k| k.curve,
+        ScalarKeyframe::new,
+        |&a, &b, t| lerp_f32(a, b, t),
+    )
+}
+
+fn slice_vec2_frames(frames: &[Vec2Keyframe], start_s: f32, end_s: f32) -> Vec<Vec2Keyframe> {
+    slice_curved_frames(
+        frames,
+        (start_s, end_s),
+        |k| k.time,
+        |k| (k.x, k.y),
+        |k| k.curve,
+        |t, (x, y), c| Vec2Keyframe::new(t, x, y, c),
+        |&(ax, ay), &(bx, by), t| (lerp_f32(ax, bx, t), lerp_f32(ay, by, t)),
+    )
+}
+
+/// Extract an exact sub-clip over `[start_s, end_s]` from `clip_name` in `rig`, shifting all
+/// timestamps by `-start_s` into `[0, end_s - start_s]` and preserving exact Bézier easing,
+/// bone/slot/constraint/deform/drawOrder/event timelines within `< 1e-3` pose fidelity.
+pub fn slice_clip(
+    rig: &RigAsset,
+    clip_name: &str,
+    start_s: f32,
+    end_s: f32,
+    out_name: &str,
+) -> Result<AnimationClip, String> {
+    let idx = rig
+        .find_animation(clip_name)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    let src = rig
+        .animations
+        .get(idx)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s <= start_s + 1e-5 {
+        return Err(format!(
+            "invalid slice range [{start_s}, {end_s}] (expected 0 <= start < end)"
+        ));
+    }
+    if start_s >= src.duration - 1e-5 {
+        return Err(format!(
+            "slice --start {start_s} exceeds clip '{clip_name}' duration {}",
+            src.duration
+        ));
+    }
+    let end_clamped = end_s.min(src.duration);
+    let new_dur = (end_clamped - start_s).max(1e-4);
+    let name = if out_name.trim().is_empty() {
+        format!("{clip_name}_slice")
+    } else {
+        out_name.trim().to_string()
+    };
+    let eps = 1e-5f32;
+
+    let mut out = AnimationClip::new(&name, new_dur, false);
+    for tl in &src.bone_rotate {
+        out.bone_rotate.push(BoneRotateTimeline {
+            bone_index: tl.bone_index,
+            frames: slice_scalar_frames(&tl.frames, start_s, end_clamped),
+        });
+    }
+    for tl in &src.bone_translate {
+        out.bone_translate.push(BoneTranslateTimeline {
+            bone_index: tl.bone_index,
+            frames: slice_vec2_frames(&tl.frames, start_s, end_clamped),
+        });
+    }
+    for tl in &src.bone_scale {
+        out.bone_scale.push(BoneScaleTimeline {
+            bone_index: tl.bone_index,
+            frames: slice_vec2_frames(&tl.frames, start_s, end_clamped),
+        });
+    }
+    for tl in &src.bone_shear {
+        out.bone_shear.push(BoneShearTimeline {
+            bone_index: tl.bone_index,
+            frames: slice_vec2_frames(&tl.frames, start_s, end_clamped),
+        });
+    }
+    for tl in &src.slot_color {
+        out.slot_color.push(SlotColorTimeline {
+            slot_index: tl.slot_index,
+            frames: slice_curved_frames(
+                &tl.frames,
+                (start_s, end_clamped),
+                |k| k.time,
+                |k| k.color,
+                |k| k.curve,
+                |time, color, curve| ColorKeyframe { time, color, curve },
+                |a, b, t| Color::new(lerp_f32(a.r, b.r, t), lerp_f32(a.g, b.g, t), lerp_f32(a.b, b.b, t), lerp_f32(a.a, b.a, t)),
+            ),
+        });
+    }
+    for tl in &src.slot_two_color {
+        out.slot_two_color.push(SlotTwoColorTimeline {
+            slot_index: tl.slot_index,
+            frames: slice_curved_frames(
+                &tl.frames,
+                (start_s, end_clamped),
+                |k| k.time,
+                |k| (k.light, k.dark),
+                |k| k.curve,
+                |time, (light, dark), curve| TwoColorKeyframe {
+                    time,
+                    light,
+                    dark,
+                    curve,
+                },
+                |(al, ad), (bl, bd), t| {
+                    (
+                        Color::new(lerp_f32(al.r, bl.r, t), lerp_f32(al.g, bl.g, t), lerp_f32(al.b, bl.b, t), lerp_f32(al.a, bl.a, t)),
+                        Color::new(lerp_f32(ad.r, bd.r, t), lerp_f32(ad.g, bd.g, t), lerp_f32(ad.b, bd.b, t), lerp_f32(ad.a, bd.a, t)),
+                    )
+                },
+            ),
+        });
+    }
+    for tl in &src.slot_attachment {
+        let mut frames = Vec::new();
+        if let Some(active) = tl.frames.iter().rev().find(|k| k.time <= start_s + eps) {
+            frames.push(AttachmentKeyframe::new(0.0, active.attachment.clone()));
+        }
+        for k in &tl.frames {
+            if k.time > start_s + eps && k.time <= end_clamped + eps {
+                frames.push(AttachmentKeyframe::new(k.time - start_s, k.attachment.clone()));
+            }
+        }
+        if !frames.is_empty() {
+            out.slot_attachment.push(SlotAttachmentTimeline {
+                slot_index: tl.slot_index,
+                frames,
+            });
+        }
+    }
+    for tl in &src.blendshapes {
+        out.blendshapes.push(BlendShapeTimeline {
+            slot_name: tl.slot_name.clone(),
+            attachment_name: tl.attachment_name.clone(),
+            shape_name: tl.shape_name.clone(),
+            frames: slice_scalar_frames(&tl.frames, start_s, end_clamped),
+        });
+    }
+    for tl in &src.deforms {
+        out.deforms.push(DeformTimeline {
+            slot_name: tl.slot_name.clone(),
+            attachment_name: tl.attachment_name.clone(),
+            frames: slice_curved_frames(
+                &tl.frames,
+                (start_s, end_clamped),
+                |k| k.time,
+                |k| k.offsets.clone(),
+                |k| k.curve,
+                |time, offsets, curve| DeformKeyframe {
+                    time,
+                    offsets,
+                    curve,
+                },
+                |a, b, t| {
+                    let n = a.len().max(b.len());
+                    (0..n)
+                        .map(|i| {
+                            let va = a.get(i).copied().unwrap_or(Vec2::ZERO);
+                            let vb = b.get(i).copied().unwrap_or(Vec2::ZERO);
+                            va.lerp(vb, t)
+                        })
+                        .collect()
+                },
+            ),
+        });
+    }
+    for tl in &src.ik_mix {
+        out.ik_mix.push(IkMixTimeline {
+            ik_index: tl.ik_index,
+            frames: slice_scalar_frames(&tl.frames, start_s, end_clamped),
+        });
+    }
+    for tl in &src.path_position {
+        out.path_position.push(PathPositionTimeline {
+            path_index: tl.path_index,
+            frames: slice_scalar_frames(&tl.frames, start_s, end_clamped),
+        });
+    }
+    for tl in &src.path_spacing {
+        out.path_spacing.push(PathSpacingTimeline {
+            path_index: tl.path_index,
+            frames: slice_scalar_frames(&tl.frames, start_s, end_clamped),
+        });
+    }
+    for tl in &src.path_mix {
+        out.path_mix.push(PathMixTimeline {
+            path_index: tl.path_index,
+            frames: slice_curved_frames(
+                &tl.frames,
+                (start_s, end_clamped),
+                |k| k.time,
+                |k| (k.mix_rotate, k.mix_x, k.mix_y),
+                |k| k.curve,
+                |time, (mr, mx, my), curve| PathMixKeyframe::new(time, mr, mx, my, curve),
+                |&(ar, ax, ay), &(br, bx, by), t| {
+                    (lerp_f32(ar, br, t), lerp_f32(ax, bx, t), lerp_f32(ay, by, t))
+                },
+            ),
+        });
+    }
+    for tl in &src.physics {
+        let frames = if tl.property == PhysicsProperty::Reset {
+            tl.frames
+                .iter()
+                .filter(|k| k.time >= start_s - eps && k.time <= end_clamped + eps)
+                .map(|k| ScalarKeyframe::new((k.time - start_s).max(0.0), k.value, Curve::Stepped))
+                .collect()
+        } else {
+            slice_scalar_frames(&tl.frames, start_s, end_clamped)
+        };
+        if !frames.is_empty() {
+            out.physics.push(PhysicsTimeline {
+                physics_index: tl.physics_index,
+                property: tl.property,
+                frames,
+            });
+        }
+    }
+    if let Some(active) = src.draw_order.iter().rev().find(|k| k.time <= start_s + eps) {
+        out.draw_order.push(DrawOrderKeyframe {
+            time: 0.0,
+            order: active.order.clone(),
+        });
+    }
+    for k in &src.draw_order {
+        if k.time > start_s + eps && k.time <= end_clamped + eps {
+            out.draw_order.push(DrawOrderKeyframe {
+                time: k.time - start_s,
+                order: k.order.clone(),
+            });
+        }
+    }
+    for ev in &src.events {
+        if ev.time >= start_s - eps && ev.time <= end_clamped + eps {
+            let mut shifted = ev.clone();
+            shifted.time = (ev.time - start_s).max(0.0);
+            out.events.push(shifted);
+        }
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6854,5 +7333,120 @@ mod tests {
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].event, "hit");
         assert!((cues[0].time_sec - 0.8 * 0.48).abs() < 1e-3);
+    }
+
+    #[test]
+    fn slice_clip_preserves_bezier_and_linear_world_pose_under_1e3_and_shifts_events() {
+        let mut s = SkeletonData::new("performer");
+        let root = s.add_bone(BoneData::new("root", None));
+        let arm = s.add_bone(BoneData::new("arm", Some(root)).with_pos(0.0, 20.0).with_length(40.0));
+        s.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("reel", 4.0, false);
+        clip.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.5, 90.0, Curve::SNAPPY),
+                ScalarKeyframe::new(3.0, -45.0, Curve::Linear),
+                ScalarKeyframe::new(4.0, 0.0, Curve::Linear),
+            ],
+        );
+        clip.add_translate(
+            root,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(2.0, 60.0, 20.0, Curve::EASE_OUT),
+                Vec2Keyframe::new(4.0, 0.0, 0.0, Curve::Linear),
+            ],
+        );
+        clip.add_event(EventKeyframe::new(0.3, "early_ignored"));
+        clip.add_event(EventKeyframe::new(1.2, "slash_start"));
+        clip.add_event(EventKeyframe::new(2.1, "slash_hit"));
+        clip.add_event(EventKeyframe::new(3.5, "late_ignored"));
+
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        // Slice strictly across interior Bezier boundaries [0.75, 2.45]!
+        let sliced = slice_clip(&rig, "reel", 0.75, 2.45, "slash_sub").expect("slice_clip");
+        assert_eq!(sliced.name, "slash_sub");
+        assert!((sliced.duration - 1.70).abs() < 1e-4);
+
+        // Events shifted cleanly by -0.75s, out-of-range events excluded
+        assert_eq!(sliced.events.len(), 2);
+        assert_eq!(sliced.events[0].name, "slash_start");
+        assert!((sliced.events[0].time - 0.45).abs() < 1e-4);
+        assert_eq!(sliced.events[1].name, "slash_hit");
+        assert!((sliced.events[1].time - 1.35).abs() < 1e-4);
+
+        // Sample 34 dense points across [0, 1.70]: max world position & rotation error < 1e-3!
+        for i in 0..=34 {
+            let u = sliced.duration * (i as f32 / 34.0);
+            let mut p_orig = SkeletonPose::from_data(&rig.skeleton);
+            let mut p_sub = SkeletonPose::from_data(&rig.skeleton);
+            rig.animations[0].apply(&rig.skeleton, &mut p_orig, None, ApplyParams { time: 0.75 + u, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            sliced.apply(&rig.skeleton, &mut p_sub, None, ApplyParams { time: u, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p_orig.update_world_transforms(&rig.skeleton);
+            p_sub.update_world_transforms(&rig.skeleton);
+            for bi in 0..rig.skeleton.bones.len() {
+                let dp = p_orig.bones[bi].world_origin().distance(p_sub.bones[bi].world_origin());
+                let dr = shortest_angle_delta_deg(
+                    p_orig.bones[bi].world.world_rotation_x_deg(),
+                    p_sub.bones[bi].world.world_rotation_x_deg(),
+                ).abs();
+                assert!(dp < 1e-3, "pos drift at u={u}: {dp}");
+                assert!(dr < 1e-3, "rot drift at u={u}: {dr}");
+            }
+        }
+    }
+
+    #[test]
+    fn slice_clip_preserves_slot_color_attachment_draw_order_and_rejects_invalid_ranges() {
+        use crate::skeleton::SlotData;
+
+        let mut s = SkeletonData::new("actor");
+        let root = s.add_bone(BoneData::new("root", None));
+        s.add_slot(SlotData::new("s0", root));
+        s.add_slot(SlotData::new("s1", root));
+        s.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("act", 2.0, false);
+        clip.add_slot_attachment(
+            0,
+            vec![
+                AttachmentKeyframe::new(0.0, Some("eye_open")),
+                AttachmentKeyframe::new(0.8, Some("eye_blink")),
+                AttachmentKeyframe::new(1.2, Some("eye_wink")),
+            ],
+        );
+        clip.add_draw_order(DrawOrderKeyframe::new(0.2, vec![1, 0]));
+        clip.add_draw_order(DrawOrderKeyframe::new(1.5, vec![0, 1]));
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let sub = slice_clip(&rig, "act", 0.5, 1.6, "mid").expect("slice mid");
+        // Active attachment at t=0.5 ("eye_open") carried to t=0.0, plus blink at 0.3 & wink at 0.7
+        assert_eq!(sub.slot_attachment[0].frames.len(), 3);
+        assert_eq!(sub.slot_attachment[0].frames[0].attachment.as_deref(), Some("eye_open"));
+        assert!((sub.slot_attachment[0].frames[1].time - 0.3).abs() < 1e-4);
+        assert_eq!(sub.slot_attachment[0].frames[1].attachment.as_deref(), Some("eye_blink"));
+        // DrawOrder [1, 0] active at t=0.5 carried to t=0.0, plus [0, 1] at 1.0
+        assert_eq!(sub.draw_order.len(), 2);
+        assert_eq!(sub.draw_order[0].order.as_deref(), Some(&[1, 0][..]));
+        assert!((sub.draw_order[1].time - 1.0).abs() < 1e-4);
+
+        // Invalid ranges fail loudly with zero panic
+        assert!(slice_clip(&rig, "act", 1.5, 1.0, "bad").is_err());
+        assert!(slice_clip(&rig, "act", -0.2, 1.0, "bad").is_err());
+        assert!(slice_clip(&rig, "missing", 0.0, 1.0, "bad").is_err());
     }
 }

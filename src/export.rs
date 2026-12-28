@@ -1878,6 +1878,314 @@ pub fn export_rig_svg(
     Ok(svg.len())
 }
 
+/// Target language for strongly-typed rig/animation/skin/event/socket constant code generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingLang {
+    Rust,
+    TypeScript,
+    CSharp,
+    GdScript,
+}
+
+impl BindingLang {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        if s.eq_ignore_ascii_case("rust") || s.eq_ignore_ascii_case("rs") {
+            Ok(Self::Rust)
+        } else if s.eq_ignore_ascii_case("ts") || s.eq_ignore_ascii_case("typescript") {
+            Ok(Self::TypeScript)
+        } else if s.eq_ignore_ascii_case("csharp") || s.eq_ignore_ascii_case("cs") {
+            Ok(Self::CSharp)
+        } else if s.eq_ignore_ascii_case("gdscript") || s.eq_ignore_ascii_case("gd") {
+            Ok(Self::GdScript)
+        } else {
+            Err(format!(
+                "unknown --lang '{s}' (expected rust|ts|csharp|gdscript)"
+            ))
+        }
+    }
+}
+
+fn sanitize_ident_parts(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch);
+            prev_lower = ch.is_ascii_lowercase();
+        } else {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn to_upper_snake_unique(names: &[String]) -> Vec<(String, String)> {
+    const RESERVED: &[&str] = &[
+        "TYPE", "MATCH", "CLASS", "CONST", "ENUM", "STATIC", "PUBLIC", "DEFAULT", "IN", "SELF",
+        "SUPER", "FN", "LET", "VAR", "VOID", "NULL", "TRUE", "FALSE", "RETURN", "FOR", "IF",
+    ];
+    let mut used: Vec<String> = Vec::with_capacity(names.len());
+    let mut out = Vec::with_capacity(names.len());
+    for raw in names {
+        let parts = sanitize_ident_parts(raw);
+        let mut ident = if parts.is_empty() {
+            "ITEM".to_string()
+        } else {
+            parts
+                .iter()
+                .map(|p| p.to_ascii_uppercase())
+                .collect::<Vec<_>>()
+                .join("_")
+        };
+        if ident.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+            ident.insert(0, '_');
+        }
+        if RESERVED.contains(&ident.as_str()) {
+            ident.push('_');
+        }
+        if used.contains(&ident) {
+            let base = ident.clone();
+            let mut k = 2usize;
+            while used.contains(&format!("{base}_{k}")) {
+                k += 1;
+            }
+            ident = format!("{base}_{k}");
+        }
+        used.push(ident.clone());
+        out.push((ident, raw.clone()));
+    }
+    out
+}
+
+fn to_pascal_ident(raw: &str) -> String {
+    let parts = sanitize_ident_parts(raw);
+    let mut out = String::new();
+    for p in parts {
+        let mut chars = p.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            for c in chars {
+                out.push(c.to_ascii_lowercase());
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Rig");
+    } else if out.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn to_snake_ident(raw: &str) -> String {
+    let parts = sanitize_ident_parts(raw);
+    let mut out = if parts.is_empty() {
+        "rig".to_string()
+    } else {
+        parts
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("_")
+    };
+    if out.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    if matches!(
+        out.as_str(),
+        "type" | "match" | "mod" | "fn" | "self" | "super" | "crate" | "in" | "ref"
+    ) {
+        out.push('_');
+    }
+    out
+}
+
+fn escape_code_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Generate strongly-typed animation (with durations), skin, slot, bone, event, and socket point
+/// constants for Rust (Bevy/Macroquad), TypeScript (PixiJS/Phaser 3), Unity C#, or Godot 4 GDScript.
+pub fn generate_bindings(rig: &RigAsset, lang: BindingLang, prefix_override: Option<&str>) -> String {
+    use crate::skeleton::Attachment;
+    use std::fmt::Write as _;
+
+    let base_name = prefix_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&rig.skeleton.name);
+    let anim_names: Vec<String> = rig.animations.iter().map(|a| a.name.clone()).collect();
+    let mut skins = vec!["default".to_string()];
+    for sk in &rig.skeleton.skins {
+        if !skins.contains(&sk.name) {
+            skins.push(sk.name.clone());
+        }
+    }
+    let slots: Vec<String> = rig.skeleton.slots.iter().map(|s| s.name.clone()).collect();
+    let bones: Vec<String> = rig.skeleton.bones.iter().map(|b| b.name.clone()).collect();
+    let mut events: Vec<String> = rig.skeleton.events.iter().map(|e| e.name.clone()).collect();
+    for clip in &rig.animations {
+        for ev in &clip.events {
+            if !events.contains(&ev.name) {
+                events.push(ev.name.clone());
+            }
+        }
+    }
+    let mut points: Vec<String> = Vec::new();
+    for skin in std::iter::once(&rig.skeleton.default_skin).chain(rig.skeleton.skins.iter()) {
+        for att in skin.attachments.values() {
+            if let Attachment::Point(pt) = att
+                && !points.contains(&pt.name)
+            {
+                points.push(pt.name.clone());
+            }
+        }
+    }
+    crate::math::compact_sort(&mut points);
+
+    let anim_pairs = to_upper_snake_unique(&anim_names);
+    let skin_pairs = to_upper_snake_unique(&skins);
+    let slot_pairs = to_upper_snake_unique(&slots);
+    let bone_pairs = to_upper_snake_unique(&bones);
+    let event_pairs = to_upper_snake_unique(&events);
+    let point_pairs = to_upper_snake_unique(&points);
+
+    let mut out = String::with_capacity(2048);
+    let pascal = to_pascal_ident(base_name);
+    let upper_prefix = to_upper_snake_unique(&[base_name.to_string()])
+        .into_iter()
+        .next()
+        .map(|(id, _)| id)
+        .unwrap_or_else(|| "RIG".into());
+
+    match lang {
+        BindingLang::Rust => {
+            let mod_name = to_snake_ident(base_name);
+            let _ = writeln!(out, "// Auto-generated by tendo codegen for rig \"{}\"", escape_code_str(&rig.skeleton.name));
+            let _ = writeln!(out, "#[allow(dead_code)]");
+            let _ = writeln!(out, "pub mod {mod_name} {{");
+            let write_mod = |buf: &mut String, mname: &str, pairs: &[(String, String)], extra: Option<&[f32]>| {
+                let _ = writeln!(buf, "    pub mod {mname} {{");
+                for (id, raw) in pairs {
+                    let _ = writeln!(buf, "        pub const {id}: &str = \"{}\";", escape_code_str(raw));
+                }
+                if let Some(durs) = extra {
+                    let _ = writeln!(buf, "        pub fn duration(name: &str) -> Option<f32> {{");
+                    let _ = writeln!(buf, "            match name {{");
+                    for ((_, raw), &d) in pairs.iter().zip(durs.iter()) {
+                        let _ = writeln!(buf, "                \"{}\" => Some({d:.6}_f32),", escape_code_str(raw));
+                    }
+                    let _ = writeln!(buf, "                _ => None,");
+                    let _ = writeln!(buf, "            }}");
+                    let _ = writeln!(buf, "        }}");
+                }
+                let _ = writeln!(buf, "    }}");
+            };
+            let durs: Vec<f32> = rig.animations.iter().map(|a| a.duration).collect();
+            write_mod(&mut out, "anims", &anim_pairs, Some(&durs));
+            write_mod(&mut out, "skins", &skin_pairs, None);
+            write_mod(&mut out, "slots", &slot_pairs, None);
+            write_mod(&mut out, "bones", &bone_pairs, None);
+            write_mod(&mut out, "events", &event_pairs, None);
+            write_mod(&mut out, "points", &point_pairs, None);
+            let _ = writeln!(out, "}}");
+        }
+        BindingLang::TypeScript => {
+            let _ = writeln!(out, "// Auto-generated by tendo codegen for rig \"{}\"", escape_code_str(&rig.skeleton.name));
+            let write_ts_obj = |buf: &mut String, suffix: &str, type_suffix: &str, pairs: &[(String, String)]| {
+                let _ = writeln!(buf, "export const {upper_prefix}_{suffix} = {{");
+                for (id, raw) in pairs {
+                    let _ = writeln!(buf, "  {id}: \"{}\",", escape_code_str(raw));
+                }
+                let _ = writeln!(buf, "}} as const;");
+                let _ = writeln!(
+                    buf,
+                    "export type {pascal}{type_suffix} = (typeof {upper_prefix}_{suffix})[keyof typeof {upper_prefix}_{suffix}];"
+                );
+            };
+            write_ts_obj(&mut out, "ANIMS", "Anim", &anim_pairs);
+            let _ = writeln!(out, "export const {upper_prefix}_ANIM_DURATIONS: Record<string, number> = {{");
+            for a in &rig.animations {
+                let _ = writeln!(out, "  \"{}\": {:.6},", escape_code_str(&a.name), a.duration);
+            }
+            let _ = writeln!(out, "}};");
+            write_ts_obj(&mut out, "SKINS", "Skin", &skin_pairs);
+            write_ts_obj(&mut out, "SLOTS", "Slot", &slot_pairs);
+            write_ts_obj(&mut out, "BONES", "Bone", &bone_pairs);
+            write_ts_obj(&mut out, "EVENTS", "Event", &event_pairs);
+            write_ts_obj(&mut out, "POINTS", "Point", &point_pairs);
+        }
+        BindingLang::CSharp => {
+            let _ = writeln!(out, "// Auto-generated by tendo codegen for rig \"{}\"", escape_code_str(&rig.skeleton.name));
+            let _ = writeln!(out, "using System.Collections.Generic;\n");
+            let _ = writeln!(out, "public static class {pascal}Rig {{");
+            let write_cs_cls = |buf: &mut String, cname: &str, pairs: &[(String, String)]| {
+                let _ = writeln!(buf, "    public static class {cname} {{");
+                for (id, raw) in pairs {
+                    let _ = writeln!(buf, "        public const string {id} = \"{}\";", escape_code_str(raw));
+                }
+                let _ = writeln!(buf, "    }}");
+            };
+            write_cs_cls(&mut out, "Anims", &anim_pairs);
+            let _ = writeln!(out, "    public static readonly IReadOnlyDictionary<string, float> AnimDurations = new Dictionary<string, float> {{");
+            for a in &rig.animations {
+                let _ = writeln!(out, "        {{ \"{}\", {:.6}f }},", escape_code_str(&a.name), a.duration);
+            }
+            let _ = writeln!(out, "    }};");
+            write_cs_cls(&mut out, "Skins", &skin_pairs);
+            write_cs_cls(&mut out, "Slots", &slot_pairs);
+            write_cs_cls(&mut out, "Bones", &bone_pairs);
+            write_cs_cls(&mut out, "Events", &event_pairs);
+            write_cs_cls(&mut out, "Points", &point_pairs);
+            let _ = writeln!(out, "}}");
+        }
+        BindingLang::GdScript => {
+            let _ = writeln!(out, "# Auto-generated by tendo codegen for rig \"{}\"", escape_code_str(&rig.skeleton.name));
+            let _ = writeln!(out, "class_name {pascal}Rig\n");
+            let write_gd_dict = |buf: &mut String, dname: &str, pairs: &[(String, String)]| {
+                let _ = writeln!(buf, "const {dname} := {{");
+                for (id, raw) in pairs {
+                    let _ = writeln!(buf, "\t\"{id}\": \"{}\",", escape_code_str(raw));
+                }
+                let _ = writeln!(buf, "}}");
+            };
+            write_gd_dict(&mut out, "ANIMS", &anim_pairs);
+            let _ = writeln!(out, "const ANIM_DURATIONS := {{");
+            for a in &rig.animations {
+                let _ = writeln!(out, "\t\"{}\": {:.6},", escape_code_str(&a.name), a.duration);
+            }
+            let _ = writeln!(out, "}}");
+            write_gd_dict(&mut out, "SKINS", &skin_pairs);
+            write_gd_dict(&mut out, "SLOTS", &slot_pairs);
+            write_gd_dict(&mut out, "BONES", &bone_pairs);
+            write_gd_dict(&mut out, "EVENTS", &event_pairs);
+            write_gd_dict(&mut out, "POINTS", &point_pairs);
+        }
+    }
+    out
+}
+
 /// Export a numbered PNG sequence (`frame_0000.png`, `frame_0001.png`, ...).
 pub fn export_png_sequence(frames: &[RgbaImage], out_dir: impl AsRef<Path>) -> Result<(), String> {
     let dir = out_dir.as_ref();
@@ -2762,6 +3070,88 @@ mod html_tests {
         assert!(svg.contains("IK:arm_ik"));
         assert!(svg.contains("PHYS:antenna_phys"));
         assert!(svg.contains("barrel_tip"));
+    }
+
+    #[test]
+    fn generate_bindings_emits_idiomatic_rust_ts_csharp_and_gdscript_with_durations() {
+        use crate::animation::AnimationClip;
+        use crate::constraints::ConstraintRig;
+        use crate::skeleton::{
+            Attachment, BoneData, EventData, PointAttachment, SkeletonData, Skin, SlotData,
+        };
+
+        let mut skel = SkeletonData::new("cyber_hero");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let arm = skel.add_bone(BoneData::new("sword_arm", Some(root)));
+        skel.add_slot(SlotData::new("weapon", arm));
+        skel.default_skin.insert(
+            "weapon",
+            Attachment::Point(PointAttachment::new("blade_tip", 40.0, 0.0, 0.0)),
+        );
+        skel.skins.push(Skin::new("gold_armor"));
+        skel.events.push(EventData::new("hit_spark"));
+        skel.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![
+                AnimationClip::new("idle", 1.25, true),
+                AnimationClip::new("attack_slash", 0.6, false),
+            ],
+        };
+
+        let rs = generate_bindings(&rig, BindingLang::Rust, None);
+        assert!(rs.contains("pub mod cyber_hero {"));
+        assert!(rs.contains("pub const ATTACK_SLASH: &str = \"attack_slash\";"));
+        assert!(rs.contains("\"idle\" => Some(1.250000_f32),"));
+        assert!(rs.contains("pub const GOLD_ARMOR: &str = \"gold_armor\";"));
+        assert!(rs.contains("pub const HIT_SPARK: &str = \"hit_spark\";"));
+        assert!(rs.contains("pub const BLADE_TIP: &str = \"blade_tip\";"));
+
+        let ts = generate_bindings(&rig, BindingLang::TypeScript, None);
+        assert!(ts.contains("export const CYBER_HERO_ANIMS = {"));
+        assert!(ts.contains("} as const;"));
+        assert!(ts.contains("export type CyberHeroAnim ="));
+        assert!(ts.contains("CYBER_HERO_ANIM_DURATIONS"));
+
+        let cs = generate_bindings(&rig, BindingLang::CSharp, None);
+        assert!(cs.contains("public static class CyberHeroRig {"));
+        assert!(cs.contains("public const string ATTACK_SLASH = \"attack_slash\";"));
+        assert!(cs.contains("public static readonly IReadOnlyDictionary<string, float> AnimDurations"));
+
+        let gd = generate_bindings(&rig, BindingLang::GdScript, None);
+        assert!(gd.contains("class_name CyberHeroRig"));
+        assert!(gd.contains("const ANIMS := {"));
+        assert!(gd.contains("const ANIM_DURATIONS := {"));
+    }
+
+    #[test]
+    fn generate_bindings_sanitizes_keywords_digits_and_collisions_safely() {
+        use crate::animation::AnimationClip;
+        use crate::constraints::ConstraintRig;
+        use crate::skeleton::{BoneData, SkeletonData};
+
+        let mut skel = SkeletonData::new("123-match");
+        skel.add_bone(BoneData::new("root", None));
+        skel.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![
+                AnimationClip::new("match", 0.5, false),
+                AnimationClip::new("2nd-hit", 0.5, false),
+                AnimationClip::new("foo-bar", 0.5, false),
+                AnimationClip::new("foo_bar", 0.5, false),
+            ],
+        };
+        let rs = generate_bindings(&rig, BindingLang::Rust, None);
+        assert!(rs.contains("pub mod _123_match {"));
+        assert!(rs.contains("pub const MATCH_: &str = \"match\";"));
+        assert!(rs.contains("pub const _2ND_HIT: &str = \"2nd-hit\";"));
+        assert!(rs.contains("pub const FOO_BAR: &str = \"foo-bar\";"));
+        assert!(rs.contains("pub const FOO_BAR_2: &str = \"foo_bar\";"));
     }
 }
 

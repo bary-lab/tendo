@@ -607,3 +607,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **946 KB** (`968,480 B`, `<= 960 KB`), `release` (full): **1,094 KB** (`1,119,824 B`, `<= 1.14 MB`, **0 KB growth** vs `v4.5.19`!).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **157/157 full tests** (121 unit + 27 E2E integration + 9 stress/fuzz) & **121/121 lite tests** (113 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.21 — Multi-Engine Typed Codegen (`tendo codegen`) & Exact Bézier Sub-Clip Slicer (`tendo slice`) — **160+ Full / 125+ Lite Milestone!**
+- **Strongly-Typed Multi-Engine Rig Constant Code Generator (`BindingLang`, `generate_bindings` + `tendo codegen`) (`src/export.rs`, `src/main.rs`)**:
+  - Eliminates fragile stringly-typed animation/skin/slot/bone/event/socket references across **Rust** (Bevy/Macroquad `pub mod` + `duration()` match), **TypeScript** (PixiJS/Phaser 3 `as const` union types + `ANIM_DURATIONS`), **Unity C#** (`public static class` + `IReadOnlyDictionary<string, float>`), and **Godot 4 GDScript** (`class_name` + `const` dictionaries), with automatic keyword/leading-digit sanitization and collision deduplication (`_2`, `_3`).
+  - Wired CLI `tendo codegen <in.tendo|json|skel> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]`.
+- **Exact Sub-Clip Interval Slicer (`slice_clip` + `tendo slice`) (`src/animation.rs`, `src/main.rs`)**:
+  - Uses a single shared non-generic `compute_slice_plan` (recovering `-16 KB` vs monomorphized slicing!) with exact **de Casteljau cubic Bézier subdivision** (`split_bezier_at_x`) at both `[start_s, end_s]` cut boundaries across all bone/slot/constraint/deform/`drawOrder`/event timelines, shifting timestamps by `-start_s` and verifying `< 1e-3` world-pose parity at every `u ∈ [0, end_s - start_s]`!
+  - Wired CLI `tendo slice <in.tendo|json|skel> --clip <name> --start <sec> --end <sec> --name <new_clip> [--only] [--spine-version 3.8|4.2] --out <out.json|skel>`.
+- **Verified Footprint & Tests (163 Full / 125 Lite Milestone!)**:
+  - `release-lite`: **962 KB** (`985,168 B`, `<= 970 KB`), `release` (full): **1,126 KB** (`1,153,008 B`, `<= 1.14 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **163/163 full tests** (125 unit + 29 E2E integration + 9 stress/fuzz) & **125/125 lite tests** (117 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

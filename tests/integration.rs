@@ -2718,3 +2718,128 @@ fn cli_auto_anim_run_jump_attack_emits_hit_cue_and_passes_motion_qa_end_to_end()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_codegen_emits_rust_ts_csharp_and_gdscript_bindings_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, RigAsset};
+    use tendo::constraints::ConstraintRig;
+    use tendo::skeleton::{Attachment, BoneData, EventData, PointAttachment, SkeletonData, Skin, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4521_codegen");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("valkyrie");
+    let root = s.add_bone(BoneData::new("root", None));
+    let lance = s.add_bone(BoneData::new("lance", Some(root)));
+    s.add_slot(SlotData::new("lance_slot", lance));
+    s.default_skin.insert("lance_slot", Attachment::Point(PointAttachment::new("lance_tip", 50.0, 0.0, 0.0)));
+    s.skins.push(Skin::new("dark_valkyrie"));
+    s.events.push(EventData::new("thrust_hit"));
+    s.compute_bind_poses();
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![AnimationClip::new("lance_thrust", 0.75, false)],
+    };
+    let in_p = dir.join("valkyrie.json");
+    fs::write(&in_p, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    for (lang, ext, needle) in [
+        ("rust", "rs", "pub const LANCE_THRUST: &str = \"lance_thrust\";"),
+        ("ts", "ts", "export const VALKYRIE_ANIMS = {"),
+        ("csharp", "cs", "public static class ValkyrieRig {"),
+        ("gdscript", "gd", "class_name ValkyrieRig"),
+    ] {
+        let out_p = dir.join(format!("valkyrie.{ext}"));
+        let o = Command::new(bin)
+            .args(["codegen", in_p.to_str().unwrap(), "--lang", lang, "--out", out_p.to_str().unwrap()])
+            .output()
+            .expect("run codegen");
+        assert!(o.status.success(), "codegen {lang} failed: {}", String::from_utf8_lossy(&o.stderr));
+        let txt = fs::read_to_string(&out_p).unwrap();
+        assert!(txt.contains(needle), "codegen {lang} missing expected symbol");
+        assert!(txt.contains("DARK_VALKYRIE") && txt.contains("THRUST_HIT") && txt.contains("LANCE_TIP"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_slice_extracts_exact_subclip_with_only_flag_and_skel_roundtrip_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, ApplyParams, Curve, EventKeyframe, MixBlend, RigAsset, ScalarKeyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::skeleton::{BoneData, EventData, SkeletonData, SkeletonPose};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4521_slice");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("slicer");
+    let root = s.add_bone(BoneData::new("root", None));
+    let arm = s.add_bone(BoneData::new("arm", Some(root)).with_length(30.0));
+    s.events.push(EventData::new("hit"));
+    s.compute_bind_poses();
+    let mut full_clip = AnimationClip::new("combo_reel", 3.0, false);
+    full_clip.add_rotate(
+        arm,
+        vec![
+            ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(1.5, 120.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(3.0, 0.0, Curve::Linear),
+        ],
+    );
+    full_clip.add_event(EventKeyframe::new(1.25, "hit"));
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![full_clip],
+    };
+    let in_p = dir.join("reel.json");
+    let out_skel = dir.join("strike_only.skel");
+    fs::write(&in_p, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let o = Command::new(bin)
+        .args([
+            "slice",
+            in_p.to_str().unwrap(),
+            "--clip",
+            "combo_reel",
+            "--start",
+            "0.5",
+            "--end",
+            "2.0",
+            "--name",
+            "strike",
+            "--only",
+            "--out",
+            out_skel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run slice");
+    assert!(o.status.success(), "slice failed: {}", String::from_utf8_lossy(&o.stderr));
+
+    let loaded = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "rt").unwrap();
+    assert_eq!(loaded.animations.len(), 1);
+    assert_eq!(loaded.animations[0].name, "strike");
+    assert!((loaded.animations[0].duration - 1.5).abs() < 1e-4);
+    assert_eq!(loaded.animations[0].events.len(), 1);
+    assert!((loaded.animations[0].events[0].time - 0.75).abs() < 1e-4);
+
+    // Compare midpoint pose u=0.5 (orig t=1.0)
+    let mut p_orig = SkeletonPose::from_data(&rig.skeleton);
+    let mut p_sub = SkeletonPose::from_data(&loaded.skeleton);
+    rig.animations[0].apply(&rig.skeleton, &mut p_orig, None, ApplyParams { time: 1.0, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+    loaded.animations[0].apply(&loaded.skeleton, &mut p_sub, None, ApplyParams { time: 0.5, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+    assert!((p_orig.bones[arm].rotation - p_sub.bones[arm].rotation).abs() < 1e-3);
+
+    let _ = fs::remove_dir_all(&dir);
+}
