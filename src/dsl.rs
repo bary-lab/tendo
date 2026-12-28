@@ -272,6 +272,14 @@ pub enum DslKeyTrack {
 }
 
 /// Parse a declarative `.tendo` DSL script into a typed `DslRigSpec`.
+fn line_err(line_no: usize, msg: &str) -> String {
+    format!("line {line_no}: {msg}")
+}
+
+fn line_err_arg(line_no: usize, msg: &str, arg: &str) -> String {
+    format!("line {line_no}: {msg} '{arg}'")
+}
+
 pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
     let mut spec = DslRigSpec {
         name: "character".into(),
@@ -338,7 +346,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         match tokens[0] {
             "warp_deformer" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected warp_deformer name"));
+                    return Err(line_err(line_no, "expected warp_deformer name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
@@ -346,8 +354,8 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     && let Some((c, r)) = g.split_once('x').or_else(|| g.split_once('X'))
                 {
                     (
-                        c.parse::<usize>().map_err(|_| format!("line {line_no}: bad grid cols '{c}'"))?.max(2),
-                        r.parse::<usize>().map_err(|_| format!("line {line_no}: bad grid rows '{r}'"))?.max(2),
+                        c.parse::<usize>().map_err(|_| line_err_arg(line_no, "bad grid cols", c))?.max(2),
+                        r.parse::<usize>().map_err(|_| line_err_arg(line_no, "bad grid rows", r))?.max(2),
                     )
                 } else {
                     (3, 3)
@@ -360,7 +368,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                         .collect();
                     let v = vals?;
                     if v.len() != 4 {
-                        return Err(format!("line {line_no}: warp_deformer bounds expects 4 numbers (x0,y0,x1,y1)"));
+                        return Err(line_err(line_no, "warp_deformer bounds expects 4 numbers (x0,y0,x1,y1)"));
                     }
                     (Vec2::new(v[0], v[1]), Vec2::new(v[2], v[3]))
                 } else {
@@ -407,7 +415,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "rig" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected rig name"));
+                    return Err(line_err(line_no, "expected rig name"));
                 }
                 spec.name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
@@ -426,7 +434,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "bone" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected bone name"));
+                    return Err(line_err(line_no, "expected bone name"));
                 }
                 let name = tokens[1].to_string();
                 let mut parent = None;
@@ -482,7 +490,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "slot" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected slot name"));
+                    return Err(line_err(line_no, "expected slot name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
@@ -528,19 +536,19 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "ik" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected ik name"));
+                    return Err(line_err(line_no, "expected ik name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
                 let bones: Vec<String> = kv
                     .get("bones")
-                    .ok_or_else(|| format!("line {line_no}: ik missing bones=..."))?
+                    .ok_or_else(|| line_err(line_no, "ik missing bones=..."))?
                     .split(',')
                     .map(String::from)
                     .collect();
                 let target = kv
                     .get("target")
-                    .ok_or_else(|| format!("line {line_no}: ik missing target=..."))?
+                    .ok_or_else(|| line_err(line_no, "ik missing target=..."))?
                     .to_string();
                 let bend_positive = kv.get("bend").copied().unwrap_or("+") != "-";
                 let softness = kv
@@ -566,19 +574,19 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "fabrik" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected fabrik name"));
+                    return Err(line_err(line_no, "expected fabrik name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
                 let bones: Vec<String> = kv
                     .get("bones")
-                    .ok_or_else(|| format!("line {line_no}: fabrik missing bones=..."))?
+                    .ok_or_else(|| line_err(line_no, "fabrik missing bones=..."))?
                     .split(',')
                     .map(String::from)
                     .collect();
                 let target = kv
                     .get("target")
-                    .ok_or_else(|| format!("line {line_no}: fabrik missing target=..."))?
+                    .ok_or_else(|| line_err(line_no, "fabrik missing target=..."))?
                     .to_string();
                 let max_angle_deg = kv
                     .get("max_angle")
@@ -599,19 +607,19 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "transform" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected transform name"));
+                    return Err(line_err(line_no, "expected transform name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
                 let bones: Vec<String> = kv
                     .get("bones")
-                    .ok_or_else(|| format!("line {line_no}: transform missing bones=..."))?
+                    .ok_or_else(|| line_err(line_no, "transform missing bones=..."))?
                     .split(',')
                     .map(String::from)
                     .collect();
                 let target = kv
                     .get("target")
-                    .ok_or_else(|| format!("line {line_no}: transform missing target=..."))?
+                    .ok_or_else(|| line_err(line_no, "transform missing target=..."))?
                     .to_string();
                 let rotate_mix = kv
                     .get("rot_mix")
@@ -633,7 +641,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "path" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected path name"));
+                    return Err(line_err(line_no, "expected path name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
@@ -641,14 +649,14 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let closed = kv.get("closed").copied() == Some("true");
                 let pts_str = kv
                     .get("pts")
-                    .ok_or_else(|| format!("line {line_no}: path missing pts=x0,y0;x1,y1;..."))?;
+                    .ok_or_else(|| line_err(line_no, "path missing pts=x0,y0;x1,y1;..."))?;
                 let mut knots = Vec::new();
                 for pair in pts_str.split(';').filter(|s| !s.is_empty()) {
                     let (px, py) = parse_pair(pair, line_no)?;
                     knots.push(Vec2::new(px, py));
                 }
                 if knots.len() < 2 {
-                    return Err(format!("line {line_no}: path requires >= 2 knots"));
+                    return Err(line_err(line_no, "path requires >= 2 knots"));
                 }
                 spec.paths.push(DslPathDef {
                     name,
@@ -659,19 +667,19 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "path_constraint" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected path_constraint name"));
+                    return Err(line_err(line_no, "expected path_constraint name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
                 let bones: Vec<String> = kv
                     .get("bones")
-                    .ok_or_else(|| format!("line {line_no}: path_constraint missing bones=..."))?
+                    .ok_or_else(|| line_err(line_no, "path_constraint missing bones=..."))?
                     .split(',')
                     .map(String::from)
                     .collect();
                 let target = kv
                     .get("target")
-                    .ok_or_else(|| format!("line {line_no}: path_constraint missing target=..."))?
+                    .ok_or_else(|| line_err(line_no, "path_constraint missing target=..."))?
                     .to_string();
                 let position = kv.get("pos").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0);
                 let spacing = kv.get("spacing").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(0.0);
@@ -685,11 +693,11 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "blendshape" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected blendshape <slot>.<name>"));
+                    return Err(line_err(line_no, "expected blendshape <slot>.<name>"));
                 }
                 let (slot, name) = tokens[1]
                     .split_once('.')
-                    .ok_or_else(|| format!("line {line_no}: expected '<slot>.<shape_name>'"))?;
+                    .ok_or_else(|| line_err(line_no, "expected '<slot>.<shape_name>'"))?;
                 let kv = parse_kv(&tokens[2..]);
                 let kind = kv.get("kind").copied().unwrap_or(name).to_string();
                 spec.blendshapes.push(DslBlendShape {
@@ -700,26 +708,26 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "clipping" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected clipping mask name"));
+                    return Err(line_err(line_no, "expected clipping mask name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
                 let bone = kv.get("bone").copied().unwrap_or("root").to_string();
                 let end_slot = kv
                     .get("end")
-                    .ok_or_else(|| format!("line {line_no}: clipping missing end=<slot>"))?
+                    .ok_or_else(|| line_err(line_no, "clipping missing end=<slot>"))?
                     .to_string();
                 let before_slot = kv.get("before").map(|s| (*s).to_string());
                 let pts_str = kv
                     .get("pts")
-                    .ok_or_else(|| format!("line {line_no}: clipping missing pts=x0,y0;x1,y1;..."))?;
+                    .ok_or_else(|| line_err(line_no, "clipping missing pts=x0,y0;x1,y1;..."))?;
                 let mut vertices = Vec::new();
                 for pair in pts_str.split(';').filter(|s| !s.is_empty()) {
                     let (px, py) = parse_pair(pair, line_no)?;
                     vertices.push(Vec2::new(px, py));
                 }
                 if vertices.len() < 3 {
-                    return Err(format!("line {line_no}: clipping requires >= 3 polygon vertices"));
+                    return Err(line_err(line_no, "clipping requires >= 3 polygon vertices"));
                 }
                 spec.clippings.push(DslClipping {
                     name,
@@ -731,19 +739,19 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "capsule" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected target physics chain name"));
+                    return Err(line_err(line_no, "expected target physics chain name"));
                 }
                 let physics_name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
                 let bone = kv.get("bone").copied().unwrap_or("root").to_string();
                 let (ax, ay) = parse_pair(
                     kv.get("a")
-                        .ok_or_else(|| format!("line {line_no}: capsule missing a=x,y"))?,
+                        .ok_or_else(|| line_err(line_no, "capsule missing a=x,y"))?,
                     line_no,
                 )?;
                 let (bx, by) = parse_pair(
                     kv.get("b")
-                        .ok_or_else(|| format!("line {line_no}: capsule missing b=x,y"))?,
+                        .ok_or_else(|| line_err(line_no, "capsule missing b=x,y"))?,
                     line_no,
                 )?;
                 let radius = kv
@@ -761,13 +769,13 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "physics" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected physics chain name"));
+                    return Err(line_err(line_no, "expected physics chain name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
                 let bones: Vec<String> = kv
                     .get("bones")
-                    .ok_or_else(|| format!("line {line_no}: physics missing bones=..."))?
+                    .ok_or_else(|| line_err(line_no, "physics missing bones=..."))?
                     .split(',')
                     .map(String::from)
                     .collect();
@@ -798,7 +806,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let slot = tokens[1].to_string();
                 let (pts, remainder) = parse_hitbox_pts(line, line_no)?;
                 if pts.len() < 3 {
-                    return Err(format!("line {line_no}: hitbox requires >= 3 polygon points"));
+                    return Err(line_err(line_no, "hitbox requires >= 3 polygon points"));
                 }
                 let rem_tokens: Vec<&str> = remainder.split_whitespace().collect();
                 let kv = parse_kv(&rem_tokens);
@@ -855,7 +863,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "anim" => {
                 if tokens.len() < 2 {
-                    return Err(format!("line {line_no}: expected animation name"));
+                    return Err(line_err(line_no, "expected animation name"));
                 }
                 let name = tokens[1].to_string();
                 let kv = parse_kv(&tokens[2..]);
@@ -878,7 +886,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let anim = spec
                     .anims
                     .last_mut()
-                    .ok_or_else(|| format!("line {line_no}: 'attach' outside 'anim' block"))?;
+                    .ok_or_else(|| line_err(line_no, "'attach' outside 'anim' block"))?;
                 if tokens.len() < 4 {
                     return Err(format!(
                         "line {line_no}: expected `attach <slot> t=<time> \"<name>\"|null`"
@@ -913,7 +921,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let anim = spec
                     .anims
                     .last_mut()
-                    .ok_or_else(|| format!("line {line_no}: 'draw_order' outside 'anim' block"))?;
+                    .ok_or_else(|| line_err(line_no, "'draw_order' outside 'anim' block"))?;
                 if tokens.len() < 3 {
                     return Err(format!(
                         "line {line_no}: expected `draw_order t=<time> [slot_a, slot_b, ...]`"
@@ -946,14 +954,14 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let anim = spec
                     .anims
                     .last_mut()
-                    .ok_or_else(|| format!("line {line_no}: 'key' outside 'anim' block"))?;
+                    .ok_or_else(|| line_err(line_no, "'key' outside 'anim' block"))?;
                 if tokens.len() < 3 {
-                    return Err(format!("line {line_no}: malformed key track"));
+                    return Err(line_err(line_no, "malformed key track"));
                 }
                 let target = tokens[1];
                 let (obj, prop) = target
                     .split_once('.')
-                    .ok_or_else(|| format!("line {line_no}: expected '<target>.<prop>'"))?;
+                    .ok_or_else(|| line_err(line_no, "expected '<target>.<prop>'"))?;
 
                 let mut curve = Curve::Linear;
                 let mut key_tokens = Vec::new();
@@ -969,7 +977,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     let mut frames = Vec::new();
                     for tok in key_tokens {
                         let Some((ts, vs)) = tok.split_once('=') else {
-                            return Err(format!("line {line_no}: expected time=value keyframe, got '{tok}'"));
+                            return Err(line_err_arg(line_no, "expected time=value keyframe, got", tok));
                         };
                         frames.push(ScalarKeyframe::new(
                             parse_f32(ts, line_no)?,
@@ -985,7 +993,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     let mut frames = Vec::new();
                     for tok in key_tokens {
                         let Some((ts, vs)) = tok.split_once('=') else {
-                            return Err(format!("line {line_no}: expected time=(x,y) keyframe, got '{tok}'"));
+                            return Err(line_err_arg(line_no, "expected time=(x,y) keyframe, got", tok));
                         };
                         let clean = vs.trim_matches(|c| c == '(' || c == ')');
                         let (x, y) = parse_pair(clean, line_no)?;
@@ -1010,7 +1018,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     let mut frames = Vec::new();
                     for tok in key_tokens {
                         let Some((ts, vs)) = tok.split_once('=') else {
-                            return Err(format!("line {line_no}: expected time=weight keyframe, got '{tok}'"));
+                            return Err(line_err_arg(line_no, "expected time=weight keyframe, got", tok));
                         };
                         frames.push(ScalarKeyframe::new(
                             parse_f32(ts, line_no)?,
@@ -1133,11 +1141,11 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                         frames,
                     });
                 } else {
-                    return Err(format!("line {line_no}: unknown key property '{prop}'"));
+                    return Err(line_err_arg(line_no, "unknown key property", prop));
                 }
             }
             other => {
-                return Err(format!("line {line_no}: unknown DSL directive '{other}'"));
+                return Err(line_err_arg(line_no, "unknown DSL directive", other));
             }
         }
     }
@@ -1155,12 +1163,12 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
 fn parse_hitbox_pts(line: &str, line_no: usize) -> Result<(Vec<Vec2>, String), String> {
     let idx = line
         .find("pts=")
-        .ok_or_else(|| format!("line {line_no}: hitbox missing pts=[(x,y),...]"))?;
+        .ok_or_else(|| line_err(line_no, "hitbox missing pts=[(x,y),...]"))?;
     let after = &line[idx + 4..];
     let (pts_slice, rest_after) = if let Some(after_lb) = after.strip_prefix('[') {
         let end_rb = after_lb
             .find(']')
-            .ok_or_else(|| format!("line {line_no}: unclosed '[' in hitbox pts="))?;
+            .ok_or_else(|| line_err(line_no, "unclosed '[' in hitbox pts="))?;
         (&after_lb[..end_rb], &after_lb[end_rb + 1..])
     } else {
         let end_ws = after.find(char::is_whitespace).unwrap_or(after.len());
@@ -1174,7 +1182,7 @@ fn parse_hitbox_pts(line: &str, line_no: usize) -> Result<(Vec<Vec2>, String), S
             let after_open = &s[open + 1..];
             let close = after_open
                 .find(')')
-                .ok_or_else(|| format!("line {line_no}: unclosed '(' in hitbox pts="))?;
+                .ok_or_else(|| line_err(line_no, "unclosed '(' in hitbox pts="))?;
             let (x, y) = parse_pair(&after_open[..close], line_no)?;
             pts.push(Vec2::new(x, y));
             s = &after_open[close + 1..];
@@ -1192,15 +1200,15 @@ fn parse_hitbox_pts(line: &str, line_no: usize) -> Result<(Vec<Vec2>, String), S
 fn parse_param_def_token(tok: &str, line_no: usize) -> Result<ParamDef, String> {
     let open = tok
         .find('(')
-        .ok_or_else(|| format!("line {line_no}: expected ParamName(min..max), got '{tok}'"))?;
+        .ok_or_else(|| line_err_arg(line_no, "expected ParamName(min..max), got", tok))?;
     let close = tok
         .rfind(')')
-        .ok_or_else(|| format!("line {line_no}: missing ')' in '{tok}'"))?;
+        .ok_or_else(|| line_err_arg(line_no, "missing ')' in", tok))?;
     let name = tok[..open].trim();
     let range_str = tok[open + 1..close].trim();
     let (lo_s, hi_s) = range_str
         .split_once("..")
-        .ok_or_else(|| format!("line {line_no}: expected min..max range in '{tok}'"))?;
+        .ok_or_else(|| line_err_arg(line_no, "expected min..max range in", tok))?;
     let lo = parse_f32(lo_s.trim(), line_no)?;
     let hi = parse_f32(hi_s.trim(), line_no)?;
     let def = if lo <= 0.0 && 0.0 <= hi { 0.0 } else { lo };
@@ -1228,7 +1236,7 @@ fn parse_param_grid_entry(
 ) -> Result<(f32, f32, KeyformPose), String> {
     let (coord_part, body) = line
         .split_once(':')
-        .ok_or_else(|| format!("line {line_no}: param_grid entry missing ':'"))?;
+        .ok_or_else(|| line_err(line_no, "param_grid entry missing ':'"))?;
     let clean_coord = coord_part
         .trim()
         .trim_matches(|c| c == '(' || c == ')')
@@ -1236,7 +1244,7 @@ fn parse_param_grid_entry(
     let (xk, yk) = if is_2d {
         let (xs, ys) = clean_coord
             .split_once(',')
-            .ok_or_else(|| format!("line {line_no}: expected (x, y) in '{clean_coord}'"))?;
+            .ok_or_else(|| line_err_arg(line_no, "expected (x, y) in", clean_coord))?;
         (parse_f32(xs.trim(), line_no)?, parse_f32(ys.trim(), line_no)?)
     } else {
         (parse_f32(clean_coord, line_no)?, 0.0)
@@ -1275,18 +1283,18 @@ fn parse_param_grid_entry(
             // Format: `<deformer>.warp=(col,row:dx,dy)`
             let (idx_s, off_s) = clean_v
                 .split_once(':')
-                .ok_or_else(|| format!("line {line_no}: warp expects (col,row:dx,dy), got '{rhs}'"))?;
+                .ok_or_else(|| line_err_arg(line_no, "warp expects (col,row:dx,dy), got", rhs))?;
             let (cs, rs) = idx_s
                 .split_once(',')
-                .ok_or_else(|| format!("line {line_no}: warp expects col,row in '{idx_s}'"))?;
+                .ok_or_else(|| line_err_arg(line_no, "warp expects col,row in", idx_s))?;
             let col: usize = cs
                 .trim()
                 .parse()
-                .map_err(|_| format!("line {line_no}: invalid warp col '{cs}'"))?;
+                .map_err(|_| line_err_arg(line_no, "invalid warp col", cs))?;
             let row: usize = rs
                 .trim()
                 .parse()
-                .map_err(|_| format!("line {line_no}: invalid warp row '{rs}'"))?;
+                .map_err(|_| line_err_arg(line_no, "invalid warp row", rs))?;
             let (dx, dy) = parse_pair(off_s.trim(), line_no)?;
             kf.warp_deltas.push(WarpCageDelta {
                 deformer_name: target.to_string(),
@@ -1336,13 +1344,13 @@ fn parse_kv<'a>(tokens: &[&'a str]) -> HashMap<&'a str, &'a str> {
 
 fn parse_f32(s: &str, line_no: usize) -> Result<f32, String> {
     s.parse::<f32>()
-        .map_err(|_| format!("line {line_no}: invalid float '{s}'"))
+        .map_err(|_| line_err_arg(line_no, "invalid float", s))
 }
 
 fn parse_pair(s: &str, line_no: usize) -> Result<(f32, f32), String> {
     let (a, b) = s
         .split_once(',')
-        .ok_or_else(|| format!("line {line_no}: expected 'x,y' pair, got '{s}'"))?;
+        .ok_or_else(|| line_err_arg(line_no, "expected 'x,y' pair, got", s))?;
     Ok((parse_f32(a, line_no)?, parse_f32(b, line_no)?))
 }
 
@@ -1364,7 +1372,7 @@ fn parse_curve(s: &str, line_no: usize) -> Result<Curve, String> {
                     parse_f32(parts[3], line_no)?,
                 ))
             } else {
-                Err(format!("line {line_no}: invalid curve '{other}'"))
+                Err(line_err_arg(line_no, "invalid curve", other))
             }
         }
     }

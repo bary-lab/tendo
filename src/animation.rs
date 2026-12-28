@@ -32,6 +32,18 @@ impl Curve {
             Self::Bezier(c1, c2, c3, c4) => eval_cubic_bezier_easing(c1, c2, c3, c4, progress),
         }
     }
+
+    /// Exact time-reversed easing curve (`f'(u') = 1 - f(1 - u')`); involution under double reverse.
+    #[inline]
+    pub const fn reversed(self) -> Self {
+        match self {
+            Self::Linear => Self::Linear,
+            Self::Stepped => Self::Stepped,
+            Self::Bezier(cx1, cy1, cx2, cy2) => {
+                Self::Bezier(1.0 - cx2, 1.0 - cy2, 1.0 - cx1, 1.0 - cy1)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2646,6 +2658,348 @@ pub fn optimize_rig(rig: &RigAsset, tolerance: f32) -> (RigAsset, OptimizeReport
     )
 }
 
+#[derive(Clone, Copy)]
+struct RetimeCfg {
+    scale: f32,
+    reverse: bool,
+    new_dur: f32,
+}
+
+fn retime_curved<T>(
+    frames: &mut [T],
+    cfg: RetimeCfg,
+    time_mut: fn(&mut T) -> &mut f32,
+    curve_mut: fn(&mut T) -> &mut Curve,
+) {
+    for k in frames.iter_mut() {
+        let t = time_mut(k);
+        *t = (*t * cfg.scale).max(0.0);
+    }
+    if cfg.reverse && !frames.is_empty() {
+        frames.reverse();
+        let n = frames.len();
+        let first_c = *curve_mut(&mut frames[0]);
+        for i in 0..n {
+            let t = time_mut(&mut frames[i]);
+            *t = (cfg.new_dur - *t).clamp(0.0, cfg.new_dur);
+            let next_c = if i + 1 < n {
+                *curve_mut(&mut frames[i + 1])
+            } else {
+                first_c
+            };
+            *curve_mut(&mut frames[i]) = next_c.reversed();
+        }
+    }
+}
+
+fn retime_discrete<T>(frames: &mut [T], cfg: RetimeCfg, time_mut: fn(&mut T) -> &mut f32) {
+    for k in frames.iter_mut() {
+        let t = time_mut(k);
+        *t = (*t * cfg.scale).max(0.0);
+    }
+    if cfg.reverse && !frames.is_empty() {
+        frames.reverse();
+        for k in frames.iter_mut() {
+            let t = time_mut(k);
+            *t = (cfg.new_dur - *t).clamp(0.0, cfg.new_dur);
+        }
+        // Reverse of non-decreasing times is already non-decreasing, guard edge cases via insertion sort
+        for i in 1..frames.len() {
+            let mut j = i;
+            while j > 0 && *time_mut(&mut frames[j - 1]) > *time_mut(&mut frames[j]) {
+                frames.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    }
+}
+
+fn retime_scalar_vec(frames: &mut [ScalarKeyframe], cfg: RetimeCfg) {
+    retime_curved(frames, cfg, |k| &mut k.time, |k| &mut k.curve);
+}
+
+fn retime_vec2_vec(frames: &mut [Vec2Keyframe], cfg: RetimeCfg) {
+    retime_curved(frames, cfg, |k| &mut k.time, |k| &mut k.curve);
+}
+
+/// Proportionally scale all keyframe timestamps by `scale` (`> 0`) and optionally reverse playback
+/// (`t' = T - t`) with exact cubic Bézier control-point reversal (`f'(u') = 1 - f(1 - u')`).
+pub fn retime_clip(clip: &mut AnimationClip, scale: f32, reverse: bool) {
+    let scale = if scale.is_finite() && scale > 1e-4 {
+        scale
+    } else {
+        1.0
+    };
+    let new_dur = (clip.duration.max(1e-4) * scale).max(1e-4);
+    let cfg = RetimeCfg {
+        scale,
+        reverse,
+        new_dur,
+    };
+    for tl in &mut clip.bone_rotate {
+        retime_scalar_vec(&mut tl.frames, cfg);
+    }
+    for tl in &mut clip.bone_translate {
+        retime_vec2_vec(&mut tl.frames, cfg);
+    }
+    for tl in &mut clip.bone_scale {
+        retime_vec2_vec(&mut tl.frames, cfg);
+    }
+    for tl in &mut clip.bone_shear {
+        retime_vec2_vec(&mut tl.frames, cfg);
+    }
+    for tl in &mut clip.slot_color {
+        retime_curved(&mut tl.frames, cfg, |k| &mut k.time, |k| &mut k.curve);
+    }
+    for tl in &mut clip.slot_two_color {
+        retime_curved(&mut tl.frames, cfg, |k| &mut k.time, |k| &mut k.curve);
+    }
+    for tl in &mut clip.slot_attachment {
+        retime_discrete(&mut tl.frames, cfg, |k| &mut k.time);
+    }
+    for tl in &mut clip.blendshapes {
+        retime_scalar_vec(&mut tl.frames, cfg);
+    }
+    for tl in &mut clip.deforms {
+        retime_curved(&mut tl.frames, cfg, |k| &mut k.time, |k| &mut k.curve);
+    }
+    for tl in &mut clip.ik_mix {
+        retime_scalar_vec(&mut tl.frames, cfg);
+    }
+    for tl in &mut clip.path_position {
+        retime_scalar_vec(&mut tl.frames, cfg);
+    }
+    for tl in &mut clip.path_spacing {
+        retime_scalar_vec(&mut tl.frames, cfg);
+    }
+    for tl in &mut clip.path_mix {
+        retime_curved(&mut tl.frames, cfg, |k| &mut k.time, |k| &mut k.curve);
+    }
+    for tl in &mut clip.physics {
+        if tl.property == PhysicsProperty::Reset {
+            retime_discrete(&mut tl.frames, cfg, |k| &mut k.time);
+        } else {
+            retime_scalar_vec(&mut tl.frames, cfg);
+        }
+    }
+    retime_discrete(&mut clip.draw_order, cfg, |k| &mut k.time);
+    retime_discrete(&mut clip.events, cfg, |k| &mut k.time);
+    clip.duration = new_dur;
+}
+
+#[inline]
+fn smoothstep01(s: f32) -> f32 {
+    let s = s.clamp(0.0, 1.0);
+    s * s * (3.0 - 2.0 * s)
+}
+
+fn heal_scalar_tail(frames: &mut Vec<ScalarKeyframe>, dur: f32, t_start: f32, is_angle: bool) {
+    let (Some(v0), Some(vt)) = (sample_scalar(frames, 0.0), sample_scalar(frames, dur)) else {
+        return;
+    };
+    let delta = if is_angle {
+        shortest_angle_delta_deg(vt, v0)
+    } else {
+        v0 - vt
+    };
+    if delta.abs() <= 1e-4 {
+        return;
+    }
+    let orig = frames.clone();
+    frames.retain(|k| k.time < t_start - 1e-5);
+    let steps = 8usize;
+    for s in 0..=steps {
+        let frac = s as f32 / steps as f32;
+        let t = if s == steps {
+            dur
+        } else {
+            t_start + (dur - t_start) * frac
+        };
+        let base = sample_scalar(&orig, t).unwrap_or(v0);
+        frames.push(ScalarKeyframe::new(t, base + smoothstep01(frac) * delta, Curve::Linear));
+    }
+}
+
+fn heal_vec2_tail(frames: &mut Vec<Vec2Keyframe>, dur: f32, t_start: f32) {
+    let (Some((x0, y0)), Some((xt, yt))) = (sample_vec2(frames, 0.0), sample_vec2(frames, dur))
+    else {
+        return;
+    };
+    let dx = x0 - xt;
+    let dy = y0 - yt;
+    if dx.abs().max(dy.abs()) <= 1e-4 {
+        return;
+    }
+    let orig = frames.clone();
+    frames.retain(|k| k.time < t_start - 1e-5);
+    let steps = 8usize;
+    for s in 0..=steps {
+        let frac = s as f32 / steps as f32;
+        let t = if s == steps {
+            dur
+        } else {
+            t_start + (dur - t_start) * frac
+        };
+        let (bx, by) = sample_vec2(&orig, t).unwrap_or((x0, y0));
+        let w = smoothstep01(frac);
+        frames.push(Vec2Keyframe::new(t, bx + w * dx, by + w * dy, Curve::Linear));
+    }
+}
+
+/// Smoothly absorb start/end pose discrepancies over the final `tail_fraction` (`0.05..=0.5`) of
+/// `clip_name` using smoothstep ramping and shortest-arc rotation so `pose(0) == pose(duration)`.
+pub fn heal_loop_seam(
+    rig: &RigAsset,
+    clip_name: &str,
+    tail_fraction: f32,
+) -> Result<RigAsset, String> {
+    let idx = rig
+        .find_animation(clip_name)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    let mut out = rig.clone();
+    let clip = &mut out.animations[idx];
+    clip.looped = true;
+    let dur = clip.duration.max(1e-4);
+    let tail = if tail_fraction.is_finite() {
+        tail_fraction.clamp(0.05, 0.5)
+    } else {
+        0.2
+    };
+    let t_start = dur * (1.0 - tail);
+
+    for tl in &mut clip.bone_rotate {
+        heal_scalar_tail(&mut tl.frames, dur, t_start, true);
+    }
+    for tl in &mut clip.bone_translate {
+        heal_vec2_tail(&mut tl.frames, dur, t_start);
+    }
+    for tl in &mut clip.bone_scale {
+        heal_vec2_tail(&mut tl.frames, dur, t_start);
+    }
+    for tl in &mut clip.bone_shear {
+        heal_vec2_tail(&mut tl.frames, dur, t_start);
+    }
+    for tl in &mut clip.ik_mix {
+        heal_scalar_tail(&mut tl.frames, dur, t_start, false);
+    }
+    for tl in &mut clip.path_position {
+        heal_scalar_tail(&mut tl.frames, dur, t_start, false);
+    }
+    for tl in &mut clip.path_spacing {
+        heal_scalar_tail(&mut tl.frames, dur, t_start, false);
+    }
+    for tl in &mut clip.blendshapes {
+        heal_scalar_tail(&mut tl.frames, dur, t_start, false);
+    }
+    Ok(out)
+}
+
+/// Frame-accurate audio / VFX cue sheet row extracted from an animation event timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventCue {
+    pub clip: String,
+    pub time_sec: f32,
+    pub frame: u32,
+    pub event: String,
+    pub int_value: i32,
+    pub float_value: f32,
+    pub string_value: String,
+    pub audio: String,
+}
+
+/// Extract chronologically sorted animation event cues across all (or one filtered) clips.
+pub fn extract_event_cue_sheet(
+    rig: &RigAsset,
+    fps: f32,
+    clip_filter: Option<&str>,
+) -> Vec<EventCue> {
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        60.0
+    };
+    let mut cues = Vec::new();
+    for clip in &rig.animations {
+        if let Some(f) = clip_filter
+            && clip.name != f
+        {
+            continue;
+        }
+        let mut evs = clip.events.clone();
+        evs.sort_by(|a, b| a.time.total_cmp(&b.time).then_with(|| a.name.cmp(&b.name)));
+        for ev in evs {
+            let audio = rig
+                .skeleton
+                .events
+                .iter()
+                .find(|d| d.name == ev.name)
+                .and_then(|d| d.audio_path.clone())
+                .unwrap_or_default();
+            cues.push(EventCue {
+                clip: clip.name.clone(),
+                time_sec: ev.time,
+                frame: (ev.time * fps).round().max(0.0) as u32,
+                event: ev.name,
+                int_value: ev.int_value,
+                float_value: ev.float_value,
+                string_value: ev.string_value,
+                audio,
+            });
+        }
+    }
+    cues
+}
+
+pub fn event_cue_sheet_to_json(cues: &[EventCue], fps: f32) -> crate::json::JsonValue {
+    use crate::json::JsonValue;
+    let arr: Vec<JsonValue> = cues
+        .iter()
+        .map(|c| {
+            JsonValue::obj(vec![
+                ("clip", JsonValue::String(c.clip.clone())),
+                ("time_sec", JsonValue::num(c.time_sec)),
+                ("frame", JsonValue::int(c.frame as i64)),
+                ("event", JsonValue::String(c.event.clone())),
+                ("int", JsonValue::int(c.int_value as i64)),
+                ("float", JsonValue::num(c.float_value)),
+                ("string", JsonValue::String(c.string_value.clone())),
+                ("audio", JsonValue::String(c.audio.clone())),
+            ])
+        })
+        .collect();
+    JsonValue::obj(vec![
+        ("fps", JsonValue::num(fps)),
+        ("count", JsonValue::int(cues.len() as i64)),
+        ("events", JsonValue::Array(arr)),
+    ])
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn format_event_cue_sheet_csv(cues: &[EventCue]) -> String {
+    let mut out = String::from("clip,time_sec,frame,event,int,float,string,audio\n");
+    for c in cues {
+        out.push_str(&format!(
+            "{},{:.6},{},{},{},{:.6},{},{}\n",
+            csv_escape(&c.clip),
+            c.time_sec,
+            c.frame,
+            csv_escape(&c.event),
+            c.int_value,
+            c.float_value,
+            csv_escape(&c.string_value),
+            csv_escape(&c.audio),
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3363,5 +3717,171 @@ mod tests {
             Some(Attachment::Region(r)) => assert_eq!(r.region_name, "flame_blade"),
             other => panic!("expected flame_blade override, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn retime_clip_preserves_bezier_under_2x_speed_and_double_reverse_is_exact_identity() {
+        let mut skel = SkeletonData::new("retimer");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let arm = skel.add_bone(BoneData::new("arm", Some(root)).with_length(40.0));
+        skel.compute_bind_poses();
+
+        let asym_bezier = Curve::Bezier(0.15, 0.85, 0.65, 0.20);
+        let mut orig = AnimationClip::new("slash", 1.2, false);
+        orig.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, -30.0, asym_bezier),
+                ScalarKeyframe::new(0.7, 95.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.2, 10.0, Curve::Linear),
+            ],
+        );
+        orig.add_translate(
+            arm,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::SNAPPY),
+                Vec2Keyframe::new(1.2, 24.0, -12.0, Curve::Linear),
+            ],
+        );
+        orig.events.push(EventKeyframe::new(0.3, "whoosh").with_int(1));
+        orig.events.push(EventKeyframe::new(0.9, "hit").with_float(0.75));
+
+        // 1. 2x speed (scale = 0.5): pose at t/2 matches original at t within < 1e-4 across 25 samples
+        let mut fast = orig.clone();
+        retime_clip(&mut fast, 0.5, false);
+        assert!((fast.duration - 0.6).abs() < 1e-5);
+        assert!((fast.events[0].time - 0.15).abs() < 1e-5);
+        assert!((fast.events[1].time - 0.45).abs() < 1e-5);
+
+        for i in 0..=24 {
+            let t = orig.duration * (i as f32 / 24.0);
+            let mut p_orig = SkeletonPose::from_data(&skel);
+            let mut p_fast = SkeletonPose::from_data(&skel);
+            orig.apply(&skel, &mut p_orig, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            fast.apply(&skel, &mut p_fast, None, ApplyParams { time: t * 0.5, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            assert!((p_orig.bones[arm].rotation - p_fast.bones[arm].rotation).abs() < 1e-4);
+            assert!((p_orig.bones[arm].x - p_fast.bones[arm].x).abs() < 1e-4);
+            assert!((p_orig.bones[arm].y - p_fast.bones[arm].y).abs() < 1e-4);
+        }
+
+        // 2. Reverse playback: pose at T - t matches original at t within < 1e-3 (incl. asymmetric Bézier!)
+        let mut rev = orig.clone();
+        retime_clip(&mut rev, 1.0, true);
+        assert_eq!(rev.events[0].name, "hit");
+        assert!((rev.events[0].time - 0.3).abs() < 1e-5);
+        assert_eq!(rev.events[1].name, "whoosh");
+        assert!((rev.events[1].time - 0.9).abs() < 1e-5);
+        for i in 0..=24 {
+            let t = orig.duration * (i as f32 / 24.0);
+            let mut p_orig = SkeletonPose::from_data(&skel);
+            let mut p_rev = SkeletonPose::from_data(&skel);
+            orig.apply(&skel, &mut p_orig, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            rev.apply(&skel, &mut p_rev, None, ApplyParams { time: orig.duration - t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            assert!(
+                (p_orig.bones[arm].rotation - p_rev.bones[arm].rotation).abs() < 1e-3,
+                "reverse Bezier mismatch at t={t}: orig={} rev={}",
+                p_orig.bones[arm].rotation,
+                p_rev.bones[arm].rotation
+            );
+            assert!((p_orig.bones[arm].x - p_rev.bones[arm].x).abs() < 1e-3);
+        }
+
+        // 3. Double reverse is an exact identity across times, values, and Bézier handles
+        let mut rev2 = rev.clone();
+        retime_clip(&mut rev2, 1.0, true);
+        for (a, b) in orig.bone_rotate[0].frames.iter().zip(rev2.bone_rotate[0].frames.iter()) {
+            assert!((a.time - b.time).abs() < 1e-5);
+            assert!((a.value - b.value).abs() < 1e-5);
+            match (a.curve, b.curve) {
+                (Curve::Bezier(x1, y1, x2, y2), Curve::Bezier(bx1, by1, bx2, by2)) => {
+                    assert!((x1 - bx1).abs() < 1e-5 && (y1 - by1).abs() < 1e-5);
+                    assert!((x2 - bx2).abs() < 1e-5 && (y2 - by2).abs() < 1e-5);
+                }
+                (ca, cb) => assert_eq!(ca, cb),
+            }
+        }
+    }
+
+    #[test]
+    fn heal_loop_seam_eliminates_loop_pop_under_1e3_and_events_cue_sheet_formats_json_and_csv() {
+        use crate::eval::audit_motion_qa;
+        use crate::skeleton::EventData;
+
+        let mut skel = SkeletonData::new("healer");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let torso = skel.add_bone(BoneData::new("torso", Some(root)).with_pos(0.0, 20.0));
+        let arm = skel.add_bone(BoneData::new("arm", Some(torso)).with_length(35.0));
+        skel.compute_bind_poses();
+        let mut ev_def = EventData::new("footstep");
+        ev_def.audio_path = Some("sfx/step_metal.wav".into());
+        skel.events.push(ev_def);
+
+        // Intentionally broken loop: torso shifted (+18, -9) and arm rotated +55 deg at t=1.0
+        let mut broken = AnimationClip::new("walk", 1.0, true);
+        broken.add_translate(
+            torso,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(0.5, 6.0, 4.0, Curve::Linear),
+                Vec2Keyframe::new(1.0, 18.0, -9.0, Curve::Linear),
+            ],
+        );
+        broken.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, -25.0, Curve::Linear),
+                ScalarKeyframe::new(0.5, 40.0, Curve::Linear),
+                ScalarKeyframe::new(1.0, 30.0, Curve::Linear),
+            ],
+        );
+        // Unsorted events to verify chronological sorting
+        broken.events.push(EventKeyframe::new(0.75, "footstep").with_int(2).with_string("right"));
+        broken.events.push(EventKeyframe::new(0.25, "footstep").with_int(1).with_string("left,heavy"));
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![broken],
+        };
+
+        let qa_before = audit_motion_qa(&rig);
+        assert!(qa_before.loop_pop, "broken loop must trigger loop_pop before healing");
+
+        let healed = heal_loop_seam(&rig, "walk", 0.25).expect("heal_loop_seam");
+        let qa_after = audit_motion_qa(&healed);
+        assert!(!qa_after.loop_pop, "healed loop must have zero loop_pop: {qa_after:?}");
+        assert!(qa_after.loop_seam_issues.is_empty());
+        assert!(qa_after.angular_spikes.is_empty());
+
+        // Verify pose(0) == pose(duration) within < 1e-3
+        let mut p0 = SkeletonPose::from_data(&healed.skeleton);
+        let mut p1 = SkeletonPose::from_data(&healed.skeleton);
+        let mut non_loop = healed.animations[0].clone();
+        non_loop.looped = false;
+        non_loop.apply(&healed.skeleton, &mut p0, None, ApplyParams { time: 0.0, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        non_loop.apply(&healed.skeleton, &mut p1, None, ApplyParams { time: 1.0, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p0.update_world_transforms(&healed.skeleton);
+        p1.update_world_transforms(&healed.skeleton);
+        for bi in 0..healed.skeleton.bones.len() {
+            assert!(p0.bones[bi].world_origin().distance(p1.bones[bi].world_origin()) < 1e-3);
+            let dr = shortest_angle_delta_deg(
+                p0.bones[bi].world.world_rotation_x_deg(),
+                p1.bones[bi].world.world_rotation_x_deg(),
+            ).abs();
+            assert!(dr < 1e-3);
+        }
+
+        // Verify sorted EventCue extraction + JSON & RFC-4180 CSV escaping
+        let cues = extract_event_cue_sheet(&healed, 60.0, None);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].frame, 15);
+        assert_eq!(cues[0].audio, "sfx/step_metal.wav");
+        assert_eq!(cues[1].frame, 45);
+        let csv = format_event_cue_sheet_csv(&cues);
+        assert!(csv.starts_with("clip,time_sec,frame,event,int,float,string,audio\n"));
+        assert!(csv.contains("\"left,heavy\""));
+        let jv = event_cue_sheet_to_json(&cues, 60.0);
+        assert_eq!(jv.get("count").and_then(|v| v.as_i64()), Some(2));
     }
 }

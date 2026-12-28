@@ -1572,3 +1572,114 @@ fn cli_dragonbones_5_5_migration_and_motion_qa_audit_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_retime_speed_reverse_heal_loop_and_events_cue_sheet_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, EventKeyframe, RigAsset, ScalarKeyframe, Vec2Keyframe, Curve};
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::skeleton::{BoneData, EventData, SkeletonData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4512_retime_events");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut skel = SkeletonData::new("ninja");
+    let root = skel.add_bone(BoneData::new("root", None));
+    let sword = skel.add_bone(BoneData::new("sword", Some(root)).with_length(48.0));
+    skel.compute_bind_poses();
+    let mut ev_hit = EventData::new("slash_hit");
+    ev_hit.audio_path = Some("sfx/blade_cut.wav".into());
+    skel.events.push(ev_hit);
+
+    let mut clip = AnimationClip::new("combo", 1.0, true);
+    clip.add_rotate(
+        sword,
+        vec![
+            ScalarKeyframe::new(0.0, -40.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(0.5, 80.0, Curve::Linear),
+            ScalarKeyframe::new(1.0, 25.0, Curve::Linear), // intentional 65 deg loop pop!
+        ],
+    );
+    clip.add_translate(
+        sword,
+        vec![
+            Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear),
+            Vec2Keyframe::new(1.0, 14.0, -6.0, Curve::Linear), // intentional pos pop!
+        ],
+    );
+    clip.events.push(EventKeyframe::new(0.25, "slash_hit").with_int(42).with_string("crit"));
+    clip.events.push(EventKeyframe::new(0.75, "slash_hit").with_int(99).with_string("finisher"));
+
+    let rig = RigAsset {
+        skeleton: skel,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![clip],
+    };
+    let in_json = dir.join("ninja.json");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    // 1. `tendo retime --speed 2 --reverse --heal-loop` -> `.skel`
+    let out_skel = dir.join("ninja_retimed.skel");
+    let rt_out = Command::new(bin)
+        .args([
+            "retime",
+            in_json.to_str().unwrap(),
+            "--clip",
+            "combo",
+            "--speed",
+            "2",
+            "--reverse",
+            "--heal-loop",
+            "--out",
+            out_skel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tendo retime");
+    assert!(rt_out.status.success(), "retime failed: {}", String::from_utf8_lossy(&rt_out.stderr));
+
+    // 2. `tendo inspect --json` confirms duration=0.5s AND healed loopPop=false!
+    let ins = Command::new(bin)
+        .args(["inspect", out_skel.to_str().unwrap(), "--json"])
+        .output()
+        .expect("inspect retimed skel");
+    assert!(ins.status.success(), "inspect failed: {}", String::from_utf8_lossy(&ins.stderr));
+    let iv = parse_json(&String::from_utf8_lossy(&ins.stdout)).expect("parse inspect json");
+    let anims = iv.get("animations").and_then(|v| v.as_array()).unwrap();
+    let dur = anims[0].get("duration").and_then(|v| v.as_f64()).unwrap();
+    assert!((dur - 0.5).abs() < 1e-4, "expected 0.5s duration, got {dur}");
+    let qa = iv.get("motionQa").unwrap();
+    assert_eq!(qa.get("loopPop").and_then(|v| v.as_bool()), Some(false));
+
+    // 3. `tendo events --fps 60 --format json` & `--format csv` on retimed+reversed `.skel`
+    // Original events at 0.25 ("crit") & 0.75 ("finisher") scaled 0.5 -> 0.125 & 0.375, reversed -> 0.125 ("finisher") & 0.375 ("crit")
+    let ev_json = Command::new(bin)
+        .args(["events", out_skel.to_str().unwrap(), "--fps", "60", "--format", "json"])
+        .output()
+        .expect("run tendo events json");
+    assert!(ev_json.status.success(), "events json failed: {}", String::from_utf8_lossy(&ev_json.stderr));
+    let ej = parse_json(&String::from_utf8_lossy(&ev_json.stdout)).expect("parse events json");
+    assert_eq!(ej.get("count").and_then(|v| v.as_i64()), Some(2));
+    let rows = ej.get("events").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(rows[0].get("string").and_then(|v| v.as_str()), Some("finisher"));
+    assert_eq!(rows[0].get("frame").and_then(|v| v.as_i64()), Some(8)); // round(0.125 * 60) = 8
+    assert_eq!(rows[0].get("audio").and_then(|v| v.as_str()), Some("sfx/blade_cut.wav"));
+    assert_eq!(rows[1].get("string").and_then(|v| v.as_str()), Some("crit"));
+    assert_eq!(rows[1].get("frame").and_then(|v| v.as_i64()), Some(23)); // round(0.375 * 60) = 23
+
+    let ev_csv = Command::new(bin)
+        .args(["events", out_skel.to_str().unwrap(), "--fps", "60", "--format", "csv"])
+        .output()
+        .expect("run tendo events csv");
+    assert!(ev_csv.status.success());
+    let csv_s = String::from_utf8_lossy(&ev_csv.stdout);
+    assert!(csv_s.starts_with("clip,time_sec,frame,event,int,float,string,audio\n"));
+    assert!(csv_s.contains("combo,0.125000,8,slash_hit,99,0.000000,finisher,sfx/blade_cut.wav"));
+    assert!(csv_s.contains("combo,0.375000,23,slash_hit,42,0.000000,crit,sfx/blade_cut.wav"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

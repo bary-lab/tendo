@@ -310,6 +310,66 @@ pub fn generate_texturepacker_json(
     build_texturepacker_value(&layout)
 }
 
+fn sheet_frame_entry(
+    l: &SheetLayout<'_>,
+    rect: (u32, u32, u32, u32),
+    extra: (&'static str, JsonValue),
+) -> JsonValue {
+    let (ox, oy, fw, fh) = rect;
+    let trimmed = fw < l.src_w || fh < l.src_h;
+    JsonValue::obj(vec![
+        (
+            "frame",
+            JsonValue::obj(vec![
+                ("x", JsonValue::int(ox as i64)),
+                ("y", JsonValue::int(oy as i64)),
+                ("w", JsonValue::int(fw as i64)),
+                ("h", JsonValue::int(fh as i64)),
+            ]),
+        ),
+        ("rotated", JsonValue::Bool(false)),
+        ("trimmed", JsonValue::Bool(trimmed)),
+        (
+            "spriteSourceSize",
+            JsonValue::obj(vec![
+                ("x", JsonValue::int(l.crop_x as i64)),
+                ("y", JsonValue::int(l.crop_y as i64)),
+                ("w", JsonValue::int(fw as i64)),
+                ("h", JsonValue::int(fh as i64)),
+            ]),
+        ),
+        (
+            "sourceSize",
+            JsonValue::obj(vec![
+                ("w", JsonValue::int(l.src_w as i64)),
+                ("h", JsonValue::int(l.src_h as i64)),
+            ]),
+        ),
+        extra,
+    ])
+}
+
+fn sheet_meta_obj(l: &SheetLayout<'_>, frame_tags: Option<Vec<JsonValue>>) -> JsonValue {
+    let mut fields = vec![
+        ("app", JsonValue::String("https://github.com/bary-lab/tendo".into())),
+        ("version", JsonValue::String(env!("CARGO_PKG_VERSION").into())),
+        ("image", JsonValue::String(l.image_filename.into())),
+        ("format", JsonValue::String("RGBA8888".into())),
+        (
+            "size",
+            JsonValue::obj(vec![
+                ("w", JsonValue::int(l.sheet_w as i64)),
+                ("h", JsonValue::int(l.sheet_h as i64)),
+            ]),
+        ),
+        ("scale", JsonValue::String("1".into())),
+    ];
+    if let Some(ft) = frame_tags {
+        fields.push(("frameTags", JsonValue::Array(ft)));
+    }
+    JsonValue::obj(fields)
+}
+
 fn build_texturepacker_value(l: &SheetLayout<'_>) -> JsonValue {
     let tags = resolve_sheet_tags(l.rects.len(), l.tags, l.default_fps);
     let mut frames_obj: Vec<(String, JsonValue)> = Vec::with_capacity(l.rects.len());
@@ -318,8 +378,8 @@ fn build_texturepacker_value(l: &SheetLayout<'_>) -> JsonValue {
         .map(|t| (t.name.clone(), Vec::with_capacity(t.to.saturating_sub(t.from) + 1)))
         .collect();
 
-    for (idx, &(ox, oy, fw, fh)) in l.rects.iter().enumerate() {
-        let trimmed = fw < l.src_w || fh < l.src_h;
+    for (idx, &rect) in l.rects.iter().enumerate() {
+        let (_, _, fw, fh) = rect;
         let pivot_x = (l.src_w as f32 * 0.5 - l.crop_x as f32) / fw.max(1) as f32;
         let pivot_y = (l.src_h as f32 * 0.5 - l.crop_y as f32) / fh.max(1) as f32;
         let (tname, local_i, _) = frame_tag_and_local_index(&tags, idx);
@@ -327,34 +387,9 @@ fn build_texturepacker_value(l: &SheetLayout<'_>) -> JsonValue {
 
         frames_obj.push((
             key.clone(),
-            JsonValue::obj(vec![
-                (
-                    "frame",
-                    JsonValue::obj(vec![
-                        ("x", JsonValue::int(ox as i64)),
-                        ("y", JsonValue::int(oy as i64)),
-                        ("w", JsonValue::int(fw as i64)),
-                        ("h", JsonValue::int(fh as i64)),
-                    ]),
-                ),
-                ("rotated", JsonValue::Bool(false)),
-                ("trimmed", JsonValue::Bool(trimmed)),
-                (
-                    "spriteSourceSize",
-                    JsonValue::obj(vec![
-                        ("x", JsonValue::int(l.crop_x as i64)),
-                        ("y", JsonValue::int(l.crop_y as i64)),
-                        ("w", JsonValue::int(fw as i64)),
-                        ("h", JsonValue::int(fh as i64)),
-                    ]),
-                ),
-                (
-                    "sourceSize",
-                    JsonValue::obj(vec![
-                        ("w", JsonValue::int(l.src_w as i64)),
-                        ("h", JsonValue::int(l.src_h as i64)),
-                    ]),
-                ),
+            sheet_frame_entry(
+                l,
+                rect,
                 (
                     "pivot",
                     JsonValue::obj(vec![
@@ -362,7 +397,7 @@ fn build_texturepacker_value(l: &SheetLayout<'_>) -> JsonValue {
                         ("y", JsonValue::num(pivot_y)),
                     ]),
                 ),
-            ]),
+            ),
         ));
         if let Some((_, list)) = anim_lists.iter_mut().find(|(n, _)| n == tname) {
             list.push(JsonValue::String(key));
@@ -378,23 +413,7 @@ fn build_texturepacker_value(l: &SheetLayout<'_>) -> JsonValue {
     JsonValue::obj(vec![
         ("frames", JsonValue::Object(frames_obj)),
         ("animations", anims_obj),
-        (
-            "meta",
-            JsonValue::obj(vec![
-                ("app", JsonValue::String("https://github.com/bary-lab/tendo".into())),
-                ("version", JsonValue::String(env!("CARGO_PKG_VERSION").into())),
-                ("image", JsonValue::String(l.image_filename.into())),
-                ("format", JsonValue::String("RGBA8888".into())),
-                (
-                    "size",
-                    JsonValue::obj(vec![
-                        ("w", JsonValue::int(l.sheet_w as i64)),
-                        ("h", JsonValue::int(l.sheet_h as i64)),
-                    ]),
-                ),
-                ("scale", JsonValue::String("1".into())),
-            ]),
-        ),
+        ("meta", sheet_meta_obj(l, None)),
     ])
 }
 
@@ -428,45 +447,11 @@ fn build_aseprite_value(l: &SheetLayout<'_>) -> JsonValue {
     let tags = resolve_sheet_tags(l.rects.len(), l.tags, l.default_fps);
     let mut frames_obj: Vec<(String, JsonValue)> = Vec::with_capacity(l.rects.len());
 
-    for (idx, &(ox, oy, fw, fh)) in l.rects.iter().enumerate() {
-        let trimmed = fw < l.src_w || fh < l.src_h;
+    for (idx, &rect) in l.rects.iter().enumerate() {
         let (tname, local_i, tfps) = frame_tag_and_local_index(&tags, idx);
         let dur_ms = ((1000.0 / tfps.max(1.0)).round() as i64).max(1);
         let key = format!("{tname} {local_i}.aseprite");
-
-        frames_obj.push((
-            key,
-            JsonValue::obj(vec![
-                (
-                    "frame",
-                    JsonValue::obj(vec![
-                        ("x", JsonValue::int(ox as i64)),
-                        ("y", JsonValue::int(oy as i64)),
-                        ("w", JsonValue::int(fw as i64)),
-                        ("h", JsonValue::int(fh as i64)),
-                    ]),
-                ),
-                ("rotated", JsonValue::Bool(false)),
-                ("trimmed", JsonValue::Bool(trimmed)),
-                (
-                    "spriteSourceSize",
-                    JsonValue::obj(vec![
-                        ("x", JsonValue::int(l.crop_x as i64)),
-                        ("y", JsonValue::int(l.crop_y as i64)),
-                        ("w", JsonValue::int(fw as i64)),
-                        ("h", JsonValue::int(fh as i64)),
-                    ]),
-                ),
-                (
-                    "sourceSize",
-                    JsonValue::obj(vec![
-                        ("w", JsonValue::int(l.src_w as i64)),
-                        ("h", JsonValue::int(l.src_h as i64)),
-                    ]),
-                ),
-                ("duration", JsonValue::int(dur_ms)),
-            ]),
-        ));
+        frames_obj.push((key, sheet_frame_entry(l, rect, ("duration", JsonValue::int(dur_ms)))));
     }
 
     let frame_tags: Vec<JsonValue> = tags
@@ -483,24 +468,7 @@ fn build_aseprite_value(l: &SheetLayout<'_>) -> JsonValue {
 
     JsonValue::obj(vec![
         ("frames", JsonValue::Object(frames_obj)),
-        (
-            "meta",
-            JsonValue::obj(vec![
-                ("app", JsonValue::String("https://github.com/bary-lab/tendo".into())),
-                ("version", JsonValue::String(env!("CARGO_PKG_VERSION").into())),
-                ("image", JsonValue::String(l.image_filename.into())),
-                ("format", JsonValue::String("RGBA8888".into())),
-                (
-                    "size",
-                    JsonValue::obj(vec![
-                        ("w", JsonValue::int(l.sheet_w as i64)),
-                        ("h", JsonValue::int(l.sheet_h as i64)),
-                    ]),
-                ),
-                ("scale", JsonValue::String("1".into())),
-                ("frameTags", JsonValue::Array(frame_tags)),
-            ]),
-        ),
+        ("meta", sheet_meta_obj(l, Some(frame_tags))),
     ])
 }
 
@@ -528,13 +496,11 @@ pub fn export_engine_sprite_sheets(
     let crop = (crop_x, crop_y, src_w, src_h);
     if let Some(tp_path) = out_texturepacker_json {
         let j = generate_texturepacker_json(img_name, sw, sh, &rects, crop, tags, fps);
-        fs::write(tp_path, j.to_json_string(true))
-            .map_err(|e| format!("write texturepacker json: {e}"))?;
+        write_file_bytes(tp_path, j.to_json_string(true).as_bytes())?;
     }
     if let Some(as_path) = out_aseprite_json {
         let j = generate_aseprite_json(img_name, sw, sh, &rects, crop, tags, fps);
-        fs::write(as_path, j.to_json_string(true))
-            .map_err(|e| format!("write aseprite json: {e}"))?;
+        write_file_bytes(as_path, j.to_json_string(true).as_bytes())?;
     }
     Ok((sw, sh))
 }
@@ -593,6 +559,15 @@ pub fn generate_godot_spriteframes_tres(
     s
 }
 
+fn write_file_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 /// Export a zero-plugin Godot 4 `SpriteFrames` bundle: packed transparent sprite sheet PNG
 /// (`out_png`) + standards-compliant Godot 4 `.tres` resource (`out_tres`), honoring `autocrop`.
 #[allow(clippy::too_many_arguments)]
@@ -621,13 +596,7 @@ pub fn export_godot_spriteframes_tres(
         None
     };
     let tres = generate_godot_spriteframes_tres(img_name, anim_name, &rects, margin, fps, looped);
-    if let Some(parent) = out_tres.as_ref().parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("create godot tres dir: {e}"))?;
-    }
-    fs::write(out_tres.as_ref(), tres.as_bytes())
-        .map_err(|e| format!("write godot tres: {e}"))?;
+    write_file_bytes(out_tres.as_ref(), tres.as_bytes())?;
     Ok((sw, sh))
 }
 
@@ -691,13 +660,7 @@ pub fn export_unity_sprite_meta(
 
     sheet.save_png(&out_png)?;
     let yaml = generate_unity_sprite_meta(base_name, sh, &rects, (px, py_unity));
-    if let Some(parent) = out_meta.as_ref().parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("create unity meta dir: {e}"))?;
-    }
-    fs::write(out_meta.as_ref(), yaml.as_bytes())
-        .map_err(|e| format!("write unity meta: {e}"))?;
+    write_file_bytes(out_meta.as_ref(), yaml.as_bytes())?;
     Ok((sw, sh))
 }
 
@@ -779,14 +742,8 @@ pub fn export_css_sprite_animation(
         let actual_href = format!("href=\"{css_name}\"");
         html = html.replace(&default_href, &actual_href);
     }
-    for (path, content) in [(out_css.as_ref(), css), (out_html.as_ref(), html)] {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| format!("create css export dir: {e}"))?;
-        }
-        fs::write(path, content.as_bytes()).map_err(|e| format!("write css export: {e}"))?;
-    }
+    write_file_bytes(out_css.as_ref(), css.as_bytes())?;
+    write_file_bytes(out_html.as_ref(), html.as_bytes())?;
     Ok((sw, sh))
 }
 
@@ -1562,351 +1519,73 @@ button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}
 .grp{{display:flex;align-items:center;gap:4px}}
 .lbl{{font-size:11px;color:#8fa6cc;text-transform:uppercase;letter-spacing:.6px;margin-right:4px}}
 #status{{font-family:ui-monospace,SFMono-Regular,monospace;font-size:12px;color:#b8cae6;min-width:155px;text-align:right}}
-</style>
-</head>
-<body>
-<header>
-  <h1>{safe_title}</h1>
-  <div class="hdr-right">
-    <div class="grp" id="anim-grp" style="display:none"><span class="lbl">Anim</span><select id="anim-select"></select></div>
-    <div class="grp" id="xf-grp"><span class="lbl">Crossfade</span><select id="xf-select"><option value="0">0ms</option><option value="150">150ms</option><option value="250" selected>250ms</option><option value="400">400ms</option></select></div>
-    <div class="grp" id="skin-grp" style="display:none"><span class="lbl">Skin</span><select id="skin-select"></select></div>
-    <span class="badge" id="meta-info"></span>
-  </div>
-</header>
-<main>
-  <div class="stage bg-checker" id="stage">
-    <canvas id="cv"></canvas>
-    <div class="evt-toast" id="evt-toast"></div>
-  </div>
-  <div class="inspector-col">
-    <aside class="param-panel" id="param-panel">
-      <h2><span>2.5D Parameters</span><button id="btn-param-reset">Reset</button></h2>
-      <div id="param-sliders"></div>
-    </aside>
-    <aside class="evt-panel" id="evt-panel">
-      <h2><span id="evt-title">Events</span><button id="btn-evt-clear">Clear</button></h2>
-      <div class="evt-log" id="evt-log"></div>
-    </aside>
-  </div>
-</main>
-<footer>
-  <div class="row">
-    <div class="grp">
-      <button id="btn-play" class="active">Pause</button>
-      <button id="btn-prev" title="Previous frame">&lsaquo;</button>
-      <button id="btn-next" title="Next frame">&rsaquo;</button>
-    </div>
-    <input class="scrubber" id="scrub" type="range" min="0" max="0" value="0" step="1">
-    <span id="status">F01 / 01 &middot; 0.00s</span>
-  </div>
-  <div class="row" style="justify-content:space-between">
-    <div class="grp" id="ov-grp" style="display:none">
-      <span class="lbl">Overlay</span>
-      <button id="ov-bones">Bones</button>
-      <button id="ov-mesh">Mesh</button>
-      <button id="ov-warp">Warp</button>
-      <button id="ov-hitbox">Hitbox</button>
-      <button id="ov-points">Points</button>
-      <button id="ov-onion">Onion</button>
-    </div>
-    <div class="grp" id="fps-grp"><span class="lbl">FPS</span></div>
-    <div class="grp" id="bg-grp">
-      <span class="lbl">BG</span>
-      <button data-bg="bg-checker" class="active">Checker</button>
-      <button data-bg="bg-dark">Dark</button>
-      <button data-bg="bg-light">Light</button>
-    </div>
-    <div class="grp" id="zoom-grp">
-      <span class="lbl">Zoom</span>
-      <button data-zoom="0.5">0.5&times;</button>
-      <button data-zoom="1" class="active">1&times;</button>
-      <button data-zoom="1.5">1.5&times;</button>
-      <button data-zoom="2">2&times;</button>
-      <button data-zoom="3">3&times;</button>
-    </div>
-  </div>
-</footer>
+</style></head><body>
+<header><h1>{safe_title}</h1><div class="hdr-right">
+<div class="grp" id="anim-grp" style="display:none"><span class="lbl">Anim</span><select id="anim-select"></select></div>
+<div class="grp" id="xf-grp"><span class="lbl">Crossfade</span><select id="xf-select"><option value="0">0ms</option><option value="150">150ms</option><option value="250" selected>250ms</option><option value="400">400ms</option></select></div>
+<div class="grp" id="skin-grp" style="display:none"><span class="lbl">Skin</span><select id="skin-select"></select></div>
+<span class="badge" id="meta-info"></span></div></header>
+<main><div class="stage bg-checker" id="stage"><canvas id="cv"></canvas><div class="evt-toast" id="evt-toast"></div></div>
+<div class="inspector-col">
+<aside class="param-panel" id="param-panel"><h2><span>2.5D Parameters</span><button id="btn-param-reset">Reset</button></h2><div id="param-sliders"></div></aside>
+<aside class="evt-panel" id="evt-panel"><h2><span id="evt-title">Events</span><button id="btn-evt-clear">Clear</button></h2><div class="evt-log" id="evt-log"></div></aside>
+</div></main>
+<footer><div class="row"><div class="grp"><button id="btn-play" class="active">Pause</button><button id="btn-prev" title="Previous frame">&lsaquo;</button><button id="btn-next" title="Next frame">&rsaquo;</button></div>
+<input class="scrubber" id="scrub" type="range" min="0" max="0" value="0" step="1"><span id="status">F01 / 01 &middot; 0.00s</span></div>
+<div class="row" style="justify-content:space-between">
+<div class="grp" id="ov-grp" style="display:none"><span class="lbl">Overlay</span><button id="ov-bones">Bones</button><button id="ov-mesh">Mesh</button><button id="ov-warp">Warp</button><button id="ov-hitbox">Hitbox</button><button id="ov-points">Points</button><button id="ov-onion">Onion</button></div>
+<div class="grp" id="fps-grp"><span class="lbl">FPS</span></div>
+<div class="grp" id="bg-grp"><span class="lbl">BG</span><button data-bg="bg-checker" class="active">Checker</button><button data-bg="bg-dark">Dark</button><button data-bg="bg-light">Light</button></div>
+<div class="grp" id="zoom-grp"><span class="lbl">Zoom</span><button data-zoom="0.5">0.5&times;</button><button data-zoom="1" class="active">1&times;</button><button data-zoom="1.5">1.5&times;</button><button data-zoom="2">2&times;</button><button data-zoom="3">3&times;</button></div>
+</div></footer>
 <script>
-const META={meta_json};
-const ATLAS_URI="data:image/png;base64,{png_b64}";
-const cv=document.getElementById("cv"),ctx=cv.getContext("2d"),stage=document.getElementById("stage");
-const scrub=document.getElementById("scrub"),statusEl=document.getElementById("status"),btnPlay=document.getElementById("btn-play");
-const metaInfo=document.getElementById("meta-info"),evtToast=document.getElementById("evt-toast"),evtLog=document.getElementById("evt-log");
-const img=new Image();
-let animN=META.animCount||META.frames.length,skinOff=0,xfPrev=-1,xfT=0,xfDur=0.25;
-let playing=true,curFrame=0,lastEvtFrame=-1,paramFrame=null,curFps=META.fps||60,zoom=1,accum=0,lastTs=0,toastTimer=0;
+const META={meta_json},ATLAS_URI="data:image/png;base64,{png_b64}",$=id=>document.getElementById(id),$$=s=>document.querySelectorAll(s);
+const cv=$("cv"),ctx=cv.getContext("2d"),stage=$("stage"),scrub=$("scrub"),statusEl=$("status"),btnPlay=$("btn-play"),metaInfo=$("meta-info"),evtToast=$("evt-toast"),evtLog=$("evt-log"),img=new Image();
+let animN=META.animCount||META.frames.length,skinOff=0,xfPrev=-1,xfT=0,xfDur=0.25,playing=true,curFrame=0,lastEvtFrame=-1,paramFrame=null,curFps=META.fps||60,zoom=1,accum=0,lastTs=0,toastTimer=0;
 let showBones=false,showMesh=false,showWarp=false,showHitbox=false,showPoints=false,showOnion=false;
 const ghostCv=document.createElement("canvas"),ghostCtx=ghostCv.getContext("2d");
-const xfSel=document.getElementById("xf-select");
-xfSel.onchange=()=>{{xfDur=(parseInt(xfSel.value,10)||0)/1000;}};
-function startXfade(prevIdx){{if(xfDur>0){{xfPrev=prevIdx;xfT=0;}}else{{xfPrev=-1;}}}}
+$("xf-select").onchange=e=>{{xfDur=(parseInt(e.target.value,10)||0)/1000;}};
+function startXfade(p){{if(xfDur>0){{xfPrev=p;xfT=0;}}else xfPrev=-1;}}
 scrub.max=Math.max(0,animN-1);
 metaInfo.textContent=META.frameWidth+"x"+META.frameHeight+" | "+animN+" anim frames | Atlas "+META.sheetWidth+"x"+META.sheetHeight;
-const fpsPresets=[...new Set([12,24,30,60,{default_fps}])].sort((a,b)=>a-b);
-const fpsGrp=document.getElementById("fps-grp");
-fpsPresets.forEach(f=>{{
-  const b=document.createElement("button");
-  b.textContent=f+"fps";
-  if(Math.abs(f-curFps)<0.5)b.classList.add("active");
-  b.onclick=()=>{{curFps=f;fpsGrp.querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));}};
-  fpsGrp.appendChild(b);
-}});
-document.querySelectorAll("#bg-grp button").forEach(b=>{{
-  b.onclick=()=>{{
-    stage.className="stage "+b.dataset.bg;
-    document.querySelectorAll("#bg-grp button").forEach(x=>x.classList.toggle("active",x===b));
-  }};
-}});
-if(META.anims&&META.anims.length){{
-  const ag=document.getElementById("anim-grp"),asel=document.getElementById("anim-select");
-  ag.style.display="flex";
-  META.anims.forEach((an,i)=>{{const o=document.createElement("option");o.value=i;o.textContent=an.name;asel.appendChild(o);}});
-  asel.onchange=()=>{{
-    const prevIdx=skinOff+curFrame;
-    const an=META.anims[parseInt(asel.value,10)||0];
-    skinOff=an.off||0;animN=an.cnt||animN;
-    scrub.max=Math.max(0,animN-1);curFrame=0;paramFrame=null;lastEvtFrame=-1;
-    startXfade(prevIdx);draw();
-  }};
-}}
-if(META.skins&&META.skins.length){{
-  const sg=document.getElementById("skin-grp"),sel=document.getElementById("skin-select");
-  sg.style.display="flex";
-  META.skins.forEach((sk,i)=>{{
-    const opt=document.createElement("option");
-    opt.value=i;opt.textContent=sk.name;sel.appendChild(opt);
-  }});
-  sel.onchange=()=>{{
-    const prevIdx=skinOff+curFrame;
-    const sk=META.skins[parseInt(sel.value,10)||0];
-    skinOff=sk.off||0;animN=sk.cnt||animN;
-    scrub.max=Math.max(0,animN-1);curFrame=curFrame%animN;paramFrame=null;
-    startXfade(prevIdx);draw();
-  }};
-}}
-if((META.overlays&&META.overlays.length)||animN>1){{
-  const og=document.getElementById("ov-grp");
-  og.style.display="flex";
-  const bindOv=(id,get,set)=>{{
-    const b=document.getElementById(id);
-    b.onclick=()=>{{set(!get());b.classList.toggle("active",get());draw();}};
-  }};
-  bindOv("ov-bones",()=>showBones,v=>showBones=v);
-  bindOv("ov-mesh",()=>showMesh,v=>showMesh=v);
-  bindOv("ov-warp",()=>showWarp,v=>showWarp=v);
-  bindOv("ov-hitbox",()=>showHitbox,v=>showHitbox=v);
-  bindOv("ov-points",()=>showPoints,v=>showPoints=v);
-  bindOv("ov-onion",()=>showOnion,v=>showOnion=v);
-}}
+const fpsGrp=$("fps-grp");
+[...new Set([12,24,30,60,{default_fps}])].sort((a,b)=>a-b).forEach(f=>{{const b=document.createElement("button");b.textContent=f+"fps";if(Math.abs(f-curFps)<0.5)b.classList.add("active");b.onclick=()=>{{curFps=f;fpsGrp.querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));}};fpsGrp.appendChild(b);}});
+$$("#bg-grp button").forEach(b=>{{b.onclick=()=>{{stage.className="stage "+b.dataset.bg;$$("#bg-grp button").forEach(x=>x.classList.toggle("active",x===b));}};}});
+function bindTrackSel(list,gid,sid,reset){{if(!list||!list.length)return;const g=$(gid),s=$(sid);g.style.display="flex";list.forEach((tr,i)=>{{const o=document.createElement("option");o.value=i;o.textContent=tr.name;s.appendChild(o);}});s.onchange=()=>{{const prev=skinOff+curFrame,tr=list[parseInt(s.value,10)||0];skinOff=tr.off||0;animN=tr.cnt||animN;scrub.max=Math.max(0,animN-1);curFrame=reset?0:curFrame%animN;paramFrame=null;if(reset)lastEvtFrame=-1;startXfade(prev);draw();}};}}
+bindTrackSel(META.anims,"anim-grp","anim-select",true);
+bindTrackSel(META.skins,"skin-grp","skin-select",false);
+if((META.overlays&&META.overlays.length)||animN>1){{$("ov-grp").style.display="flex";const bindOv=(id,g,s)=>{{const b=$(id);b.onclick=()=>{{s(!g());b.classList.toggle("active",g());draw();}};}};bindOv("ov-bones",()=>showBones,v=>showBones=v);bindOv("ov-mesh",()=>showMesh,v=>showMesh=v);bindOv("ov-warp",()=>showWarp,v=>showWarp=v);bindOv("ov-hitbox",()=>showHitbox,v=>showHitbox=v);bindOv("ov-points",()=>showPoints,v=>showPoints=v);bindOv("ov-onion",()=>showOnion,v=>showOnion=v);}}
 const evtsByFrame=new Map();
-if(META.events&&META.events.length){{
-  document.getElementById("evt-panel").classList.add("visible");
-  document.getElementById("evt-title").textContent="Events ("+META.events.length+")";
-  META.events.forEach(ev=>{{
-    if(!evtsByFrame.has(ev.f))evtsByFrame.set(ev.f,[]);
-    evtsByFrame.get(ev.f).push(ev);
-  }});
-  document.getElementById("btn-evt-clear").onclick=()=>{{evtLog.innerHTML="";}};
-}}
-function fireEventsForFrame(fi){{
-  if(!evtsByFrame.has(fi)||fi===lastEvtFrame)return;
-  lastEvtFrame=fi;
-  const list=evtsByFrame.get(fi);
-  const label=list.map(e=>e.detail?e.name+" ("+e.detail+")":e.name).join(" | ");
-  evtToast.textContent="\u26a1 "+label;
-  evtToast.classList.add("show");
-  clearTimeout(toastTimer);
-  toastTimer=setTimeout(()=>evtToast.classList.remove("show"),950);
-  list.forEach(e=>{{
-    const row=document.createElement("div");row.className="evt-row";
-    row.innerHTML="<span class='t'>F"+String(e.f+1).padStart(2,"0")+" "+e.t.toFixed(2)+"s</span><b>"+e.name+"</b>"+(e.detail?" "+e.detail:"");
-    row.onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=e.f;lastEvtFrame=-1;draw();}};
-    evtLog.prepend(row);
-    while(evtLog.children.length>24)evtLog.lastChild.remove();
-  }});
-}}
-function drawOverlay(idx){{
-  if(!META.overlays||(!showBones&&!showMesh&&!showWarp&&!showHitbox&&!showPoints))return;
-  const ov=META.overlays[idx];if(!ov)return;
-  ctx.save();ctx.scale(zoom,zoom);
-  if(showMesh&&ov.m&&ov.m.length){{
-    ctx.strokeStyle="rgba(56,232,180,0.58)";ctx.lineWidth=0.9/zoom;ctx.beginPath();
-    for(let i=0;i+3<ov.m.length;i+=4){{ctx.moveTo(ov.m[i],ov.m[i+1]);ctx.lineTo(ov.m[i+2],ov.m[i+3]);}}
-    ctx.stroke();
-  }}
-  if(showWarp&&ov.w&&ov.w.length){{
-    ctx.strokeStyle="rgba(220,120,255,0.88)";ctx.fillStyle="#f0a8ff";ctx.lineWidth=1.2/zoom;
-    ov.w.forEach(w=>{{
-      const c=w.c,r=w.r,p=w.p;
-      const pt=(ci,ri)=>[p[(ri*c+ci)*2],p[(ri*c+ci)*2+1]];
-      ctx.beginPath();
-      for(let ri=0;ri<r;ri++)for(let ci=0;ci<c-1;ci++){{const a=pt(ci,ri),b=pt(ci+1,ri);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}}
-      for(let ci=0;ci<c;ci++)for(let ri=0;ri<r-1;ri++){{const a=pt(ci,ri),b=pt(ci,ri+1);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}}
-      ctx.stroke();
-      for(let i=0;i+1<p.length;i+=2){{ctx.beginPath();ctx.arc(p[i],p[i+1],2.4/zoom,0,6.2832);ctx.fill();}}
-    }});
-  }}
-  if(showHitbox&&ov.h&&ov.h.length){{
-    ctx.save();
-    ctx.strokeStyle="rgba(74,245,130,0.94)";ctx.fillStyle="rgba(74,245,130,0.14)";
-    ctx.lineWidth=1.5/zoom;ctx.setLineDash([5/zoom,3/zoom]);
-    ov.h.forEach(poly=>{{
-      if(poly.length<6)return;
-      ctx.beginPath();ctx.moveTo(poly[0],poly[1]);
-      for(let i=2;i+1<poly.length;i+=2)ctx.lineTo(poly[i],poly[i+1]);
-      ctx.closePath();ctx.fill();ctx.stroke();
-    }});
-    ctx.restore();
-  }}
-  if(showPoints&&ov.pt&&ov.pt.length){{
-    ctx.strokeStyle="#38e8ff";ctx.fillStyle="#ffb84d";ctx.lineWidth=1.4/zoom;
-    const arm=6/zoom;
-    for(let i=0;i+2<ov.pt.length;i+=3){{
-      const x=ov.pt[i],y=ov.pt[i+1],rad=-ov.pt[i+2]*0.01745329;
-      ctx.beginPath();ctx.moveTo(x-arm,y);ctx.lineTo(x+arm,y);ctx.moveTo(x,y-arm);ctx.lineTo(x,y+arm);ctx.stroke();
-      ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+Math.cos(rad)*arm*1.7,y+Math.sin(rad)*arm*1.7);ctx.stroke();
-      ctx.beginPath();ctx.arc(x,y,2.2/zoom,0,6.2832);ctx.fill();
-    }}
-  }}
-  if(showBones&&ov.b&&ov.b.length){{
-    ctx.strokeStyle="rgba(255,208,86,0.92)";ctx.fillStyle="#60d5ff";ctx.lineWidth=1.6/zoom;
-    for(let i=0;i+3<ov.b.length;i+=4){{
-      const x0=ov.b[i],y0=ov.b[i+1],x1=ov.b[i+2],y1=ov.b[i+3];
-      ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(x1,y1);ctx.stroke();
-      ctx.beginPath();ctx.arc(x0,y0,2.5/zoom,0,6.2832);ctx.fill();
-    }}
-  }}
-  ctx.restore();
-}}
-function applyZoom(z){{
-  zoom=Math.max(0.25,Math.min(6,z));
-  cv.width=Math.round(META.frameWidth*zoom);
-  cv.height=Math.round(META.frameHeight*zoom);
-  document.querySelectorAll("#zoom-grp button").forEach(x=>x.classList.toggle("active",Math.abs(parseFloat(x.dataset.zoom)-zoom)<0.05));
-  draw();
-}}
-document.querySelectorAll("#zoom-grp button").forEach(b=>{{b.onclick=()=>applyZoom(parseFloat(b.dataset.zoom));}});
+if(META.events&&META.events.length){{$("evt-panel").classList.add("visible");$("evt-title").textContent="Events ("+META.events.length+")";META.events.forEach(ev=>{{if(!evtsByFrame.has(ev.f))evtsByFrame.set(ev.f,[]);evtsByFrame.get(ev.f).push(ev);}});$("btn-evt-clear").onclick=()=>{{evtLog.innerHTML="";}};}}
+function fireEventsForFrame(fi){{if(!evtsByFrame.has(fi)||fi===lastEvtFrame)return;lastEvtFrame=fi;const list=evtsByFrame.get(fi);evtToast.textContent="\u26a1 "+list.map(e=>e.detail?e.name+" ("+e.detail+")":e.name).join(" | ");evtToast.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>evtToast.classList.remove("show"),950);list.forEach(e=>{{const row=document.createElement("div");row.className="evt-row";row.innerHTML="<span class='t'>F"+String(e.f+1).padStart(2,"0")+" "+e.t.toFixed(2)+"s</span><b>"+e.name+"</b>"+(e.detail?" "+e.detail:"");row.onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=e.f;lastEvtFrame=-1;draw();}};evtLog.prepend(row);while(evtLog.children.length>24)evtLog.lastChild.remove();}});}}
+function drawOverlay(idx){{if(!META.overlays||(!showBones&&!showMesh&&!showWarp&&!showHitbox&&!showPoints))return;const ov=META.overlays[idx];if(!ov)return;ctx.save();ctx.scale(zoom,zoom);
+if(showMesh&&ov.m&&ov.m.length){{ctx.strokeStyle="rgba(56,232,180,0.58)";ctx.lineWidth=0.9/zoom;ctx.beginPath();for(let i=0;i+3<ov.m.length;i+=4){{ctx.moveTo(ov.m[i],ov.m[i+1]);ctx.lineTo(ov.m[i+2],ov.m[i+3]);}}ctx.stroke();}}
+if(showWarp&&ov.w&&ov.w.length){{ctx.strokeStyle="rgba(220,120,255,0.88)";ctx.fillStyle="#f0a8ff";ctx.lineWidth=1.2/zoom;ov.w.forEach(w=>{{const c=w.c,r=w.r,p=w.p,pt=(ci,ri)=>[p[(ri*c+ci)*2],p[(ri*c+ci)*2+1]];ctx.beginPath();for(let ri=0;ri<r;ri++)for(let ci=0;ci<c-1;ci++){{const a=pt(ci,ri),b=pt(ci+1,ri);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}}for(let ci=0;ci<c;ci++)for(let ri=0;ri<r-1;ri++){{const a=pt(ci,ri),b=pt(ci,ri+1);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}}ctx.stroke();for(let i=0;i+1<p.length;i+=2){{ctx.beginPath();ctx.arc(p[i],p[i+1],2.4/zoom,0,6.2832);ctx.fill();}}}});}}
+if(showHitbox&&ov.h&&ov.h.length){{ctx.save();ctx.strokeStyle="rgba(74,245,130,0.94)";ctx.fillStyle="rgba(74,245,130,0.14)";ctx.lineWidth=1.5/zoom;ctx.setLineDash([5/zoom,3/zoom]);ov.h.forEach(poly=>{{if(poly.length<6)return;ctx.beginPath();ctx.moveTo(poly[0],poly[1]);for(let i=2;i+1<poly.length;i+=2)ctx.lineTo(poly[i],poly[i+1]);ctx.closePath();ctx.fill();ctx.stroke();}});ctx.restore();}}
+if(showPoints&&ov.pt&&ov.pt.length){{ctx.strokeStyle="#38e8ff";ctx.fillStyle="#ffb84d";ctx.lineWidth=1.4/zoom;const arm=6/zoom;for(let i=0;i+2<ov.pt.length;i+=3){{const x=ov.pt[i],y=ov.pt[i+1],rad=-ov.pt[i+2]*0.01745329;ctx.beginPath();ctx.moveTo(x-arm,y);ctx.lineTo(x+arm,y);ctx.moveTo(x,y-arm);ctx.lineTo(x,y+arm);ctx.stroke();ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+Math.cos(rad)*arm*1.7,y+Math.sin(rad)*arm*1.7);ctx.stroke();ctx.beginPath();ctx.arc(x,y,2.2/zoom,0,6.2832);ctx.fill();}}}}
+if(showBones&&ov.b&&ov.b.length){{ctx.strokeStyle="rgba(255,208,86,0.92)";ctx.fillStyle="#60d5ff";ctx.lineWidth=1.6/zoom;for(let i=0;i+3<ov.b.length;i+=4){{const x0=ov.b[i],y0=ov.b[i+1];ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(ov.b[i+2],ov.b[i+3]);ctx.stroke();ctx.beginPath();ctx.arc(x0,y0,2.5/zoom,0,6.2832);ctx.fill();}}}}
+ctx.restore();}}
+function applyZoom(z){{zoom=Math.max(0.25,Math.min(6,z));cv.width=Math.round(META.frameWidth*zoom);cv.height=Math.round(META.frameHeight*zoom);$$("#zoom-grp button").forEach(x=>x.classList.toggle("active",Math.abs(parseFloat(x.dataset.zoom)-zoom)<0.05));draw();}}
+$$("#zoom-grp button").forEach(b=>{{b.onclick=()=>applyZoom(parseFloat(b.dataset.zoom));}});
 stage.addEventListener("wheel",e=>{{e.preventDefault();applyZoom(zoom+(e.deltaY<0?0.25:-0.25));}},{{passive:false}});
-function drawOnionGhost(fi,tint,alpha){{
-  const gf=META.frames[Math.max(0,Math.min(META.frames.length-1,fi))];
-  if(!gf)return;
-  if(ghostCv.width!==gf.w||ghostCv.height!==gf.h){{ghostCv.width=gf.w;ghostCv.height=gf.h;}}
-  ghostCtx.globalCompositeOperation="source-over";
-  ghostCtx.clearRect(0,0,gf.w,gf.h);
-  ghostCtx.drawImage(img,gf.x,gf.y,gf.w,gf.h,0,0,gf.w,gf.h);
-  ghostCtx.globalCompositeOperation="source-in";
-  ghostCtx.fillStyle=tint;
-  ghostCtx.fillRect(0,0,gf.w,gf.h);
-  ctx.save();ctx.globalAlpha=alpha;
-  ctx.drawImage(ghostCv,0,0,gf.w,gf.h,0,0,cv.width,cv.height);
-  ctx.restore();
-}}
-function draw(){{
-  if(!img.complete||!META.frames.length)return;
-  const idx=paramFrame!==null?paramFrame:(skinOff+curFrame);
-  const safeIdx=Math.max(0,Math.min(META.frames.length-1,idx));
-  const f=META.frames[safeIdx];
-  ctx.clearRect(0,0,cv.width,cv.height);
-  ctx.imageSmoothingEnabled=zoom<2;
-  if(showOnion&&paramFrame===null&&animN>1){{
-    drawOnionGhost(skinOff+(curFrame-2+animN*2)%animN,"#26e4ff",0.15);
-    drawOnionGhost(skinOff+(curFrame-1+animN)%animN,"#26e4ff",0.30);
-    drawOnionGhost(skinOff+(curFrame+2)%animN,"#ff48c4",0.13);
-    drawOnionGhost(skinOff+(curFrame+1)%animN,"#ff48c4",0.26);
-  }}
-  if(xfPrev>=0&&xfDur>0&&xfT<xfDur){{
-    const p=Math.max(0,Math.min(1,xfT/xfDur));
-    const pf=META.frames[Math.max(0,Math.min(META.frames.length-1,xfPrev))];
-    ctx.save();ctx.globalAlpha=1-p;ctx.drawImage(img,pf.x,pf.y,pf.w,pf.h,0,0,cv.width,cv.height);
-    ctx.globalAlpha=p;ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);ctx.restore();
-  }}else{{
-    ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);
-  }}
-  drawOverlay(safeIdx);
-  if(paramFrame===null)fireEventsForFrame(curFrame);
-  scrub.value=curFrame;
-  const pad=n=>String(n).padStart(2,"0");
-  statusEl.textContent=paramFrame!==null?"PARAM POSE #"+(paramFrame-animN+1):"F"+pad(curFrame+1)+" / "+pad(animN)+" \u00b7 "+(curFrame/curFps).toFixed(2)+"s";
-}}
+function drawOnionGhost(fi,tint,alpha){{const gf=META.frames[Math.max(0,Math.min(META.frames.length-1,fi))];if(!gf)return;if(ghostCv.width!==gf.w||ghostCv.height!==gf.h){{ghostCv.width=gf.w;ghostCv.height=gf.h;}}ghostCtx.globalCompositeOperation="source-over";ghostCtx.clearRect(0,0,gf.w,gf.h);ghostCtx.drawImage(img,gf.x,gf.y,gf.w,gf.h,0,0,gf.w,gf.h);ghostCtx.globalCompositeOperation="source-in";ghostCtx.fillStyle=tint;ghostCtx.fillRect(0,0,gf.w,gf.h);ctx.save();ctx.globalAlpha=alpha;ctx.drawImage(ghostCv,0,0,gf.w,gf.h,0,0,cv.width,cv.height);ctx.restore();}}
+function draw(){{if(!img.complete||!META.frames.length)return;const idx=paramFrame!==null?paramFrame:(skinOff+curFrame),safeIdx=Math.max(0,Math.min(META.frames.length-1,idx)),f=META.frames[safeIdx];ctx.clearRect(0,0,cv.width,cv.height);ctx.imageSmoothingEnabled=zoom<2;
+if(showOnion&&paramFrame===null&&animN>1){{drawOnionGhost(skinOff+(curFrame-2+animN*2)%animN,"#26e4ff",0.15);drawOnionGhost(skinOff+(curFrame-1+animN)%animN,"#26e4ff",0.30);drawOnionGhost(skinOff+(curFrame+2)%animN,"#ff48c4",0.13);drawOnionGhost(skinOff+(curFrame+1)%animN,"#ff48c4",0.26);}}
+if(xfPrev>=0&&xfDur>0&&xfT<xfDur){{const p=Math.max(0,Math.min(1,xfT/xfDur)),pf=META.frames[Math.max(0,Math.min(META.frames.length-1,xfPrev))];ctx.save();ctx.globalAlpha=1-p;ctx.drawImage(img,pf.x,pf.y,pf.w,pf.h,0,0,cv.width,cv.height);ctx.globalAlpha=p;ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);ctx.restore();}}else ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);
+drawOverlay(safeIdx);if(paramFrame===null)fireEventsForFrame(curFrame);scrub.value=curFrame;const pad=n=>String(n).padStart(2,"0");statusEl.textContent=paramFrame!==null?"PARAM POSE #"+(paramFrame-animN+1):"F"+pad(curFrame+1)+" / "+pad(animN)+" \u00b7 "+(curFrame/curFps).toFixed(2)+"s";}}
 function setPlaying(p){{playing=p;if(p)paramFrame=null;btnPlay.textContent=p?"Pause":"Play";btnPlay.classList.toggle("active",p);draw();}}
 btnPlay.onclick=()=>setPlaying(!playing);
-document.getElementById("btn-prev").onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame-1+animN)%animN;lastEvtFrame=-1;draw();}};
-document.getElementById("btn-next").onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame+1)%animN;lastEvtFrame=-1;draw();}};
+const stepF=d=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame+d+animN)%animN;lastEvtFrame=-1;draw();}};
+$("btn-prev").onclick=()=>stepF(-1);$("btn-next").onclick=()=>stepF(1);
 scrub.oninput=()=>{{paramFrame=null;setPlaying(false);curFrame=parseInt(scrub.value,10)||0;lastEvtFrame=-1;draw();}};
-if(META.params){{
-  const panel=document.getElementById("param-panel"),wrap=document.getElementById("param-sliders");
-  const inputs=[];
-  const mkSlider=(name,min,max,def,onChange)=>{{
-    const row=document.createElement("div");row.className="param-row";
-    const lbl=document.createElement("label");
-    const spN=document.createElement("span");spN.textContent=name;
-    const spV=document.createElement("span");spV.textContent=def.toFixed(1);
-    lbl.append(spN,spV);
-    const inp=document.createElement("input");
-    inp.type="range";inp.min=min;inp.max=max;inp.step=(max-min)/40;inp.value=def;
-    inp.oninput=()=>{{const v=parseFloat(inp.value);spV.textContent=v.toFixed(1);onChange(v);}};
-    row.append(lbl,inp);wrap.appendChild(row);inputs.push({{inp,spV,def}});
-    return inp;
-  }};
-  if(META.params.grid2d){{
-    const g=META.params.grid2d;let vx=g.defX,vy=g.defY;
-    const update2d=()=>{{
-      const tx=(vx-g.minX)/Math.max(1e-5,g.maxX-g.minX),ty=(vy-g.minY)/Math.max(1e-5,g.maxY-g.minY);
-      const ix=Math.max(0,Math.min(g.sx-1,Math.round(tx*(g.sx-1))));
-      const iy=Math.max(0,Math.min(g.sy-1,Math.round(ty*(g.sy-1))));
-      setPlaying(false);paramFrame=g.off+iy*g.sx+ix;draw();
-    }};
-    mkSlider(g.nx,g.minX,g.maxX,g.defX,v=>{{vx=v;update2d();}});
-    mkSlider(g.ny,g.minY,g.maxY,g.defY,v=>{{vy=v;update2d();}});
-  }}
-  (META.params.sliders1d||[]).forEach(s=>{{
-    mkSlider(s.name,s.min,s.max,s.def,v=>{{
-      const t=(v-s.min)/Math.max(1e-5,s.max-s.min);
-      const i=Math.max(0,Math.min(s.steps-1,Math.round(t*(s.steps-1))));
-      setPlaying(false);paramFrame=s.off+i;draw();
-    }});
-  }});
-  if(inputs.length){{
-    panel.classList.add("visible");
-    document.getElementById("btn-param-reset").onclick=()=>{{
-      inputs.forEach(x=>{{x.inp.value=x.def;x.spV.textContent=x.def.toFixed(1);}});
-      paramFrame=null;setPlaying(true);
-    }};
-  }}
-}}
-window.addEventListener("keydown",e=>{{
-  if(e.code==="Space"){{e.preventDefault();setPlaying(!playing);}}
-  else if(e.code==="ArrowLeft"){{paramFrame=null;setPlaying(false);curFrame=(curFrame-1+animN)%animN;lastEvtFrame=-1;draw();}}
-  else if(e.code==="ArrowRight"){{paramFrame=null;setPlaying(false);curFrame=(curFrame+1)%animN;lastEvtFrame=-1;draw();}}
-}});
-function tick(ts){{
-  if(lastTs){{
-    const dt=(ts-lastTs)/1000;
-    let dirty=false;
-    if(xfPrev>=0&&xfDur>0){{xfT+=dt;dirty=true;if(xfT>=xfDur)xfPrev=-1;}}
-    if(playing){{
-      accum+=dt;
-      const step=1/Math.max(1,curFps);
-      if(accum>=step){{
-        const adv=Math.floor(accum/step);
-        accum-=adv*step;
-        const next=(curFrame+adv)%animN;
-        if(next<curFrame)lastEvtFrame=-1;
-        curFrame=next;dirty=true;
-      }}
-    }}
-    if(dirty)draw();
-  }}
-  lastTs=ts;
-  requestAnimationFrame(tick);
-}}
-img.onload=()=>{{applyZoom(1);requestAnimationFrame(tick);}};
-img.src=ATLAS_URI;
-</script>
-</body>
-</html>
-"##
+if(META.params){{const panel=$("param-panel"),wrap=$("param-sliders"),inputs=[];const mkSlider=(name,min,max,def,onChange)=>{{const row=document.createElement("div");row.className="param-row";const lbl=document.createElement("label"),spN=document.createElement("span"),spV=document.createElement("span"),inp=document.createElement("input");spN.textContent=name;spV.textContent=def.toFixed(1);lbl.append(spN,spV);inp.type="range";inp.min=min;inp.max=max;inp.step=(max-min)/40;inp.value=def;inp.oninput=()=>{{const v=parseFloat(inp.value);spV.textContent=v.toFixed(1);onChange(v);}};row.append(lbl,inp);wrap.appendChild(row);inputs.push({{inp,spV,def}});return inp;}};
+if(META.params.grid2d){{const g=META.params.grid2d;let vx=g.defX,vy=g.defY;const update2d=()=>{{const tx=(vx-g.minX)/Math.max(1e-5,g.maxX-g.minX),ty=(vy-g.minY)/Math.max(1e-5,g.maxY-g.minY),ix=Math.max(0,Math.min(g.sx-1,Math.round(tx*(g.sx-1)))),iy=Math.max(0,Math.min(g.sy-1,Math.round(ty*(g.sy-1))));setPlaying(false);paramFrame=g.off+iy*g.sx+ix;draw();}};mkSlider(g.nx,g.minX,g.maxX,g.defX,v=>{{vx=v;update2d();}});mkSlider(g.ny,g.minY,g.maxY,g.defY,v=>{{vy=v;update2d();}});}}
+(META.params.sliders1d||[]).forEach(s=>{{mkSlider(s.name,s.min,s.max,s.def,v=>{{const t=(v-s.min)/Math.max(1e-5,s.max-s.min),i=Math.max(0,Math.min(s.steps-1,Math.round(t*(s.steps-1))));setPlaying(false);paramFrame=s.off+i;draw();}});}});
+if(inputs.length){{panel.classList.add("visible");$("btn-param-reset").onclick=()=>{{inputs.forEach(x=>{{x.inp.value=x.def;x.spV.textContent=x.def.toFixed(1);}});paramFrame=null;setPlaying(true);}};}}}}
+window.addEventListener("keydown",e=>{{if(e.code==="Space"){{e.preventDefault();setPlaying(!playing);}}else if(e.code==="ArrowLeft")stepF(-1);else if(e.code==="ArrowRight")stepF(1);}});
+function tick(ts){{if(lastTs){{const dt=(ts-lastTs)/1000;let dirty=false;if(xfPrev>=0&&xfDur>0){{xfT+=dt;dirty=true;if(xfT>=xfDur)xfPrev=-1;}}if(playing){{accum+=dt;const step=1/Math.max(1,curFps);if(accum>=step){{const adv=Math.floor(accum/step);accum-=adv*step;const next=(curFrame+adv)%animN;if(next<curFrame)lastEvtFrame=-1;curFrame=next;dirty=true;}}}}if(dirty)draw();}}lastTs=ts;requestAnimationFrame(tick);}}
+img.onload=()=>{{applyZoom(1);requestAnimationFrame(tick);}};img.src=ATLAS_URI;
+</script></body></html>"##
     ))
 }
 
@@ -1931,12 +1610,7 @@ pub fn export_html_preview_with_params(
     out_html: impl AsRef<Path>,
 ) -> Result<usize, String> {
     let html = generate_html_preview_with_params(frames, cols, fps, title, params)?;
-    if let Some(parent) = out_html.as_ref().parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("create html dir: {e}"))?;
-    }
-    fs::write(out_html.as_ref(), html.as_bytes()).map_err(|e| format!("write html preview: {e}"))?;
+    write_file_bytes(out_html.as_ref(), html.as_bytes())?;
     Ok(html.len())
 }
 
@@ -1958,12 +1632,7 @@ pub fn export_apng_file(
     out_path: impl AsRef<Path>,
 ) -> Result<usize, String> {
     let bytes = encode_apng(frames, fps, 0)?;
-    if let Some(parent) = out_path.as_ref().parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("create apng dir: {e}"))?;
-    }
-    fs::write(out_path.as_ref(), &bytes).map_err(|e| format!("write apng: {e}"))?;
+    write_file_bytes(out_path.as_ref(), &bytes)?;
     Ok(bytes.len())
 }
 

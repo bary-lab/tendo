@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tendo::animation::{
-    AnimationState, TrackEntry, bake_transition_clip, compose_skins, mirror_rig_x, optimize_rig,
+    AnimationState, TrackEntry, bake_transition_clip, compose_skins, event_cue_sheet_to_json,
+    extract_event_cue_sheet, format_event_cue_sheet_csv, heal_loop_seam, mirror_rig_x,
+    optimize_rig, retime_clip,
 };
 use tendo::atlas::unpack_atlas_file;
 use tendo::autorig::infer_auto_rig_from_path;
@@ -55,6 +57,8 @@ USAGE:
   tendo blend        <in.tendo|json|skel> --from <clipA> --to <clipB> [--duration 0.25] [--fps 30] [--mask-bone <bone>] --out <out.json|skel>
   tendo skin-bake    <in.tendo|json|skel> --skins <A,B,...> [--name combined] [--prune] --out <out.json|skel>
   tendo optimize     <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--source <layers_or_psd>] [--json]
+  tendo retime       <in.tendo|json|skel> [--clip <name>] [--speed <f32> | --duration <sec>] [--reverse] [--heal-loop] --out <out.json|skel>
+  tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
   tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]
   tendo psd-unpack   <in.psd> --out <dir>
   tendo psd-pack     <png_dir> --out <out.psd>
@@ -168,186 +172,252 @@ fn run_build(args: &[String]) -> Result<(), String> {
             ..Default::default()
         };
 
-        if want("contact") || want("wireframe") {
-            let mut st = AnimationState::default();
-            st.set_track(TrackEntry::new(0, anim_idx));
-            let (poses, trails) = rig.bake_sequence(&st, clip.duration, 8, 2, true);
-            let title = format!("{} | {}", rig.skeleton.name, clip.name);
-            if want("contact") {
-                let frames = render_sequence_parallel(
-                    &rig.skeleton,
-                    &poses,
-                    &atlas,
-                    &cfg,
-                    Some(&rig.constraints),
-                    None,
-                    None,
-                );
-                let sheet = export_contact_sheet_ex(
-                    &frames,
-                    4,
-                    &title,
-                    8.0 / clip.duration,
-                    onion_skin,
-                    clip.looped,
-                );
-                let p = out_p.join(format!("{}_{}_contact.png", rig.skeleton.name, clip.name));
-                sheet.save_png(&p)?;
+        export_clip_outputs(
+            &rig,
+            &atlas,
+            anim_idx,
+            &rig.skeleton.name,
+            &format!("{} | {}", rig.skeleton.name, clip.name),
+            &cfg,
+            ClipExportOpts {
+                out_p,
+                formats,
+                sheet_fmt,
+                fps,
+                motion_blur,
+                onion_skin,
+                autocrop,
+                min_frames: 4,
+                max_frames: 300,
+                verbose: true,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+struct ClipExportOpts<'a> {
+    out_p: &'a Path,
+    formats: &'a str,
+    sheet_fmt: Option<&'a str>,
+    fps: u16,
+    motion_blur: usize,
+    onion_skin: usize,
+    autocrop: bool,
+    min_frames: usize,
+    max_frames: usize,
+    verbose: bool,
+}
+
+fn export_clip_outputs(
+    rig: &tendo::animation::RigAsset,
+    atlas: &tendo::atlas::TextureAtlas,
+    anim_idx: usize,
+    stem: &str,
+    title: &str,
+    cfg: &RenderConfig,
+    opts: ClipExportOpts<'_>,
+) -> Result<(), String> {
+    let clip = &rig.animations[anim_idx];
+    let prefix = format!("{stem}_{}", clip.name);
+    let want = |k: &str| opts.formats.split(',').any(|f| f.trim().eq_ignore_ascii_case(k));
+    let out_p = opts.out_p;
+
+    if want("contact") || want("wireframe") {
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, anim_idx));
+        let (poses, trails) = rig.bake_sequence(&st, clip.duration, 8, 2, true);
+        if want("contact") {
+            let frames = render_sequence_parallel(
+                &rig.skeleton,
+                &poses,
+                atlas,
+                cfg,
+                Some(&rig.constraints),
+                None,
+                None,
+            );
+            let sheet = export_contact_sheet_ex(
+                &frames,
+                4,
+                title,
+                8.0 / clip.duration,
+                opts.onion_skin,
+                clip.looped,
+            );
+            let p = out_p.join(format!("{prefix}_contact.png"));
+            sheet.save_png(&p)?;
+            if opts.verbose {
                 println!("  exported Contact Sheet -> {}", p.display());
             }
-            if want("wireframe") {
-                let ov = DebugOverlayConfig::all();
-                let frames = render_sequence_parallel(
-                    &rig.skeleton,
-                    &poses,
-                    &atlas,
-                    &cfg,
-                    Some(&rig.constraints),
-                    Some(&trails),
-                    Some(&ov),
-                );
-                let sheet = compose_contact_sheet(
-                    &frames,
-                    4,
-                    &format!("{title} [CDT + BONES]"),
-                    8.0 / clip.duration,
-                );
-                let p = out_p.join(format!("{}_{}_wireframe.png", rig.skeleton.name, clip.name));
-                sheet.save_png(&p)?;
+        }
+        if want("wireframe") {
+            let ov = DebugOverlayConfig::all();
+            let frames = render_sequence_parallel(
+                &rig.skeleton,
+                &poses,
+                atlas,
+                cfg,
+                Some(&rig.constraints),
+                Some(&trails),
+                Some(&ov),
+            );
+            let sheet = compose_contact_sheet(
+                &frames,
+                4,
+                &format!("{title} [CDT + BONES]"),
+                8.0 / clip.duration,
+            );
+            let p = out_p.join(format!("{prefix}_wireframe.png"));
+            sheet.save_png(&p)?;
+            if opts.verbose {
                 println!("  exported Wireframe Sheet -> {}", p.display());
             }
         }
+    }
 
-        if want("sheet") || sheet_fmt.is_some() || want("godot") || want("unity") || want("css") || want("html") || want("seq") || want("apng") || want("gif") || want("mp4") {
-            let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(4, 300);
-            let mut st = AnimationState::default();
-            st.set_track(TrackEntry::new(0, anim_idx));
-            let frames = render_motion_blur_sequence_parallel(
-                &rig,
-                &st,
-                &atlas,
-                clip.duration,
-                n_frames,
-                motion_blur,
-                &cfg,
-            );
-            if want("sheet") || sheet_fmt.is_some() {
-                export_cli_sheet_formats(
-                    &frames,
-                    fps as f32,
-                    autocrop,
-                    &clip.name,
-                    &format!("{}_{}", rig.skeleton.name, clip.name),
-                    out_p,
-                    sheet_fmt,
-                    want("sheet"),
-                )?;
-            }
-            if want("godot") {
-                let gpng = out_p.join(format!("{}_{}_spritesheet.png", rig.skeleton.name, clip.name));
-                let gtres = out_p.join(format!("{}_{}_spriteframes.tres", rig.skeleton.name, clip.name));
-                let (sw, sh) = export_godot_spriteframes_tres(
-                    &frames,
-                    8,
-                    fps as f32,
-                    clip.looped,
-                    &clip.name,
-                    autocrop,
-                    &gpng,
-                    &gtres,
-                )?;
-                println!(
-                    "  exported Godot 4 SpriteFrames -> {} ({sw}x{sh})",
-                    gtres.display()
-                );
-            }
-            if want("unity") {
-                let upng = out_p.join(format!("{}_{}_spritesheet.png", rig.skeleton.name, clip.name));
-                let umeta = out_p.join(format!("{}_{}_spritesheet.png.meta", rig.skeleton.name, clip.name));
-                let base = format!("{}_{}", rig.skeleton.name, clip.name);
-                let (sw, sh) =
-                    export_unity_sprite_meta(&frames, 8, &base, autocrop, &upng, &umeta)?;
-                println!(
-                    "  exported Unity 2D .png.meta -> {} ({sw}x{sh})",
-                    umeta.display()
-                );
-            }
-            if want("css") {
-                let cpng = out_p.join(format!("{}_{}_strip.png", rig.skeleton.name, clip.name));
-                let ccss = out_p.join(format!("{}_{}.css", rig.skeleton.name, clip.name));
-                let chtm = out_p.join(format!("{}_{}_css.html", rig.skeleton.name, clip.name));
-                let cls = format!("{}-{}", rig.skeleton.name, clip.name);
-                let (sw, sh) = export_css_sprite_animation(
-                    &frames,
-                    frames.len(),
-                    fps as f32,
-                    clip.looped,
-                    &cls,
-                    autocrop,
-                    &cpng,
-                    &ccss,
-                    &chtm,
-                )?;
-                println!(
-                    "  exported CSS @keyframes -> {} + {} ({sw}x{sh})",
-                    ccss.display(),
-                    chtm.display()
-                );
-            }
-            if want("html") {
-                let hpath = out_p.join(format!("{}_{}_preview.html", rig.skeleton.name, clip.name));
-                let (all_frames, panel) = build_html_inspector_bundle(
-                    &rig,
-                    &atlas,
-                    anim_idx,
-                    &cfg,
-                    fps as f32,
-                    motion_blur,
-                )?;
-                let sz = export_html_preview_with_params(
-                    &all_frames,
-                    8,
-                    fps as f32,
-                    &format!("{} | {}", rig.skeleton.name, clip.name),
-                    Some(&panel),
-                    &hpath,
-                )?;
-                println!(
-                    "  exported HTML5 Preview -> {} ({:.1} KB)",
-                    hpath.display(),
-                    sz as f64 / 1024.0
-                );
-            }
-            let onion_frames = if onion_skin > 0 && (want("seq") || want("apng") || want("gif")) {
-                Some(apply_onion_skin_sequence(&frames, onion_skin, clip.looped))
-            } else {
-                None
-            };
-            let media_frames = onion_frames.as_deref().unwrap_or(&frames);
-            if want("seq") {
-                let dir = out_p.join(format!("{}_{}_frames", rig.skeleton.name, clip.name));
-                export_png_sequence(media_frames, &dir)?;
-                println!("  exported PNG sequence ({n_frames}F) -> {}", dir.display());
-            }
-            #[cfg(feature = "apng")]
-            if want("apng") {
-                let p = out_p.join(format!("{}_{}.apng", rig.skeleton.name, clip.name));
-                export_apng_file(media_frames, fps, &p)?;
-                println!("  exported APNG -> {}", p.display());
-            }
-            #[cfg(feature = "gif")]
-            if want("gif") {
-                let p = out_p.join(format!("{}_{}.gif", rig.skeleton.name, clip.name));
-                export_gif_file(media_frames, fps, &p)?;
-                println!("  exported GIF -> {}", p.display());
-            }
-            #[cfg(feature = "mp4")]
-            if want("mp4") {
-                let p = out_p.join(format!("{}_{}.mp4", rig.skeleton.name, clip.name));
-                export_video_ffmpeg(&frames, fps, &p)?;
-                println!("  exported MP4 -> {}", p.display());
-            }
+    let need_seq = want("sheet")
+        || opts.sheet_fmt.is_some()
+        || want("godot")
+        || want("unity")
+        || want("css")
+        || want("html")
+        || want("seq")
+        || want("apng")
+        || want("gif")
+        || want("mp4");
+    if !need_seq {
+        return Ok(());
+    }
+
+    let n_frames = ((clip.duration * opts.fps as f32).round() as usize)
+        .clamp(opts.min_frames, opts.max_frames);
+    let mut st = AnimationState::default();
+    st.set_track(TrackEntry::new(0, anim_idx));
+    let frames = if opts.motion_blur > 1 {
+        render_motion_blur_sequence_parallel(
+            rig,
+            &st,
+            atlas,
+            clip.duration,
+            n_frames,
+            opts.motion_blur,
+            cfg,
+        )
+    } else {
+        let (poses, _) = rig.bake_sequence(&st, clip.duration, n_frames, 2, false);
+        render_sequence_parallel(
+            &rig.skeleton,
+            &poses,
+            atlas,
+            cfg,
+            Some(&rig.constraints),
+            None,
+            None,
+        )
+    };
+
+    if want("sheet") || opts.sheet_fmt.is_some() {
+        export_cli_sheet_formats(
+            &frames,
+            opts.fps as f32,
+            opts.autocrop,
+            &clip.name,
+            &prefix,
+            out_p,
+            opts.sheet_fmt,
+            want("sheet"),
+        )?;
+    }
+    if want("godot") {
+        let gpng = out_p.join(format!("{prefix}_spritesheet.png"));
+        let gtres = out_p.join(format!("{prefix}_spriteframes.tres"));
+        let (sw, sh) = export_godot_spriteframes_tres(
+            &frames,
+            8,
+            opts.fps as f32,
+            clip.looped,
+            &clip.name,
+            opts.autocrop,
+            &gpng,
+            &gtres,
+        )?;
+        if opts.verbose {
+            println!("  exported Godot 4 -> {} ({sw}x{sh})", gtres.display());
         }
+    }
+    if want("unity") {
+        let upng = out_p.join(format!("{prefix}_spritesheet.png"));
+        let umeta = out_p.join(format!("{prefix}_spritesheet.png.meta"));
+        let (sw, sh) =
+            export_unity_sprite_meta(&frames, 8, &prefix, opts.autocrop, &upng, &umeta)?;
+        if opts.verbose {
+            println!("  exported Unity 2D -> {} ({sw}x{sh})", umeta.display());
+        }
+    }
+    if want("css") {
+        let cpng = out_p.join(format!("{prefix}_strip.png"));
+        let ccss = out_p.join(format!("{prefix}.css"));
+        let chtm = out_p.join(format!("{prefix}_css.html"));
+        let cls = format!("{stem}-{}", clip.name);
+        let (sw, sh) = export_css_sprite_animation(
+            &frames,
+            frames.len(),
+            opts.fps as f32,
+            clip.looped,
+            &cls,
+            opts.autocrop,
+            &cpng,
+            &ccss,
+            &chtm,
+        )?;
+        if opts.verbose {
+            println!("  exported CSS -> {} ({sw}x{sh})", ccss.display());
+        }
+    }
+    if want("html") {
+        let hpath = out_p.join(format!("{prefix}_preview.html"));
+        let (all_frames, panel) = build_html_inspector_bundle(
+            rig,
+            atlas,
+            anim_idx,
+            cfg,
+            opts.fps as f32,
+            opts.motion_blur,
+        )?;
+        let sz = export_html_preview_with_params(
+            &all_frames,
+            8,
+            opts.fps as f32,
+            &format!("{stem} | {}", clip.name),
+            Some(&panel),
+            &hpath,
+        )?;
+        if opts.verbose {
+            println!("  exported HTML5 -> {} ({:.1} KB)", hpath.display(), sz as f64 / 1024.0);
+        }
+    }
+    let onion_frames = if opts.onion_skin > 0 && (want("seq") || want("apng") || want("gif")) {
+        Some(apply_onion_skin_sequence(&frames, opts.onion_skin, clip.looped))
+    } else {
+        None
+    };
+    let media_frames = onion_frames.as_deref().unwrap_or(&frames);
+    if want("seq") {
+        let dir = out_p.join(format!("{prefix}_frames"));
+        export_png_sequence(media_frames, &dir)?;
+    }
+    #[cfg(feature = "apng")]
+    if want("apng") {
+        export_apng_file(media_frames, opts.fps, out_p.join(format!("{prefix}.apng")))?;
+    }
+    #[cfg(feature = "gif")]
+    if want("gif") {
+        export_gif_file(media_frames, opts.fps, out_p.join(format!("{prefix}.gif")))?;
+    }
+    #[cfg(feature = "mp4")]
+    if want("mp4") {
+        export_video_ffmpeg(&frames, opts.fps, out_p.join(format!("{prefix}.mp4")))?;
     }
     Ok(())
 }
@@ -403,7 +473,6 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
 
     let out_p = Path::new(out_dir);
     std::fs::create_dir_all(out_p).map_err(|e| format!("mkdir {out_dir}: {e}"))?;
-    let want = |k: &str| formats.split(',').any(|f| f.trim().eq_ignore_ascii_case(k));
 
     let anim_idx = flag_value(args, "--anim")
         .and_then(|n| rig.find_animation(n))
@@ -420,148 +489,27 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         ssaa,
         ..Default::default()
     };
-
-    if want("contact") || want("wireframe") {
-        let mut st = AnimationState::default();
-        st.set_track(TrackEntry::new(0, anim_idx));
-        let (poses, trails) = rig.bake_sequence(&st, clip.duration, 8, 2, true);
-        let title = format!("SPINE | {} :: {}", stem.to_uppercase(), clip.name.to_uppercase());
-        if want("contact") {
-            let frames = render_sequence_parallel(
-                &rig.skeleton,
-                &poses,
-                &atlas,
-                &cfg,
-                Some(&rig.constraints),
-                None,
-                None,
-            );
-            let sheet = export_contact_sheet_ex(
-                &frames,
-                4,
-                &title,
-                8.0 / clip.duration,
-                onion_skin,
-                clip.looped,
-            );
-            sheet.save_png(out_p.join(format!("{stem}_{}_contact.png", clip.name)))?;
-        }
-        if want("wireframe") {
-            let ov = DebugOverlayConfig::all();
-            let frames = render_sequence_parallel(
-                &rig.skeleton,
-                &poses,
-                &atlas,
-                &cfg,
-                Some(&rig.constraints),
-                Some(&trails),
-                Some(&ov),
-            );
-            let sheet = compose_contact_sheet(&frames, 4, &format!("{title} [CDT+BONES]"), 8.0 / clip.duration);
-            sheet.save_png(out_p.join(format!("{stem}_{}_wireframe.png", clip.name)))?;
-        }
-    }
-
-    if want("sheet") || sheet_fmt.is_some() || want("godot") || want("unity") || want("css") || want("html") || want("apng") || want("gif") || want("mp4") {
-        let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(8, 240);
-        let mut st = AnimationState::default();
-        st.set_track(TrackEntry::new(0, anim_idx));
-        let (poses, _) = rig.bake_sequence(&st, clip.duration, n_frames, 2, false);
-        let frames = render_sequence_parallel(
-            &rig.skeleton,
-            &poses,
-            &atlas,
-            &cfg,
-            Some(&rig.constraints),
-            None,
-            None,
-        );
-        if want("sheet") || sheet_fmt.is_some() {
-            export_cli_sheet_formats(
-                &frames,
-                fps as f32,
-                autocrop,
-                &clip.name,
-                &format!("{stem}_{}", clip.name),
-                out_p,
-                sheet_fmt,
-                want("sheet"),
-            )?;
-        }
-        if want("godot") {
-            export_godot_spriteframes_tres(
-                &frames,
-                8,
-                fps as f32,
-                clip.looped,
-                &clip.name,
-                autocrop,
-                out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
-                out_p.join(format!("{stem}_{}_spriteframes.tres", clip.name)),
-            )?;
-        }
-        if want("unity") {
-            let base = format!("{stem}_{}", clip.name);
-            export_unity_sprite_meta(
-                &frames,
-                8,
-                &base,
-                autocrop,
-                out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
-                out_p.join(format!("{stem}_{}_spritesheet.png.meta", clip.name)),
-            )?;
-        }
-        if want("css") {
-            let cls = format!("{stem}-{}", clip.name);
-            export_css_sprite_animation(
-                &frames,
-                frames.len(),
-                fps as f32,
-                clip.looped,
-                &cls,
-                autocrop,
-                out_p.join(format!("{stem}_{}_strip.png", clip.name)),
-                out_p.join(format!("{stem}_{}.css", clip.name)),
-                out_p.join(format!("{stem}_{}_css.html", clip.name)),
-            )?;
-        }
-        if want("html") {
-            let hpath = out_p.join(format!("{stem}_{}_preview.html", clip.name));
-            let (all_frames, panel) =
-                build_html_inspector_bundle(&rig, &atlas, anim_idx, &cfg, fps as f32, 1)?;
-            export_html_preview_with_params(
-                &all_frames,
-                8,
-                fps as f32,
-                &format!("{stem} | {}", clip.name),
-                Some(&panel),
-                &hpath,
-            )?;
-        }
-        let onion_frames = if onion_skin > 0 && (want("seq") || want("apng") || want("gif")) {
-            Some(apply_onion_skin_sequence(&frames, onion_skin, clip.looped))
-        } else {
-            None
-        };
-        let media_frames = onion_frames.as_deref().unwrap_or(&frames);
-        if want("seq") {
-            let dir = out_p.join(format!("{stem}_{}_frames", clip.name));
-            export_png_sequence(media_frames, &dir)?;
-        }
-        #[cfg(feature = "apng")]
-        if want("apng") {
-            export_apng_file(media_frames, fps, out_p.join(format!("{stem}_{}.apng", clip.name)))?;
-        }
-        #[cfg(feature = "gif")]
-        if want("gif") {
-            export_gif_file(media_frames, fps, out_p.join(format!("{stem}_{}.gif", clip.name)))?;
-        }
-        #[cfg(feature = "mp4")]
-        if want("mp4") {
-            export_video_ffmpeg(&frames, fps, out_p.join(format!("{stem}_{}.mp4", clip.name)))?;
-        }
-    }
-    Ok(())
+    let title = format!("SPINE | {} :: {}", stem.to_uppercase(), clip.name.to_uppercase());
+    export_clip_outputs(
+        &rig,
+        &atlas,
+        anim_idx,
+        stem,
+        &title,
+        &cfg,
+        ClipExportOpts {
+            out_p,
+            formats,
+            sheet_fmt,
+            fps,
+            motion_blur: 1,
+            onion_skin,
+            autocrop,
+            min_frames: 8,
+            max_frames: 240,
+            verbose: false,
+        },
+    )
 }
 
 fn run_auto_rig(args: &[String]) -> Result<(), String> {
@@ -958,6 +906,89 @@ fn run_optimize(args: &[String]) -> Result<(), String> {
         println!("{}", report.to_json().to_json_string(true));
     } else {
         println!("optimize -> {out_path} ({}, {sz} B)", report.format_human());
+    }
+    Ok(())
+}
+
+fn run_retime(args: &[String]) -> Result<(), String> {
+    let input_path = args.first().ok_or(
+        "usage: tendo retime <in> [--clip <name>] [--speed <f32> | --duration <sec>] [--reverse] [--heal-loop] --out <out>",
+    )?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out")?;
+    let clip_filter = flag_value(args, "--clip");
+    let speed: Option<f32> = flag_value(args, "--speed").and_then(|s| s.parse().ok());
+    let target_dur: Option<f32> = flag_value(args, "--duration").and_then(|s| s.parse().ok());
+    let reverse = has_flag(args, "--reverse");
+    let heal_loop = has_flag(args, "--heal-loop");
+    let tail: f32 = flag_value(args, "--tail")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.2);
+
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let target_names: Vec<String> = if let Some(cn) = clip_filter {
+        if rig.find_animation(cn).is_none() {
+            return Err(format!("animation '{cn}' not found"));
+        }
+        vec![cn.to_string()]
+    } else {
+        rig.animations.iter().map(|a| a.name.clone()).collect()
+    };
+
+    for cname in &target_names {
+        if let Some(idx) = rig.find_animation(cname) {
+            let clip = &mut rig.animations[idx];
+            let scale = if let Some(d) = target_dur {
+                if d <= 1e-4 {
+                    return Err("--duration must be > 0".into());
+                }
+                d / clip.duration.max(1e-4)
+            } else if let Some(sp) = speed {
+                if sp <= 1e-4 {
+                    return Err("--speed must be > 0".into());
+                }
+                1.0 / sp
+            } else {
+                1.0
+            };
+            if (scale - 1.0).abs() > 1e-6 || reverse {
+                retime_clip(clip, scale, reverse);
+            }
+        }
+        if heal_loop {
+            rig = heal_loop_seam(&rig, cname, tail)?;
+        }
+    }
+
+    let sz = write_rig_output(&rig, out_path)?;
+    println!("retime -> {out_path} ({} clip(s), {sz} B)", target_names.len());
+    Ok(())
+}
+
+fn run_events(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo events <in> [--clip <name>] [--fps 60] [--format json|csv]")?;
+    let clip_filter = flag_value(args, "--clip");
+    let fps: f32 = flag_value(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60.0);
+    let fmt = flag_value(args, "--format").unwrap_or("json");
+    let (rig, _) = load_rig_for_inspection(input_path, args)?;
+    let cues = extract_event_cue_sheet(&rig, fps, clip_filter);
+    let text = if fmt.eq_ignore_ascii_case("csv") {
+        format_event_cue_sheet_csv(&cues)
+    } else if fmt.eq_ignore_ascii_case("json") {
+        event_cue_sheet_to_json(&cues, fps).to_json_string(true)
+    } else {
+        return Err(format!("unknown --format '{fmt}' (expected json|csv)"));
+    };
+    if let Some(out_path) = flag_value(args, "--out") {
+        std::fs::write(out_path, &text).map_err(|e| format!("write {out_path}: {e}"))?;
+    } else {
+        print!("{text}");
+        if !text.ends_with('\n') {
+            println!();
+        }
     }
     Ok(())
 }
@@ -1393,6 +1424,8 @@ fn main() -> ExitCode {
         "blend" => run_blend(&args[1..]),
         "skin-bake" => run_skin_bake(&args[1..]),
         "optimize" => run_optimize(&args[1..]),
+        "retime" => run_retime(&args[1..]),
+        "events" => run_events(&args[1..]),
         "atlas-unpack" => run_atlas_unpack(&args[1..]),
         #[cfg(feature = "psd")]
         "psd-unpack" => run_psd_unpack(&args[1..]),

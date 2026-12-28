@@ -492,3 +492,17 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **962 KB** (`985,568 B`, `<= 975 KB`), `release` (full): **1,126 KB** (`1,153,488 B`, `<= 1.18 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **120/120 full tests** (95 unit + 16 E2E integration + 9 stress/fuzz) & **95/95 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.12 — Animation Retimer, Exact Bézier Reverse, Loop-Seam Healer (`tendo retime`) & Event Cue Sheet (`tendo events`)
+- **Animation Retiming, Exact Bézier Reversal & Automatic Loop-Seam Healing (`src/animation.rs`, `src/main.rs`)**:
+  - Added `Curve::reversed` (`f'(u') = 1 - f(1 - u')` exact involution) and in-place zero-allocation `retime_clip(&mut AnimationClip, scale, reverse)` scaling/reversing all bone, slot, blendshape, FFD deform, IK, Path, Physics, `drawOrder`, and event timelines (`retime(2x)` matches original at `t/2` within `< 1e-4`; double-reverse is exact identity across times, values, and cubic Bézier handles).
+  - Implemented `heal_loop_seam(&RigAsset, clip_name, tail_fraction)` closing the `audit_motion_qa` detect → repair loop by smoothly absorbing start/end position, scale, shear, IK/path/blendshape, and shortest-arc rotation discrepancies over the tail window so `pose(0) == pose(duration)` (`< 1e-3`) with zero `loop_pop` and zero angular velocity spikes.
+  - Wired CLI `tendo retime <in.tendo|json|skel> [--clip <name>] [--speed <f32> | --duration <sec>] [--reverse] [--heal-loop] --out <out.json|skel>`.
+- **Frame-Accurate Audio/VFX Event Cue Sheet Exporter (`tendo events`) (`src/animation.rs`, `src/main.rs`)**:
+  - Implemented `EventCue`, `extract_event_cue_sheet`, `event_cue_sheet_to_json`, and RFC-4180-escaped `format_event_cue_sheet_csv`, wired to `tendo events <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]` emitting chronologically sorted `(clip, time_sec, frame, event, int, float, string, audio)` rows.
+- **Zero-Growth Binary Footprint Craft**:
+  - Unified duplicated CLI export logic (`export_clip_outputs` in `src/main.rs`), shared TexturePacker/Aseprite JSON builders (`sheet_frame_entry` / `sheet_meta_obj` in `src/export.rs`), consolidated 60 `format!("line {line_no}: ...")` sites into `line_err` / `line_err_arg` in `src/dsl.rs`, and compacted inline HTML5 template whitespace — keeping **zero Mach-O page growth** across both release tiers!
+- **Verified Footprint & Tests**:
+  - `release-lite`: **962 KB** (`985,584 B`, `<= 975 KB`, 0 KB growth!), `release` (full): **1,126 KB** (`1,153,472 B`, `<= 1.18 MB`, `-16 B` vs `v4.5.11`!).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **123/123 full tests** (97 unit + 17 E2E integration + 9 stress/fuzz) & **97/97 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
