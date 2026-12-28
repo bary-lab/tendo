@@ -531,3 +531,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **963 KB** (`985,648 B`, `-16 KB` vs `v4.5.13`, beating `<= 965 KB`!), `release` (full): **1,143 KB** (`1,170,032 B`, `<= 1.15 MB`, `-16 B` vs `v4.5.13`!).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **130/130 full tests** (102 unit + 19 E2E integration + 9 stress/fuzz) & **102/102 lite tests** (94 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.15 — Deterministic Physics-to-Keyframes Baker (`tendo bake-physics`) & Vector Rig Blueprint (`tendo rig-svg`)
+- **Deterministic Loop-Converged Physics-to-Keyframes Baker (`bake_physics_to_keyframes` + `tendo bake-physics`) (`src/animation.rs`, `src/main.rs`)**:
+  - Implemented `bake_physics_to_keyframes(rig, clip_name, fps, warmup_loops, simplify_tolerance, strip_physics) -> Result<(RigAsset, BakePhysicsReport), String>`: runs adaptive periodic warm-up cycles (`warmup_loops`, default `2`) to converge cloth/hair/cape physics onto a seamless limit cycle, records shortest-arc unwrapped local rotation/translation deltas across all physics-driven bones, simplifies redundant linear frames via existing RDP decimation (`simplify_tolerance`), and optionally strips live `PhysicsConstraint` / `PhysicsChain` data for zero-CPU deterministic Spine 4.2 JSON / `.skel` export.
+  - Verified `< 0.1°` rotation fidelity against live physics across all sampled frames and `0` loop-seam pops in `audit_motion_qa`!
+  - Wired CLI `tendo bake-physics <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out.json|skel> [--json]`.
+- **Vector SVG Skeleton & Constraint Topology Blueprint (`generate_rig_svg` / `export_rig_svg` + `tendo rig-svg`) (`src/export.rs`, `src/main.rs`)**:
+  - Added pure-Rust SVG diagram exporter rendering tapered directional bone wedges, joint markers, labels, dashed IK/FABRIK/Transform/Physics constraint annotations, `PathAttachment` splines, `BoundingBox` polygons, and `Point` socket crosshairs on a clean dark engineering grid (`tendo rig-svg <in.tendo|json|skel> [--clip <name>] [--time 0.0] --out <rig.svg>`).
+- **Verified Footprint & Tests**:
+  - `release-lite`: **979 KB** (`1,002,224 B`, `<= 985 KB`; `__DATA_CONST` held at `32,768 B`), `release` (full): **1,159 KB** (`1,186,608 B`, `<= 1.18 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **133/133 full tests** (104 unit + 20 E2E integration + 9 stress/fuzz) & **104/104 lite tests** (96 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

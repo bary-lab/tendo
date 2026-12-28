@@ -1955,3 +1955,123 @@ fn cli_scale_lod_rig_and_atlas_homothety_and_roundtrip_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_bake_physics_deterministic_loop_and_rig_svg_diagram_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, Vec2Keyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::math::Vec2;
+    use tendo::physics::PhysicsConstraintData;
+    use tendo::skeleton::{
+        Attachment, BoneData, BoundingBoxAttachment, PointAttachment, SkeletonData, SlotData,
+    };
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4515_bake_physics_rig_svg");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut skel = SkeletonData::new("cloak_knight");
+    let root = skel.add_bone(BoneData::new("root", None));
+    let torso = skel.add_bone(BoneData::new("torso", Some(root)).with_pos(0.0, 35.0).with_length(40.0));
+    let cloak = skel.add_bone(BoneData::new("cloak", Some(torso)).with_pos(0.0, 30.0).with_rotation(-90.0).with_length(50.0));
+    let mut s_hb = SlotData::new("cloak_box", cloak);
+    s_hb.attachment = Some("hb".into());
+    let mut s_pt = SlotData::new("cloak_tip", cloak);
+    s_pt.attachment = Some("tip".into());
+    skel.add_slot(s_hb);
+    skel.add_slot(s_pt);
+    skel.default_skin.insert(
+        "cloak_box",
+        Attachment::BoundingBox(BoundingBoxAttachment {
+            name: "hb".into(),
+            vertices: vec![Vec2::new(0.0, -5.0), Vec2::new(45.0, -5.0), Vec2::new(45.0, 5.0)],
+            weights: Vec::new(),
+        }),
+    );
+    skel.default_skin.insert(
+        "cloak_tip",
+        Attachment::Point(PointAttachment::new("tip", 50.0, 0.0, 0.0)),
+    );
+    skel.compute_bind_poses();
+
+    let mut phys = PhysicsConstraintData::new("cloak_wind", cloak);
+    phys.inertia = 0.65;
+    phys.strength = 50.0;
+    phys.damping = 0.75;
+    phys.wind = 0.7;
+    phys.gravity = 0.4;
+    let mut clip = AnimationClip::new("stride", 1.0, true);
+    clip.add_translate(
+        root,
+        vec![
+            Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(0.5, 24.0, 6.0, Curve::EASE_IN_OUT),
+            Vec2Keyframe::new(1.0, 0.0, 0.0, Curve::Linear),
+        ],
+    );
+    let mut c = ConstraintRig::default();
+    c.physics.push(phys);
+    let rig = RigAsset {
+        skeleton: skel,
+        constraints: c,
+        physics_chains: Vec::new(),
+        animations: vec![clip],
+    };
+
+    let in_json = dir.join("knight.json");
+    let baked_skel = dir.join("knight_baked.skel");
+    let out_svg = dir.join("knight_rig.svg");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    // 1. `tendo rig-svg` emits clean vector blueprint on original physics rig
+    let svg_out = Command::new(bin)
+        .args(["rig-svg", in_json.to_str().unwrap(), "--clip", "stride", "--time", "0.25", "--out", out_svg.to_str().unwrap()])
+        .output()
+        .expect("run tendo rig-svg");
+    assert!(svg_out.status.success(), "rig-svg failed: {}", String::from_utf8_lossy(&svg_out.stderr));
+    let svg = fs::read_to_string(&out_svg).unwrap();
+    assert!(svg.starts_with("<svg "));
+    assert!(svg.contains("PHYS:cloak_wind"));
+    assert!(svg.contains("<polygon "));
+    assert!(svg.contains("tip"));
+
+    // 2. `tendo bake-physics --strip-physics --json` -> deterministic `.skel`
+    let bp_out = Command::new(bin)
+        .args([
+            "bake-physics",
+            in_json.to_str().unwrap(),
+            "--clip",
+            "stride",
+            "--fps",
+            "30",
+            "--warmup",
+            "2",
+            "--tolerance",
+            "0.05",
+            "--strip-physics",
+            "--out",
+            baked_skel.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tendo bake-physics");
+    assert!(bp_out.status.success(), "bake-physics failed: {}", String::from_utf8_lossy(&bp_out.stderr));
+    let bpj = parse_json(&String::from_utf8_lossy(&bp_out.stdout)).expect("parse bake-physics json");
+    assert_eq!(bpj.get("strippedPhysics").and_then(|v| v.as_bool()), Some(true));
+
+    // 3. `tendo inspect --json` confirms 0 physics constraints left AND loopPop=false!
+    let ins = Command::new(bin)
+        .args(["inspect", baked_skel.to_str().unwrap(), "--json"])
+        .output()
+        .expect("inspect baked skel");
+    assert!(ins.status.success());
+    let iv = parse_json(&String::from_utf8_lossy(&ins.stdout)).unwrap();
+    assert_eq!(iv.get("constraints").and_then(|v| v.get("physics")).and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(iv.get("motionQa").and_then(|v| v.get("loopPop")).and_then(|v| v.as_bool()), Some(false));
+
+    let _ = fs::remove_dir_all(&dir);
+}

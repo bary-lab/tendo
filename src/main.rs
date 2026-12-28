@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tendo::animation::{
-    AnimationState, TrackEntry, bake_transition_clip, compose_skins, event_cue_sheet_to_json,
-    export_hitboxes_json, extract_event_cue_sheet, extract_frame_hitboxes,
+    AnimationState, TrackEntry, bake_physics_to_keyframes, bake_transition_clip, compose_skins,
+    event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet, extract_frame_hitboxes,
     format_event_cue_sheet_csv, heal_loop_seam, mirror_rig_x, optimize_rig, retarget_animation,
     retime_clip, scale_rig,
 };
@@ -24,7 +24,7 @@ use tendo::export::export_sprite_sheet;
 use tendo::export::{
     SheetAnimTag, build_html_inspector_bundle, export_css_sprite_animation,
     export_engine_sprite_sheets, export_godot_spriteframes_tres, export_html_preview_with_params,
-    export_png_sequence, export_sprite_sheet_ex, export_unity_sprite_meta,
+    export_png_sequence, export_rig_svg, export_sprite_sheet_ex, export_unity_sprite_meta,
 };
 use tendo::lipsync::{
     LipSyncConfig, generate_lipsync_clip, lipsync_to_json, lipsync_to_tendo_dsl,
@@ -61,6 +61,8 @@ USAGE:
   tendo retime       <in.tendo|json|skel> [--clip <name>] [--speed <f32> | --duration <sec>] [--reverse] [--heal-loop] --out <out.json|skel>
   tendo retarget     <src.tendo|json|skel> --onto <dst.tendo|json|skel> [--clip <name>] [--map <a=b,c=d>] [--scale-translations] --out <out.json|skel> [--json]
   tendo scale        <in.tendo|json|skel> --factor <0.5> [--atlas <in.atlas>] --out <out.json|skel>
+  tendo bake-physics <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out.json|skel> [--json]
+  tendo rig-svg      <in.tendo|json|skel> [--clip <name>] [--time 0.0] --out <rig.svg>
   tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
   tendo hitboxes     <in.tendo|json|skel> [--clip <name>] [--fps 30] [--out hitboxes.json]
   tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]
@@ -1087,6 +1089,65 @@ fn run_scale(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_bake_physics(args: &[String]) -> Result<(), String> {
+    let input_path = args.first().ok_or(
+        "usage: tendo bake-physics <in> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out> [--json]",
+    )?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let clip_filter = flag_value(args, "--clip");
+    let fps = flag_f32(args, "--fps", 30.0);
+    let warmup = flag_usize(args, "--warmup", 2);
+    let tol = flag_f32(args, "--tolerance", 0.05);
+    let strip = has_flag(args, "--strip-physics");
+    let as_json = has_flag(args, "--json");
+
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let names: Vec<String> = if let Some(cn) = clip_filter {
+        vec![cn.to_string()]
+    } else {
+        rig.animations.iter().map(|a| a.name.clone()).collect()
+    };
+    if names.is_empty() {
+        return Err("rig contains no animations to bake".into());
+    }
+    let mut reports = Vec::with_capacity(names.len());
+    for (i, cn) in names.iter().enumerate() {
+        let do_strip = strip && i + 1 == names.len();
+        let (next, rep) = bake_physics_to_keyframes(&rig, cn, fps, warmup, tol, do_strip)?;
+        rig = next;
+        reports.push(rep);
+    }
+    let sz = write_rig_output(&rig, out_path)?;
+    if as_json {
+        let val = if reports.len() == 1 {
+            reports[0].to_json()
+        } else {
+            tendo::json::JsonValue::Array(reports.iter().map(|r| r.to_json()).collect())
+        };
+        println!("{}", val.to_json_string(true));
+    } else {
+        println!(
+            "bake-physics -> {out_path} ({} clip(s), {}, {sz} B)",
+            reports.len(),
+            reports[0].format_human()
+        );
+    }
+    Ok(())
+}
+
+fn run_rig_svg(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo rig-svg <in> [--clip <name>] [--time 0.0] --out <rig.svg>")?;
+    let out_path = flag_value(args, "--out").unwrap_or("./rig.svg");
+    let clip = flag_value(args, "--clip");
+    let time = flag_f32(args, "--time", 0.0);
+    let (rig, _) = load_rig_for_inspection(input_path, args)?;
+    let sz = export_rig_svg(&rig, clip, time, out_path)?;
+    println!("rig-svg -> {out_path} ({sz} B)");
+    Ok(())
+}
+
 fn resolve_inspect_atlas(args: &[String], rig_path: &Path) -> Option<tendo::atlas::TextureAtlas> {
     if let Some(ap) = flag_value(args, "--atlas") {
         return tendo::atlas::TextureAtlas::load_spine_atlas(ap).ok();
@@ -1515,6 +1576,8 @@ fn main() -> ExitCode {
         "retime" => run_retime(&args[1..]),
         "retarget" => run_retarget(&args[1..]),
         "scale" => run_scale(&args[1..]),
+        "bake-physics" => run_bake_physics(&args[1..]),
+        "rig-svg" => run_rig_svg(&args[1..]),
         "events" => run_events(&args[1..]),
         "hitboxes" => run_hitboxes(&args[1..]),
         "atlas-unpack" => run_atlas_unpack(&args[1..]),

@@ -1614,6 +1614,268 @@ pub fn export_html_preview_with_params(
     Ok(html.len())
 }
 
+/// Generate a crisp pure-Rust vector SVG engineering diagram of a rig's bone hierarchy,
+/// IK/FABRIK/Transform/Path/Physics constraints, `BoundingBox` hitboxes, and `Point` sockets.
+pub fn generate_rig_svg(
+    rig: &RigAsset,
+    clip_name: Option<&str>,
+    time: f32,
+) -> Result<String, String> {
+    use std::fmt::Write as _;
+    use crate::animation::{ApplyParams, MixBlend};
+    use crate::skeleton::Attachment;
+
+    let skel = &rig.skeleton;
+    let mut pose = SkeletonPose::from_data(skel);
+    let mut constraints = rig.constraints.clone();
+    let active_label = if let Some(cn) = clip_name {
+        let idx = rig
+            .find_animation(cn)
+            .ok_or_else(|| format!("animation '{cn}' not found"))?;
+        if let Some(clip) = rig.animations.get(idx) {
+            clip.apply(
+                skel,
+                &mut pose,
+                Some(&mut constraints),
+                ApplyParams {
+                    time,
+                    alpha: 1.0,
+                    blend: MixBlend::Replace,
+                    bone_mask: None,
+                },
+            );
+        }
+        format!("{cn} @ {time:.2}s")
+    } else {
+        "setup pose".to_string()
+    };
+    pose.update_world_transforms(skel);
+    constraints.apply_all(skel, &mut pose);
+
+    let hitboxes = skel.compute_world_hitboxes(&pose);
+    let points = skel.compute_world_points(&pose);
+
+    // Collect world-space bounds across bones, hitboxes, points, and paths
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut expand = |p: Vec2| {
+        if p.x.is_finite() && p.y.is_finite() {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+    };
+    let mut bone_segs: Vec<(Vec2, Vec2, &str)> = Vec::with_capacity(skel.bones.len());
+    for (bdata, bpose) in skel.bones.iter().zip(pose.bones.iter()) {
+        let p0 = bpose.world.transform_point(Vec2::ZERO);
+        let p1 = if bdata.length > 0.5 {
+            bpose.world.transform_point(Vec2::new(bdata.length, 0.0))
+        } else {
+            p0
+        };
+        expand(p0);
+        expand(p1);
+        bone_segs.push((p0, p1, &bdata.name));
+    }
+    for hb in &hitboxes {
+        for &v in &hb.vertices {
+            expand(v);
+        }
+    }
+    for pt in &points {
+        expand(pt.position);
+    }
+    if !min_x.is_finite() {
+        min_x = -60.0;
+        max_x = 60.0;
+        min_y = -60.0;
+        max_y = 60.0;
+    }
+    let span = (max_x - min_x).max(max_y - min_y).max(100.0);
+    let pad = span * 0.22;
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let view = 800.0f32;
+    let scale = (view - 80.0) / (span + pad * 2.0);
+    let map = |p: Vec2| -> (f32, f32) {
+        (
+            view * 0.5 + (p.x - cx) * scale,
+            view * 0.5 - (p.y - cy) * scale,
+        )
+    };
+
+    let mut svg = String::with_capacity(4096);
+    let (ox, oy) = map(Vec2::ZERO);
+    let c_total = constraints.ik.len()
+        + constraints.fabrik.len()
+        + constraints.transform.len()
+        + constraints.path.len()
+        + constraints.physics.len();
+    let _ = write!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 800\" width=\"800\" height=\"800\">\n\
+         <rect width=\"800\" height=\"800\" fill=\"#0d111a\"/>\n\
+         <g stroke=\"#1f293d\" stroke-width=\"1\"><line x1=\"0\" y1=\"{oy:.1}\" x2=\"800\" y2=\"{oy:.1}\"/><line x1=\"{ox:.1}\" y1=\"0\" x2=\"{ox:.1}\" y2=\"800\"/></g>\n\
+         <text x=\"16\" y=\"26\" fill=\"#9bb3d9\" font-family=\"monospace\" font-size=\"13\">{} | bones={} constraints={} | {}</text>\n",
+        html_escape(&skel.name),
+        skel.bones.len(),
+        c_total,
+        html_escape(&active_label)
+    );
+
+    // 1. Path attachments
+    svg.push_str("<g id=\"paths\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"1.6\" stroke-dasharray=\"6 4\">\n");
+    for slot in &skel.slots {
+        if let Some(att_name) = slot.attachment.as_deref()
+            && let Some(Attachment::Path(pa)) = skel.get_attachment(None, &slot.name, att_name)
+            && let Some(bp) = pose.bones.get(slot.bone_index)
+        {
+            let mut pts_s = String::new();
+            for &v in &pa.vertices {
+                let (x, y) = map(bp.world.transform_point(v));
+                let _ = write!(pts_s, "{x:.1},{y:.1} ");
+            }
+            if !pts_s.is_empty() {
+                let _ = writeln!(svg, "  <polyline points=\"{}\"/>", pts_s.trim_end());
+            }
+        }
+    }
+    svg.push_str("</g>\n");
+
+    // 2. BoundingBox hitboxes
+    svg.push_str("<g id=\"hitboxes\" fill=\"rgba(74,245,130,0.16)\" stroke=\"#4af582\" stroke-width=\"1.6\" stroke-dasharray=\"5 3\">\n");
+    for hb in &hitboxes {
+        let mut pts_s = String::new();
+        for &v in &hb.vertices {
+            let (x, y) = map(v);
+            let _ = write!(pts_s, "{x:.1},{y:.1} ");
+        }
+        if !pts_s.is_empty() {
+            let _ = writeln!(svg, "  <polygon points=\"{}\"/>", pts_s.trim_end());
+        }
+    }
+    svg.push_str("</g>\n");
+
+    // 3. Constraint links (IK/FABRIK orange, Transform/Physics violet)
+    svg.push_str("<g id=\"constraints\" fill=\"none\" stroke-width=\"1.4\" stroke-dasharray=\"4 3\">\n");
+    let mut draw_link = |from_b: usize, to_b: usize, color: &str, label: &str| {
+        if let (Some(a), Some(b)) = (pose.bones.get(from_b), pose.bones.get(to_b)) {
+            let (x0, y0) = map(a.world.transform_point(Vec2::ZERO));
+            let (x1, y1) = map(b.world.transform_point(Vec2::ZERO));
+            let _ = writeln!(
+                svg,
+                "  <line x1=\"{x0:.1}\" y1=\"{y0:.1}\" x2=\"{x1:.1}\" y2=\"{y1:.1}\" stroke=\"{color}\"/>"
+            );
+            let _ = writeln!(
+                svg,
+                "  <text x=\"{:.1}\" y=\"{:.1}\" fill=\"{color}\" font-family=\"monospace\" font-size=\"10\">{}</text>",
+                (x0 + x1) * 0.5 + 4.0,
+                (y0 + y1) * 0.5 - 4.0,
+                html_escape(label)
+            );
+        }
+    };
+    for ik in &constraints.ik {
+        if let Some(&b) = ik.bones.last() {
+            draw_link(b, ik.target_bone, "#fb923c", &format!("IK:{}", ik.name));
+        }
+    }
+    for fb in &constraints.fabrik {
+        if let Some(&b) = fb.bones.last() {
+            draw_link(b, fb.target_bone, "#fb923c", &format!("FABRIK:{}", fb.name));
+        }
+    }
+    for tc in &constraints.transform {
+        if let Some(&b) = tc.bones.first() {
+            draw_link(b, tc.target_bone, "#c084fc", &format!("XF:{}", tc.name));
+        }
+    }
+    for ph in &constraints.physics {
+        if let Some(bp) = pose.bones.get(ph.bone_index) {
+            let (x, y) = map(bp.world.transform_point(Vec2::ZERO));
+            let _ = writeln!(
+                svg,
+                "  <circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"10\" stroke=\"#c084fc\"/><text x=\"{:.1}\" y=\"{:.1}\" fill=\"#c084fc\" font-family=\"monospace\" font-size=\"10\">PHYS:{}</text>",
+                x + 12.0,
+                y - 8.0,
+                html_escape(&ph.name)
+            );
+        }
+    }
+    svg.push_str("</g>\n");
+
+    // 4. Tapered directional bone wedges + joints + labels
+    svg.push_str("<g id=\"bones\">\n");
+    for &(p0, p1, name) in &bone_segs {
+        let (x0, y0) = map(p0);
+        let (x1, y1) = map(p1);
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = dx.hypot(dy);
+        if len > 2.0 {
+            let hw = (len * 0.08).clamp(3.0, 9.0);
+            let nx = -dy / len * hw;
+            let ny = dx / len * hw;
+            let mx = x0 + dx * 0.16;
+            let my = y0 + dy * 0.16;
+            let _ = writeln!(
+                svg,
+                "  <polygon points=\"{x0:.1},{y0:.1} {:.1},{:.1} {x1:.1},{y1:.1} {:.1},{:.1}\" fill=\"rgba(255,208,86,0.28)\" stroke=\"#ffd056\" stroke-width=\"1.5\"/>",
+                mx + nx,
+                my + ny,
+                mx - nx,
+                my - ny
+            );
+        }
+        let _ = writeln!(
+            svg,
+            "  <circle cx=\"{x0:.1}\" cy=\"{y0:.1}\" r=\"3.8\" fill=\"#60d5ff\" stroke=\"#0d111a\" stroke-width=\"1\"/><text x=\"{:.1}\" y=\"{:.1}\" fill=\"#dbe7fa\" font-family=\"monospace\" font-size=\"10\">{}</text>",
+            x0 + 6.0,
+            y0 + 3.0,
+            html_escape(name)
+        );
+    }
+    svg.push_str("</g>\n");
+
+    // 5. Point VFX/weapon sockets
+    svg.push_str("<g id=\"points\">\n");
+    for pt in &points {
+        let (x, y) = map(pt.position);
+        let rad = -pt.rotation * crate::math::DEG_TO_RAD;
+        let (s, c) = rad.sin_cos();
+        let _ = writeln!(
+            svg,
+            "  <line x1=\"{:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#38e8ff\" stroke-width=\"1.5\"/><line x1=\"{x:.1}\" y1=\"{:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" stroke=\"#38e8ff\" stroke-width=\"1.5\"/><line x1=\"{x:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#ffb84d\" stroke-width=\"1.6\"/><circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.8\" fill=\"#ffb84d\"/><text x=\"{:.1}\" y=\"{:.1}\" fill=\"#38e8ff\" font-family=\"monospace\" font-size=\"10\">{}</text>",
+            x - 7.0,
+            x + 7.0,
+            y - 7.0,
+            y + 7.0,
+            x + c * 14.0,
+            y + s * 14.0,
+            x + 8.0,
+            y - 5.0,
+            html_escape(&pt.attachment_name)
+        );
+    }
+    svg.push_str("</g>\n</svg>\n");
+    Ok(svg)
+}
+
+/// Export a vector SVG engineering topology diagram of a rig to `out_svg`.
+pub fn export_rig_svg(
+    rig: &RigAsset,
+    clip_name: Option<&str>,
+    time: f32,
+    out_svg: impl AsRef<Path>,
+) -> Result<usize, String> {
+    let svg = generate_rig_svg(rig, clip_name, time)?;
+    write_file_bytes(out_svg.as_ref(), svg.as_bytes())?;
+    Ok(svg.len())
+}
+
 /// Export a numbered PNG sequence (`frame_0000.png`, `frame_0001.png`, ...).
 pub fn export_png_sequence(frames: &[RgbaImage], out_dir: impl AsRef<Path>) -> Result<(), String> {
     let dir = out_dir.as_ref();
@@ -2445,6 +2707,59 @@ mod html_tests {
         assert_eq!(ftags[1].get("direction").and_then(|v| v.as_str()), Some("forward"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generate_rig_svg_emits_bones_constraints_hitboxes_and_points() {
+        use crate::constraints::{ConstraintRig, IkConstraintData};
+        use crate::physics::PhysicsConstraintData;
+        use crate::skeleton::{
+            Attachment, BoneData, BoundingBoxAttachment, PointAttachment, SkeletonData, SlotData,
+        };
+
+        let mut skel = SkeletonData::new("mecha_diagram");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let arm = skel.add_bone(BoneData::new("arm", Some(root)).with_pos(0.0, 20.0).with_length(45.0));
+        let target = skel.add_bone(BoneData::new("ik_target", Some(root)).with_pos(50.0, 40.0));
+        let mut s_hb = SlotData::new("shield", arm);
+        s_hb.attachment = Some("shield_box".into());
+        let mut s_pt = SlotData::new("muzzle", arm);
+        s_pt.attachment = Some("barrel_tip".into());
+        skel.add_slot(s_hb);
+        skel.add_slot(s_pt);
+        skel.default_skin.insert(
+            "shield",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "shield_box".into(),
+                vertices: vec![Vec2::new(0.0, -8.0), Vec2::new(30.0, -8.0), Vec2::new(30.0, 8.0)],
+                weights: Vec::new(),
+            }),
+        );
+        skel.default_skin.insert(
+            "muzzle",
+            Attachment::Point(PointAttachment::new("barrel_tip", 45.0, 0.0, 0.0)),
+        );
+        skel.compute_bind_poses();
+        let mut c = ConstraintRig::default();
+        c.ik.push(IkConstraintData::two_bone("arm_ik", arm, arm, target, true));
+        c.physics.push(PhysicsConstraintData::new("antenna_phys", arm));
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: c,
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let svg = generate_rig_svg(&rig, None, 0.0).expect("generate_rig_svg");
+        assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(svg.ends_with("</svg>\n"));
+        assert!(svg.contains("<g id=\"bones\">"));
+        assert!(svg.contains("<g id=\"constraints\""));
+        assert!(svg.contains("<g id=\"hitboxes\""));
+        assert!(svg.contains("<g id=\"points\">"));
+        assert!(svg.contains("IK:arm_ik"));
+        assert!(svg.contains("PHYS:antenna_phys"));
+        assert!(svg.contains("barrel_tip"));
     }
 }
 

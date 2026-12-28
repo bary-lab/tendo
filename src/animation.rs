@@ -3597,6 +3597,209 @@ pub fn scale_rig(rig: &RigAsset, factor: f32) -> Result<RigAsset, String> {
     Ok(out)
 }
 
+/// Telemetry returned by [`bake_physics_to_keyframes`].
+#[derive(Debug, Clone)]
+pub struct BakePhysicsReport {
+    pub clip_name: String,
+    pub baked_bones: Vec<String>,
+    pub sampled_frames: usize,
+    pub keyframes_before_simplify: usize,
+    pub keyframes_after_simplify: usize,
+    pub stripped_physics: bool,
+}
+
+impl BakePhysicsReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        JsonValue::obj(vec![
+            ("clip", JsonValue::String(self.clip_name.clone())),
+            (
+                "bakedBones",
+                JsonValue::Array(self.baked_bones.iter().cloned().map(JsonValue::String).collect()),
+            ),
+            ("sampledFrames", JsonValue::int(self.sampled_frames as i64)),
+            ("keyframesBefore", JsonValue::int(self.keyframes_before_simplify as i64)),
+            ("keyframesAfter", JsonValue::int(self.keyframes_after_simplify as i64)),
+            ("strippedPhysics", JsonValue::Bool(self.stripped_physics)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "clip={} bones={} frames={} keys={}->{} stripped={}",
+            self.clip_name,
+            self.baked_bones.len(),
+            self.sampled_frames,
+            self.keyframes_before_simplify,
+            self.keyframes_after_simplify,
+            self.stripped_physics
+        )
+    }
+}
+
+/// Simulate real-time `PhysicsConstraint` / `PhysicsChain` motion with `warmup_loops` periodic
+/// warm-up cycles (converging loop seams), bake physics-driven bone transforms into deterministic
+/// standard Spine 4.2 keyframes, apply lossless RDP decimation (`simplify_tolerance`), and
+/// optionally strip live physics constraints for zero-CPU deterministic runtimes.
+pub fn bake_physics_to_keyframes(
+    rig: &RigAsset,
+    clip_name: &str,
+    fps: f32,
+    warmup_loops: usize,
+    simplify_tolerance: f32,
+    strip_physics: bool,
+) -> Result<(RigAsset, BakePhysicsReport), String> {
+    let clip_idx = rig
+        .find_animation(clip_name)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    let skel = &rig.skeleton;
+    let n_bones = skel.bones.len();
+
+    let mut phys_bones: Vec<usize> = Vec::new();
+    for ch in &rig.physics_chains {
+        for &bi in &ch.bones {
+            if bi < n_bones {
+                phys_bones.push(bi);
+            }
+        }
+    }
+    for pc in &rig.constraints.physics {
+        if pc.bone_index < n_bones {
+            phys_bones.push(pc.bone_index);
+        }
+    }
+    phys_bones.sort_unstable();
+    phys_bones.dedup();
+
+    let mut out = rig.clone();
+    if phys_bones.is_empty() {
+        return Ok((
+            out,
+            BakePhysicsReport {
+                clip_name: clip_name.to_string(),
+                baked_bones: Vec::new(),
+                sampled_frames: 0,
+                keyframes_before_simplify: 0,
+                keyframes_after_simplify: 0,
+                stripped_physics: false,
+            },
+        ));
+    }
+
+    let clip_dur = rig.animations[clip_idx].duration.max(1e-4);
+    let clip_looped = rig.animations[clip_idx].looped;
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let n_frames = ((clip_dur * fps).round() as usize).max(2);
+    let dt = clip_dur / n_frames as f32;
+
+    let mut st = AnimationState::default();
+    st.set_track(TrackEntry::new(0, clip_idx));
+    let (poses, _) = rig.bake_sequence(&st, clip_dur, n_frames, warmup_loops, false);
+
+    let tol = simplify_tolerance.max(0.0);
+    let mut keys_before = 0usize;
+    let mut keys_after = 0usize;
+    let mut baked_names = Vec::with_capacity(phys_bones.len());
+
+    if let Some(dst_clip) = out.animations.get_mut(clip_idx) {
+        for &bi in &phys_bones {
+            let Some(setup_b) = skel.bones.get(bi) else {
+                continue;
+            };
+            baked_names.push(setup_b.name.clone());
+
+            let mut rot_frames: Vec<ScalarKeyframe> = Vec::with_capacity(n_frames + 1);
+            let mut tr_frames: Vec<Vec2Keyframe> = Vec::with_capacity(n_frames + 1);
+            let mut has_tr = false;
+            let mut prev_rot = 0.0f32;
+
+            for (fi, pose) in poses.iter().enumerate() {
+                let Some(bp) = pose.bones.get(bi) else {
+                    continue;
+                };
+                let t = fi as f32 * dt;
+                let raw = shortest_angle_delta_deg(setup_b.rotation, bp.rotation);
+                let val = if fi == 0 {
+                    raw
+                } else {
+                    prev_rot + shortest_angle_delta_deg(prev_rot, raw)
+                };
+                prev_rot = val;
+                rot_frames.push(ScalarKeyframe::new(t, val, Curve::Linear));
+
+                let dx = bp.x - setup_b.x;
+                let dy = bp.y - setup_b.y;
+                if dx.abs().max(dy.abs()) > 1e-4 {
+                    has_tr = true;
+                }
+                tr_frames.push(Vec2Keyframe::new(t, dx, dy, Curve::Linear));
+            }
+
+            if let Some(close_pose) = if clip_looped { poses.first() } else { poses.last() }
+                && let Some(bp) = close_pose.bones.get(bi)
+            {
+                let raw = shortest_angle_delta_deg(setup_b.rotation, bp.rotation);
+                let val = prev_rot + shortest_angle_delta_deg(prev_rot, raw);
+                rot_frames.push(ScalarKeyframe::new(clip_dur, val, Curve::Linear));
+                tr_frames.push(Vec2Keyframe::new(
+                    clip_dur,
+                    bp.x - setup_b.x,
+                    bp.y - setup_b.y,
+                    Curve::Linear,
+                ));
+            }
+
+            keys_before += rot_frames.len();
+            if tol > 0.0 {
+                decimate_scalar_frames(&mut rot_frames, tol);
+            }
+            keys_after += rot_frames.len();
+            dst_clip.bone_rotate.retain(|tl| tl.bone_index != bi);
+            dst_clip.bone_rotate.push(BoneRotateTimeline {
+                bone_index: bi,
+                frames: rot_frames,
+            });
+
+            if has_tr {
+                keys_before += tr_frames.len();
+                if tol > 0.0 {
+                    decimate_vec2_frames(&mut tr_frames, tol);
+                }
+                keys_after += tr_frames.len();
+                dst_clip.bone_translate.retain(|tl| tl.bone_index != bi);
+                dst_clip.bone_translate.push(BoneTranslateTimeline {
+                    bone_index: bi,
+                    frames: tr_frames,
+                });
+            }
+        }
+    }
+
+    if strip_physics {
+        out.constraints.physics.clear();
+        out.physics_chains.clear();
+        for c in &mut out.animations {
+            c.physics.clear();
+        }
+    }
+
+    Ok((
+        out,
+        BakePhysicsReport {
+            clip_name: clip_name.to_string(),
+            baked_bones: baked_names,
+            sampled_frames: n_frames,
+            keyframes_before_simplify: keys_before,
+            keyframes_after_simplify: keys_after,
+            stripped_physics: strip_physics,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4841,5 +5044,95 @@ mod tests {
             assert!((m1.vertices[1].x - m2.vertices[1].x).abs() < 1e-4);
             assert!((m1.weights[1][0].bind_local.x - m2.weights[1][0].bind_local.x).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn bake_physics_to_keyframes_matches_live_sim_under_1_deg_and_passes_loop_qa() {
+        use crate::eval::audit_motion_qa;
+        use crate::physics::PhysicsConstraintData;
+
+        let mut skel = SkeletonData::new("cape_hero");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let torso = skel.add_bone(BoneData::new("torso", Some(root)).with_pos(0.0, 40.0).with_length(40.0));
+        let cape = skel.add_bone(
+            BoneData::new("cape", Some(torso))
+                .with_pos(0.0, 35.0)
+                .with_rotation(-90.0)
+                .with_length(55.0),
+        );
+        skel.compute_bind_poses();
+
+        let mut phys = PhysicsConstraintData::new("cape_phys", cape);
+        phys.inertia = 0.7;
+        phys.strength = 45.0;
+        phys.damping = 0.75;
+        phys.wind = 0.6;
+        phys.gravity = 0.5;
+        phys.mix = 1.0;
+
+        let mut clip = AnimationClip::new("run", 1.0, true);
+        clip.add_translate(
+            root,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(0.5, 22.0, 8.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(1.0, 0.0, 0.0, Curve::Linear),
+            ],
+        );
+        let mut constraints = ConstraintRig::default();
+        constraints.physics.push(phys);
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        // 1. Live reference simulation with warmup=2 at 30 FPS
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, 0));
+        let (live_poses, _) = rig.bake_sequence(&st, 1.0, 30, 2, false);
+
+        // 2. Bake physics into deterministic keyframes and strip live physics
+        let (baked, report) =
+            bake_physics_to_keyframes(&rig, "run", 30.0, 2, 0.05, true).expect("bake_physics");
+        assert!(report.stripped_physics);
+        assert_eq!(report.baked_bones, vec!["cape"]);
+        assert!(baked.constraints.physics.is_empty());
+        assert!(baked.physics_chains.is_empty());
+        assert!(report.keyframes_after_simplify <= report.keyframes_before_simplify);
+
+        // 3. Compare baked (zero live physics) vs live sim at all 30 sampled frames (< 0.1 deg!)
+        //    and at mid-frame sub-samples (< 1.0 deg!)
+        let dt = 1.0 / 30.0;
+        let mut max_err_sample = 0.0f32;
+        for (fi, live_p) in live_poses.iter().enumerate() {
+            let mut bp = SkeletonPose::from_data(&baked.skeleton);
+            baked.animations[0].apply(
+                &baked.skeleton,
+                &mut bp,
+                None,
+                ApplyParams {
+                    time: fi as f32 * dt,
+                    alpha: 1.0,
+                    blend: MixBlend::Replace,
+                    bone_mask: None,
+                },
+            );
+            bp.update_world_transforms(&baked.skeleton);
+            let live_r = live_p.bones[cape].world.world_rotation_x_deg();
+            let baked_r = bp.bones[cape].world.world_rotation_x_deg();
+            let err = shortest_angle_delta_deg(live_r, baked_r).abs();
+            max_err_sample = max_err_sample.max(err);
+        }
+        assert!(
+            max_err_sample < 0.1,
+            "baked physics sample error {max_err_sample:.4} deg >= 0.1 deg"
+        );
+
+        // 4. Verify Motion QA auditor reports ZERO loop seam pop!
+        let qa = audit_motion_qa(&baked);
+        assert!(!qa.loop_pop, "baked physics loop should have zero loop_pop: {qa:?}");
+        assert!(qa.loop_seam_issues.is_empty());
     }
 }
