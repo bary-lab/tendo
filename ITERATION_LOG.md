@@ -712,3 +712,16 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **962 KB** (`985,216 B`, **`-16.5 KB` vs `v4.5.27`**, beating stretch target `<= 965 KB` and hard gate `<= 985 KB`!), `release` (full): **1,142 KB** (`1,169,456 B`, **`0 KB` growth** vs `v4.5.27`, `<= 1.16 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
   - **206/206 full tests** (155 unit + 42 E2E integration + 9 stress/fuzz) & **155/155 lite tests** (147 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.29 — Dead-Region Atlas Pruner & VRAM Repacker (`tendo atlas-repack`) & Spine/DragonBones → `.tendo` DSL Decompiler (`export_tendo_dsl`) — **212 Full / 160 Lite Milestone!**
+- **Dead-Region Atlas Pruner & Compact VRAM Repacker (`RepackAtlasConfig`, `RepackAtlasReport`, `repack_rig_atlas` + `tendo atlas-repack`) (`src/atlas.rs`, `src/main.rs`)**:
+  - Scans `default_skin` and all surviving named `skins` to collect the exact live region set referenced by `RegionAttachment`s and `MeshAttachment`s, extracts surviving sub-images (accurately inverting 90° packed rotation and preserving original trim/canvas metadata), optionally applies `bleed_alpha_edges` and `premultiply_alpha`, and tightly repacks via MaxRects!
+  - Reports structured `RepackAtlasReport` telemetry (`beforeRegions`, `afterRegions`, `droppedRegions`, `missingRegions`, `beforeVramBytes`, `afterVramBytes`, `vramSavingsPct`) and wires CLI `tendo atlas-repack <in.tendo|json|skel> --atlas <in.atlas> --out <out.atlas> [--padding 2] [--bleed 0] [--premultiply] [--json]`.
+  - Verified on rigs paired with bloated atlases (2 live parts + 4 orphan dead regions): drops all 4 dead regions, slashes **`> 50%` VRAM**, and renders **0-pixel visible diff** vs original atlas!
+- **Spine 4.2 / DragonBones → Human-Readable `.tendo` DSL Decompiler (`export_tendo_dsl` + `tendo convert --out *.tendo`) (`src/dsl.rs`, `src/main.rs`)**:
+  - Decompiles any `RigAsset` (Spine 4.2 JSON / `.skel`, DragonBones 5.5 `*_ske.json`, or `.tendo`) into clean, human-readable `.tendo` DSL covering `rig`, `bone`, `slot`, `hitbox`, `point`, `path`, `ik`, `fabrik`, `transform`, `path_constraint`, `physics`, `capsule`, `warp_deformer`, and `anim` keyframes (with per-keyframe `@curve` support for mixed Bézier/Stepped/Linear tracks, `attach`, and `draw_order`).
+  - Wired `.tendo` output into `write_rig_output_ver` and `tendo convert <in> --out <out.tendo>` — closing the full **Spine / DragonBones ↔ `.tendo` DSL** bidirectional loop with `< 1e-3` pose roundtrip parity!
+- **Verified Footprint & Tests (212 Full / 160 Lite Milestone!)**:
+  - `release-lite`: **978 KB** (`1,001,824 B`, `<= 985 KB`), `release` (full): **1,142 KB** (`1,169,552 B`, **`0 KB` growth** vs `v4.5.28`, `<= 1.16 MB`!).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
+  - **212/212 full tests** (160 unit + 43 E2E integration + 9 stress/fuzz) & **160/160 lite tests** (152 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

@@ -894,6 +894,225 @@ pub fn scale_atlas(atlas: &TextureAtlas, factor: f32) -> Result<TextureAtlas, St
     })
 }
 
+/// Configuration for [`repack_rig_atlas`] / `tendo atlas-repack`.
+#[derive(Debug, Clone, Copy)]
+pub struct RepackAtlasConfig {
+    /// Edge-extruded anti-bleed padding gutter in pixels (default `2`).
+    pub padding: u32,
+    /// Optional alpha-edge RGB color bleed radius applied before repacking (`0` = disabled).
+    pub bleed: usize,
+    /// Whether to convert live regions to premultiplied alpha before repacking (`false`).
+    pub premultiply: bool,
+    /// Allow 90° CCW packing rotation for tighter bin fill (default `true`).
+    pub allow_rotate: bool,
+}
+
+impl Default for RepackAtlasConfig {
+    fn default() -> Self {
+        Self {
+            padding: 2,
+            bleed: 0,
+            premultiply: false,
+            allow_rotate: true,
+        }
+    }
+}
+
+/// Telemetry returned by [`repack_rig_atlas`] / `tendo atlas-repack`.
+#[derive(Debug, Clone)]
+pub struct RepackAtlasReport {
+    pub before_regions: usize,
+    pub after_regions: usize,
+    pub dropped_regions: usize,
+    pub missing_regions: Vec<String>,
+    pub before_width: u32,
+    pub before_height: u32,
+    pub after_width: u32,
+    pub after_height: u32,
+    pub before_vram_bytes: u64,
+    pub after_vram_bytes: u64,
+    pub vram_savings_pct: f32,
+}
+
+impl RepackAtlasReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        JsonValue::obj(vec![
+            ("beforeRegions", JsonValue::int(self.before_regions as i64)),
+            ("afterRegions", JsonValue::int(self.after_regions as i64)),
+            ("droppedRegions", JsonValue::int(self.dropped_regions as i64)),
+            (
+                "missingRegions",
+                JsonValue::Array(
+                    self.missing_regions
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            ),
+            ("beforeWidth", JsonValue::int(self.before_width as i64)),
+            ("beforeHeight", JsonValue::int(self.before_height as i64)),
+            ("afterWidth", JsonValue::int(self.after_width as i64)),
+            ("afterHeight", JsonValue::int(self.after_height as i64)),
+            ("beforeVramBytes", JsonValue::int(self.before_vram_bytes as i64)),
+            ("afterVramBytes", JsonValue::int(self.after_vram_bytes as i64)),
+            ("vramSavingsPct", JsonValue::num(self.vram_savings_pct)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "regions {}->{} (dropped={}), {}x{}->{}x{}, VRAM {}->{} B ({:.1}% saved)",
+            self.before_regions,
+            self.after_regions,
+            self.dropped_regions,
+            self.before_width,
+            self.before_height,
+            self.after_width,
+            self.after_height,
+            self.before_vram_bytes,
+            self.after_vram_bytes,
+            self.vram_savings_pct
+        )
+    }
+}
+
+/// Prune unreferenced dead texture regions from `atlas` based on every live `RegionAttachment`
+/// and `MeshAttachment` across `rig`'s default & named skins, optionally apply alpha-edge bleed
+/// and premultiplied alpha, and tightly repack the surviving regions via MaxRects while preserving
+/// exact pixel dimensions and region metadata for 0-pixel-diff rendering parity.
+pub fn repack_rig_atlas(
+    rig: &crate::animation::RigAsset,
+    atlas: &TextureAtlas,
+    cfg: &RepackAtlasConfig,
+) -> Result<(TextureAtlas, RepackAtlasReport), String> {
+    use crate::skeleton::Attachment;
+
+    let mut live_names: Vec<String> = Vec::new();
+    let mut push_live = |name: &str| {
+        if !name.is_empty() && !live_names.iter().any(|s| s == name) {
+            live_names.push(name.to_string());
+        }
+    };
+
+    let mut collect_skin = |skin: &crate::skeleton::Skin| {
+        for (_, att) in &skin.attachments {
+            match att {
+                Attachment::Region(r) => {
+                    let rn = if r.region_name.is_empty() {
+                        r.name.as_str()
+                    } else {
+                        r.region_name.as_str()
+                    };
+                    push_live(rn);
+                }
+                Attachment::Mesh(m) => {
+                    let rn = if m.region_name.is_empty() {
+                        m.name.as_str()
+                    } else {
+                        m.region_name.as_str()
+                    };
+                    push_live(rn);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    collect_skin(&rig.skeleton.default_skin);
+    for skin in &rig.skeleton.skins {
+        collect_skin(skin);
+    }
+
+    let mut live_layers: Vec<LayerImage> = Vec::new();
+    let mut orig_meta: Vec<(String, u32, u32, u32, u32, i32, i32)> = Vec::new();
+    let mut missing_regions: Vec<String> = Vec::new();
+
+    for name in &live_names {
+        let Some(reg) = atlas.get_region(name) else {
+            missing_regions.push(name.clone());
+            continue;
+        };
+        let mut img = atlas.extract_region_image(reg, false);
+        if cfg.bleed > 0 {
+            img.bleed_alpha_edges(cfg.bleed);
+        }
+        if cfg.premultiply {
+            img.premultiply_alpha();
+        }
+        orig_meta.push((
+            reg.name.clone(),
+            reg.orig_width,
+            reg.orig_height,
+            reg.offset_x,
+            reg.offset_y,
+            reg.canvas_x,
+            reg.canvas_y,
+        ));
+        live_layers.push(LayerImage {
+            name: reg.name.clone(),
+            offset_x: reg.canvas_x,
+            offset_y: reg.canvas_y,
+            opacity: 1.0,
+            visible: true,
+            image: img,
+        });
+    }
+
+    if live_layers.is_empty() {
+        return Err("repack_rig_atlas: rig references 0 regions present in atlas".into());
+    }
+
+    let mut repacked = pack_atlas(
+        atlas.page_name.clone(),
+        &live_layers,
+        cfg.padding,
+        false,
+        cfg.allow_rotate,
+    )?;
+
+    // Restore original trimmed/canvas metadata so downstream exporters see identical metrics.
+    for r in &mut repacked.regions {
+        if let Some(&(_, ow, oh, ox, oy, cx, cy)) =
+            orig_meta.iter().find(|(n, _, _, _, _, _, _)| n == &r.name)
+        {
+            r.orig_width = ow;
+            r.orig_height = oh;
+            r.offset_x = ox;
+            r.offset_y = oy;
+            r.canvas_x = cx;
+            r.canvas_y = cy;
+        }
+    }
+
+    let before_regions = atlas.regions.len();
+    let after_regions = repacked.regions.len();
+    let dropped_regions = before_regions.saturating_sub(after_regions);
+    let before_vram_bytes = (atlas.image.width as u64) * (atlas.image.height as u64) * 4;
+    let after_vram_bytes = (repacked.image.width as u64) * (repacked.image.height as u64) * 4;
+    let vram_savings_pct = if before_vram_bytes > 0 {
+        ((1.0 - after_vram_bytes as f64 / before_vram_bytes as f64) * 100.0) as f32
+    } else {
+        0.0
+    };
+
+    let report = RepackAtlasReport {
+        before_regions,
+        after_regions,
+        dropped_regions,
+        missing_regions,
+        before_width: atlas.image.width,
+        before_height: atlas.image.height,
+        after_width: repacked.image.width,
+        after_height: repacked.image.height,
+        before_vram_bytes,
+        after_vram_bytes,
+        vram_savings_pct,
+    };
+    Ok((repacked, report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,5 +1319,247 @@ mod tests {
         let cy = r_half.y + r_half.height / 2;
         let px = half.image.get_pixel(cx, cy);
         assert!((px[0] as i32 - 200).abs() <= 2 && px[3] == 255);
+    }
+
+    #[test]
+    fn repack_rig_atlas_prunes_dead_regions_saves_vram_and_preserves_rendered_pixels_exact() {
+        use crate::animation::RigAsset;
+        use crate::math::Vec2;
+        use crate::renderer::{RenderConfig, render_frame};
+        use crate::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, SkeletonPose, SlotData};
+
+        let make_part = |name: &str, w: u32, h: u32, col: [u8; 4]| {
+            let mut img = RgbaImage::new(w, h);
+            for y in 2..(h - 2) {
+                for x in 2..(w - 2) {
+                    img.set_pixel(
+                        x,
+                        y,
+                        [
+                            col[0].saturating_add((x % 17) as u8),
+                            col[1].saturating_add((y % 19) as u8),
+                            col[2],
+                            col[3],
+                        ],
+                    );
+                }
+            }
+            LayerImage {
+                name: name.into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: img,
+            }
+        };
+
+        // 2 live parts + 4 huge dead orphan regions wasting atlas VRAM
+        let layers = vec![
+            make_part("hero_body", 48, 56, [180, 70, 90, 255]),
+            make_part("hero_head", 36, 36, [70, 180, 220, 255]),
+            make_part("dead_cape_a", 120, 120, [90, 90, 90, 255]),
+            make_part("dead_cape_b", 120, 120, [100, 100, 100, 255]),
+            make_part("dead_weapon_a", 110, 110, [110, 110, 110, 255]),
+            make_part("dead_weapon_b", 110, 110, [120, 120, 120, 255]),
+        ];
+        let atlas = pack_atlas("hero.png", &layers, 2, false, true).expect("pack bloated atlas");
+        assert_eq!(atlas.regions.len(), 6);
+
+        let mk_region = |name: &str, rname: &str, w: f32, h: f32, y: f32| RegionAttachment {
+            name: name.into(),
+            region_name: rname.into(),
+            x: 0.0,
+            y,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: w,
+            height: h,
+            color: crate::math::Color::WHITE,
+        };
+        let mut skel = SkeletonData::new("hero");
+        skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("body", 0));
+        skel.add_slot(SlotData::new("head", 0));
+        skel.default_skin.insert("body", Attachment::Region(mk_region("body", "hero_body", 48.0, 56.0, -10.0)));
+        skel.default_skin.insert("head", Attachment::Region(mk_region("head", "hero_head", 36.0, 36.0, 32.0)));
+        skel.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: crate::constraints::ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let (repacked, rep) =
+            repack_rig_atlas(&rig, &atlas, &RepackAtlasConfig::default()).expect("repack");
+        assert_eq!(rep.before_regions, 6);
+        assert_eq!(rep.after_regions, 2);
+        assert_eq!(rep.dropped_regions, 4);
+        assert!(rep.missing_regions.is_empty());
+        assert!(
+            rep.after_vram_bytes < rep.before_vram_bytes && rep.vram_savings_pct > 50.0,
+            "expected >50% VRAM savings, got {}",
+            rep.format_human()
+        );
+        assert!(repacked.get_region("hero_body").is_some());
+        assert!(repacked.get_region("hero_head").is_some());
+        assert!(repacked.get_region("dead_cape_a").is_none());
+
+        // Pixel-exact visual render comparison before vs after repack (0 diff on every visible pixel)!
+        let mut pose = SkeletonPose::from_data(&rig.skeleton);
+        pose.update_world_transforms(&rig.skeleton);
+        let rcfg = RenderConfig {
+            width: 160,
+            height: 160,
+            ssaa: 1,
+            camera_center: Vec2::ZERO,
+            zoom: 1.0,
+            background: [0, 0, 0, 0],
+            ground_shadow: None,
+        };
+        let img_before = render_frame(&rig.skeleton, &pose, &atlas, &rcfg, None, None, None);
+        let img_after = render_frame(&rig.skeleton, &pose, &repacked, &rcfg, None, None, None);
+        let mut visible_px = 0usize;
+        for (a, b) in img_before.data.chunks_exact(4).zip(img_after.data.chunks_exact(4)) {
+            assert_eq!(a[3], b[3], "alpha mismatch between original and repacked atlas render");
+            if a[3] > 0 {
+                visible_px += 1;
+                assert_eq!(a, b, "visible pixel RGBA mismatch after atlas repack");
+            }
+        }
+        assert!(visible_px > 2000, "expected substantial visible character pixels, got {visible_px}");
+    }
+
+    #[test]
+    fn repack_rig_atlas_keeps_named_skin_regions_handles_rotated_and_applies_bleed_pma() {
+        use crate::animation::RigAsset;
+        use crate::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, Skin, SlotData};
+
+        // Create a non-square sprite with transparent border to verify 90° rotation + bleed + PMA
+        let mut sword = RgbaImage::new(40, 16);
+        for y in 4..12 {
+            for x in 4..36 {
+                sword.set_pixel(x, y, [240, 120, 40, 128]);
+            }
+        }
+        let mut shield = RgbaImage::new(24, 24);
+        shield.fill([60, 200, 120, 255]);
+        let mut junk = RgbaImage::new(80, 80);
+        junk.fill([10, 10, 10, 255]);
+
+        let layers = vec![
+            LayerImage { name: "sword".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: sword },
+            LayerImage { name: "shield".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: shield },
+            LayerImage { name: "junk".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: junk },
+        ];
+        let atlas = pack_atlas("gear.png", &layers, 2, false, true).expect("pack");
+
+        let mk_r = |n: &str, w: f32, h: f32| RegionAttachment {
+            name: n.into(),
+            region_name: n.into(),
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: w,
+            height: h,
+            color: crate::math::Color::WHITE,
+        };
+        let mut skel = SkeletonData::new("knight");
+        skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("weapon", 0));
+        skel.default_skin
+            .insert("weapon", Attachment::Region(mk_r("sword", 40.0, 16.0)));
+        let mut alt = Skin::new("alt");
+        alt.insert("weapon", Attachment::Region(mk_r("shield", 24.0, 24.0)));
+        skel.skins.push(alt);
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: crate::constraints::ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let cfg = RepackAtlasConfig {
+            padding: 2,
+            bleed: 1,
+            premultiply: true,
+            allow_rotate: true,
+        };
+        let (repacked, rep) = repack_rig_atlas(&rig, &atlas, &cfg).expect("repack");
+        assert_eq!(rep.after_regions, 2);
+        assert_eq!(rep.dropped_regions, 1);
+        let reg_sword = repacked.get_region("sword").expect("sword");
+        let extracted = repacked.extract_region_image(reg_sword, false);
+        // Interior alpha=128 should be premultiplied (~120, 60, 20, 128)
+        let center_px = extracted.get_pixel(20, 8);
+        assert_eq!(center_px[3], 128);
+        assert!((center_px[0] as i32 - 120).abs() <= 2);
+        assert!((center_px[1] as i32 - 60).abs() <= 2);
+        // 1px transparent neighbor bled before PMA -> stays alpha=0
+        assert_eq!(extracted.get_pixel(3, 8)[3], 0);
+    }
+
+    #[test]
+    fn repack_rig_atlas_rejects_zero_matching_regions_and_reports_missing() {
+        use crate::animation::RigAsset;
+        use crate::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, SlotData};
+
+        let mut img = RgbaImage::new(24, 24);
+        img.fill([255, 0, 0, 255]);
+        let atlas = pack_atlas(
+            "p.png",
+            &[LayerImage { name: "only_a".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: img }],
+            2,
+            false,
+            false,
+        )
+        .expect("pack");
+
+        let mk_r = |n: &str, s: f32| RegionAttachment {
+            name: n.into(),
+            region_name: n.into(),
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: s,
+            height: s,
+            color: crate::math::Color::WHITE,
+        };
+        let mut skel = SkeletonData::new("empty_refs");
+        skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("s", 0));
+        skel.default_skin
+            .insert("s", Attachment::Region(mk_r("missing_r", 10.0)));
+        let rig = RigAsset {
+            skeleton: skel.clone(),
+            constraints: crate::constraints::ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        assert!(repack_rig_atlas(&rig, &atlas, &RepackAtlasConfig::default()).is_err());
+
+        // Add one valid + one missing -> succeeds and reports missingRegions
+        let mut skel2 = skel;
+        skel2.add_slot(SlotData::new("s2", 0));
+        skel2.default_skin
+            .insert("s2", Attachment::Region(mk_r("only_a", 24.0)));
+        let rig2 = RigAsset {
+            skeleton: skel2,
+            constraints: crate::constraints::ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let (_, rep) = repack_rig_atlas(&rig2, &atlas, &RepackAtlasConfig::default())
+            .expect("repack partial");
+        assert_eq!(rep.after_regions, 1);
+        assert_eq!(rep.missing_regions, vec!["missing_r".to_string()]);
+        let j = rep.to_json().to_json_string(false);
+        assert!(j.contains("\"missingRegions\":[\"missing_r\"]"));
     }
 }

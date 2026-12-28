@@ -4116,3 +4116,168 @@ fn cli_tight_mesh_optimizes_rig_passes_validate_and_preserves_rendered_pixels_en
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_atlas_repack_prunes_dead_regions_and_convert_exports_tendo_dsl_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{ApplyParams, MixBlend, RigAsset};
+    use tendo::atlas::{TextureAtlas, pack_atlas};
+    use tendo::dsl::{compile_dsl, parse_dsl};
+    use tendo::image::{LayerImage, RgbaImage};
+    use tendo::json::parse_json;
+    use tendo::math::Vec2;
+    use tendo::renderer::{RenderConfig, render_frame};
+    use tendo::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, SkeletonPose, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4529_repack_dsl");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Create 2 live regions + 4 large dead regions -> verify `tendo atlas-repack` prunes all 4 & renders pixel-identically
+    let make_layer = |name: &str, w: u32, h: u32, c: [u8; 4]| {
+        let mut img = RgbaImage::new(w, h);
+        for y in 2..(h - 2) {
+            for x in 2..(w - 2) {
+                img.set_pixel(x, y, [c[0], c[1].saturating_add((x % 15) as u8), c[2], c[3]]);
+            }
+        }
+        LayerImage { name: name.into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: img }
+    };
+    let layers = vec![
+        make_layer("torso_tex", 44, 52, [210, 80, 90, 255]),
+        make_layer("head_tex", 34, 34, [90, 180, 230, 255]),
+        make_layer("orphan_1", 112, 112, [60, 60, 60, 255]),
+        make_layer("orphan_2", 112, 112, [70, 70, 70, 255]),
+        make_layer("orphan_3", 112, 112, [80, 80, 80, 255]),
+        make_layer("orphan_4", 112, 112, [90, 90, 90, 255]),
+    ];
+    let atlas = pack_atlas("bloated.png", &layers, 2, false, true).expect("pack bloated");
+    atlas.save(&dir, "bloated.atlas").expect("save bloated atlas");
+
+    let mut skel = SkeletonData::new("paladin");
+    let root = skel.add_bone(BoneData::new("root", None));
+    let torso = skel.add_bone(BoneData::new("torso", Some(root)).with_pos(0.0, 10.0).with_length(45.0).with_rotation(90.0));
+    let head = skel.add_bone(BoneData::new("head", Some(torso)).with_pos(45.0, 0.0).with_length(25.0));
+    skel.add_slot(SlotData::new("torso", torso));
+    skel.add_slot(SlotData::new("head", head));
+    let mk_r = |name: &str, rname: &str, w: f32, h: f32| RegionAttachment {
+        name: name.into(),
+        region_name: rname.into(),
+        x: 0.0,
+        y: 0.0,
+        rotation: 0.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        width: w,
+        height: h,
+        color: tendo::math::Color::WHITE,
+    };
+    skel.default_skin.insert("torso", Attachment::Region(mk_r("torso", "torso_tex", 44.0, 52.0)));
+    skel.default_skin.insert("head", Attachment::Region(mk_r("head", "head_tex", 34.0, 34.0)));
+    skel.compute_bind_poses();
+    let mut rig = RigAsset {
+        skeleton: skel,
+        constraints: tendo::constraints::ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    };
+    let mut clip = tendo::animation::AnimationClip::new("nod", 1.0, true);
+    clip.add_rotate(
+        head,
+        vec![
+            tendo::animation::ScalarKeyframe::new(0.0, 0.0, tendo::animation::Curve::EASE_IN_OUT),
+            tendo::animation::ScalarKeyframe::new(0.5, 22.0, tendo::animation::Curve::EASE_IN_OUT),
+            tendo::animation::ScalarKeyframe::new(1.0, 0.0, tendo::animation::Curve::Linear),
+        ],
+    );
+    rig.animations.push(clip);
+
+    let in_json = dir.join("paladin.json");
+    let out_atlas_p = dir.join("compact.atlas");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let o_repack = Command::new(bin)
+        .args([
+            "atlas-repack",
+            in_json.to_str().unwrap(),
+            "--atlas",
+            dir.join("bloated.atlas").to_str().unwrap(),
+            "--out",
+            out_atlas_p.to_str().unwrap(),
+            "--padding",
+            "2",
+            "--json",
+        ])
+        .output()
+        .expect("run atlas-repack");
+    assert!(o_repack.status.success(), "atlas-repack failed: {}", String::from_utf8_lossy(&o_repack.stderr));
+    let rep_j = parse_json(&String::from_utf8_lossy(&o_repack.stdout)).expect("parse repack json");
+    assert_eq!(rep_j.get("beforeRegions").and_then(|v| v.as_i64()), Some(6));
+    assert_eq!(rep_j.get("afterRegions").and_then(|v| v.as_i64()), Some(2));
+    assert_eq!(rep_j.get("droppedRegions").and_then(|v| v.as_i64()), Some(4));
+    let vram_sav = rep_j.get("vramSavingsPct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    assert!(vram_sav > 50.0, "expected >50% VRAM savings, got {vram_sav}");
+
+    let compact_atlas = TextureAtlas::load_spine_atlas(&out_atlas_p).expect("load compact atlas");
+    let mut pose = SkeletonPose::from_data(&rig.skeleton);
+    pose.update_world_transforms(&rig.skeleton);
+    let rcfg = RenderConfig {
+        width: 160,
+        height: 160,
+        ssaa: 1,
+        camera_center: Vec2::ZERO,
+        zoom: 1.0,
+        background: [0, 0, 0, 0],
+        ground_shadow: None,
+    };
+    let img_old = render_frame(&rig.skeleton, &pose, &atlas, &rcfg, None, None, None);
+    let img_new = render_frame(&rig.skeleton, &pose, &compact_atlas, &rcfg, None, None, None);
+    let mut visible_px = 0usize;
+    for (a, b) in img_old.data.chunks_exact(4).zip(img_new.data.chunks_exact(4)) {
+        assert_eq!(a[3], b[3], "CLI repacked atlas alpha mismatch");
+        if a[3] > 0 {
+            visible_px += 1;
+            assert_eq!(a, b, "CLI repacked atlas visible pixel mismatch");
+        }
+    }
+    assert!(visible_px > 2000);
+
+    // 2. `tendo convert paladin.json --out paladin.tendo` -> reparse & recompile & verify pose parity < 1e-3!
+    let out_dsl = dir.join("paladin.tendo");
+    let o_conv = Command::new(bin)
+        .args([
+            "convert",
+            in_json.to_str().unwrap(),
+            "--out",
+            out_dsl.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run convert -> .tendo");
+    assert!(o_conv.status.success(), "convert -> .tendo failed: {}", String::from_utf8_lossy(&o_conv.stderr));
+    let conv_j = parse_json(&String::from_utf8_lossy(&o_conv.stdout)).expect("parse convert json");
+    assert_eq!(conv_j.get("outputFormat").and_then(|v| v.as_str()), Some("tendo-dsl"));
+
+    let dsl_text = fs::read_to_string(&out_dsl).expect("read .tendo");
+    let (rebuilt, _) = compile_dsl(&parse_dsl(&dsl_text).expect("reparse .tendo"), &[]).expect("recompile .tendo");
+    assert_eq!(rebuilt.skeleton.bones.len(), rig.skeleton.bones.len());
+    assert_eq!(rebuilt.animations.len(), 1);
+
+    for step in 0..=4 {
+        let t = step as f32 * 0.25;
+        let mut pa = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[0].apply(&rig.skeleton, &mut pa, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        pa.update_world_transforms(&rig.skeleton);
+        let mut pb = SkeletonPose::from_data(&rebuilt.skeleton);
+        rebuilt.animations[0].apply(&rebuilt.skeleton, &mut pb, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        pb.update_world_transforms(&rebuilt.skeleton);
+        for (a, b) in pa.bones.iter().zip(pb.bones.iter()) {
+            assert!(a.world.translation().distance(b.world.translation()) < 1e-3);
+            assert!((a.rotation - b.rotation).abs() < 1e-3);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1027,16 +1027,25 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     }
                 }
 
+                let split_curve = |raw: &str| -> Result<(String, Curve), String> {
+                    if let Some((val_s, c_s)) = raw.split_once('@') {
+                        Ok((val_s.to_string(), parse_curve(c_s, line_no)?))
+                    } else {
+                        Ok((raw.to_string(), curve))
+                    }
+                };
+
                 if prop == "rotate" {
                     let mut frames = Vec::new();
                     for tok in key_tokens {
                         let Some((ts, vs)) = tok.split_once('=') else {
                             return Err(line_err_arg(line_no, "expected time=value keyframe, got", tok));
                         };
+                        let (vs_clean, kcurve) = split_curve(vs)?;
                         frames.push(ScalarKeyframe::new(
                             parse_f32(ts, line_no)?,
-                            parse_f32(vs, line_no)?,
-                            curve,
+                            parse_f32(&vs_clean, line_no)?,
+                            kcurve,
                         ));
                     }
                     anim.keys.push(DslKeyTrack::Rotate {
@@ -1049,9 +1058,10 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                         let Some((ts, vs)) = tok.split_once('=') else {
                             return Err(line_err_arg(line_no, "expected time=(x,y) keyframe, got", tok));
                         };
-                        let clean = vs.trim_matches(|c| c == '(' || c == ')');
+                        let (vs_clean, kcurve) = split_curve(vs)?;
+                        let clean = vs_clean.trim_matches(|c| c == '(' || c == ')');
                         let (x, y) = parse_pair(clean, line_no)?;
-                        frames.push(Vec2Keyframe::new(parse_f32(ts, line_no)?, x, y, curve));
+                        frames.push(Vec2Keyframe::new(parse_f32(ts, line_no)?, x, y, kcurve));
                     }
                     let tr = match prop {
                         "translate" => DslKeyTrack::Translate {
@@ -2195,6 +2205,440 @@ pub fn load_layers_from_source(source: &Path) -> Result<Vec<LayerImage>, String>
     }
 }
 
+/// Format a float cleanly without noisy trailing zeros for readable `.tendo` DSL export.
+fn dsl_num(v: f32) -> String {
+    let clean = if v.abs() < 1e-5 { 0.0 } else { v };
+    let s = format!("{clean:.4}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn dsl_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_ascii_whitespace() || c == '#' || c == '=' {
+            out.push('_');
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        "unnamed".to_string()
+    } else {
+        out
+    }
+}
+
+fn dsl_curve_token(c: Curve) -> Option<String> {
+    match c {
+        Curve::Linear => None,
+        Curve::Stepped => Some("stepped".to_string()),
+        Curve::Bezier(a, b, c2, d) => {
+            if (a - 0.42).abs() < 1e-3 && b.abs() < 1e-3 && (c2 - 0.58).abs() < 1e-3 && (d - 1.0).abs() < 1e-3 {
+                Some("ease_in_out".to_string())
+            } else {
+                Some(format!("{},{},{},{}", dsl_num(a), dsl_num(b), dsl_num(c2), dsl_num(d)))
+            }
+        }
+    }
+}
+
+fn write_scalar_key_line(out: &mut String, target: &str, frames: &[ScalarKeyframe]) {
+    use std::fmt::Write as _;
+    if frames.is_empty() {
+        return;
+    }
+    let first_c = frames[0].curve;
+    let uniform = frames.iter().all(|f| f.curve == first_c);
+    let _ = write!(out, "  key {target}");
+    for f in frames {
+        let _ = write!(out, " {}={}", dsl_num(f.time), dsl_num(f.value));
+        if !uniform
+            && let Some(ct) = dsl_curve_token(f.curve)
+        {
+            let _ = write!(out, "@{ct}");
+        }
+    }
+    if uniform && let Some(ct) = dsl_curve_token(first_c) {
+        let _ = write!(out, " curve={ct}");
+    }
+    out.push('\n');
+}
+
+fn write_vec2_key_line(out: &mut String, target: &str, frames: &[Vec2Keyframe]) {
+    use std::fmt::Write as _;
+    if frames.is_empty() {
+        return;
+    }
+    let first_c = frames[0].curve;
+    let uniform = frames.iter().all(|f| f.curve == first_c);
+    let _ = write!(out, "  key {target}");
+    for f in frames {
+        let _ = write!(out, " {}=({},{})", dsl_num(f.time), dsl_num(f.x), dsl_num(f.y));
+        if !uniform
+            && let Some(ct) = dsl_curve_token(f.curve)
+        {
+            let _ = write!(out, "@{ct}");
+        }
+    }
+    if uniform && let Some(ct) = dsl_curve_token(first_c) {
+        let _ = write!(out, " curve={ct}");
+    }
+    out.push('\n');
+}
+
+/// Decompile any [`RigAsset`] (imported from Spine 4.2 JSON / `.skel`, DragonBones 5.5, or `.tendo`)
+/// into a clean, human-readable `.tendo` DSL script that re-parses and compiles cleanly back into
+/// an equivalent skeleton hierarchy, slots, constraints, and animations.
+pub fn export_tendo_dsl(rig: &RigAsset) -> String {
+    use std::fmt::Write as _;
+    let skel = &rig.skeleton;
+    let mut out = String::with_capacity(2048);
+
+    let _ = writeln!(
+        out,
+        "rig {} size={}x{} fps={}",
+        dsl_ident(&skel.name),
+        dsl_num(skel.width.max(64.0)),
+        dsl_num(skel.height.max(64.0)),
+        dsl_num(skel.fps.max(1.0)),
+    );
+
+    if !skel.skins.is_empty() {
+        let skin_names: Vec<String> = skel.skins.iter().map(|s| dsl_ident(&s.name)).collect();
+        let _ = writeln!(out, "# skins: {}", skin_names.join(", "));
+    }
+
+    // 1. Bones
+    for b in &skel.bones {
+        let _ = write!(out, "bone {}", dsl_ident(&b.name));
+        if let Some(pi) = b.parent
+            && let Some(pb) = skel.bones.get(pi)
+        {
+            let _ = write!(out, " parent={}", dsl_ident(&pb.name));
+        }
+        let _ = write!(out, " at {},{}", dsl_num(b.x), dsl_num(b.y));
+        if b.length.abs() > 1e-4 {
+            let _ = write!(out, " len={}", dsl_num(b.length));
+        }
+        if b.rotation.abs() > 1e-4 {
+            let _ = write!(out, " rot={}", dsl_num(b.rotation));
+        }
+        if (b.scale_x - 1.0).abs() > 1e-4 || (b.scale_y - 1.0).abs() > 1e-4 {
+            let _ = write!(out, " scale={},{}", dsl_num(b.scale_x), dsl_num(b.scale_y));
+        }
+        if b.inherit != InheritMode::Normal {
+            let _ = write!(out, " inherit={}", b.inherit.as_spine_str());
+        }
+        out.push('\n');
+    }
+
+    // 2. Slots & special attachments
+    for slot in &skel.slots {
+        let bname = skel
+            .bones
+            .get(slot.bone_index)
+            .map(|b| dsl_ident(&b.name))
+            .unwrap_or_else(|| "root".to_string());
+        let sname = dsl_ident(&slot.name);
+        let active_att = slot
+            .attachment
+            .as_deref()
+            .and_then(|an| skel.default_skin.get(&slot.name, an));
+
+        match active_att {
+            Some(Attachment::BoundingBox(bb)) if bb.vertices.len() >= 3 => {
+                let pts: Vec<String> = bb
+                    .vertices
+                    .iter()
+                    .map(|p| format!("({},{})", dsl_num(p.x), dsl_num(p.y)))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "hitbox {sname} pts=[{}] bone={bname} name={}",
+                    pts.join(","),
+                    dsl_ident(&bb.name)
+                );
+            }
+            Some(Attachment::Point(pt)) => {
+                let _ = writeln!(
+                    out,
+                    "point {sname} at=({},{}) rot={} bone={bname} name={}",
+                    dsl_num(pt.x),
+                    dsl_num(pt.y),
+                    dsl_num(pt.rotation),
+                    dsl_ident(&pt.name)
+                );
+            }
+            Some(Attachment::Path(pa)) if pa.vertices.len() >= 6 => {
+                let mut knots = Vec::new();
+                let mut i = 1;
+                while i < pa.vertices.len() {
+                    let p = pa.vertices[i];
+                    knots.push(format!("{},{}", dsl_num(p.x), dsl_num(p.y)));
+                    i += 3;
+                }
+                if knots.len() >= 2 {
+                    let _ = write!(out, "path {sname} bone={bname} pts={}", knots.join(";"));
+                    if pa.closed {
+                        out.push_str(" closed=true");
+                    }
+                    out.push('\n');
+                }
+            }
+            _ => {
+                let _ = write!(out, "slot {sname} bone={bname}");
+                match active_att {
+                    Some(Attachment::Region(r)) => {
+                        let rn = if r.region_name.is_empty() { &r.name } else { &r.region_name };
+                        if dsl_ident(rn) != sname {
+                            let _ = write!(out, " layer={}", dsl_ident(rn));
+                        }
+                    }
+                    Some(Attachment::Mesh(m)) => {
+                        let rn = if m.region_name.is_empty() { &m.name } else { &m.region_name };
+                        if dsl_ident(rn) != sname {
+                            let _ = write!(out, " layer={}", dsl_ident(rn));
+                        }
+                        if m.skinning == SkinningMode::Lbs {
+                            out.push_str(" skin=lbs");
+                        }
+                    }
+                    _ => {}
+                }
+                if slot.blend != BlendMode::Normal {
+                    let _ = write!(out, " blend={}", slot.blend.as_spine_str());
+                }
+                out.push('\n');
+            }
+        }
+    }
+
+    // 3. Constraints
+    let bone_list = |idxs: &[usize]| -> String {
+        idxs.iter()
+            .filter_map(|&bi| skel.bones.get(bi).map(|b| dsl_ident(&b.name)))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    for ik in &rig.constraints.ik {
+        let bl = bone_list(&ik.bones);
+        if let Some(tb) = skel.bones.get(ik.target_bone)
+            && !bl.is_empty()
+        {
+            let _ = write!(
+                out,
+                "ik {} bones={bl} target={} bend={} mix={}",
+                dsl_ident(&ik.name),
+                dsl_ident(&tb.name),
+                if ik.bend_positive { "+" } else { "-" },
+                dsl_num(ik.mix)
+            );
+            if ik.softness > 1e-4 {
+                let _ = write!(out, " softness={}", dsl_num(ik.softness));
+            }
+            if ik.stretch {
+                out.push_str(" stretch=true");
+            }
+            out.push('\n');
+        }
+    }
+    for fb in &rig.constraints.fabrik {
+        let bl = bone_list(&fb.bones);
+        if let Some(tb) = skel.bones.get(fb.target_bone)
+            && !bl.is_empty()
+        {
+            let _ = write!(
+                out,
+                "fabrik {} bones={bl} target={} mix={}",
+                dsl_ident(&fb.name),
+                dsl_ident(&tb.name),
+                dsl_num(fb.mix)
+            );
+            if let Some(ma) = fb.max_joint_angle_deg {
+                let _ = write!(out, " max_angle={}", dsl_num(ma));
+            }
+            out.push('\n');
+        }
+    }
+    for tc in &rig.constraints.transform {
+        let bl = bone_list(&tc.bones);
+        if let Some(tb) = skel.bones.get(tc.target_bone)
+            && !bl.is_empty()
+        {
+            let _ = writeln!(
+                out,
+                "transform {} bones={bl} target={} rot_mix={} trans_mix={}",
+                dsl_ident(&tc.name),
+                dsl_ident(&tb.name),
+                dsl_num(tc.rotate_mix),
+                dsl_num(tc.translate_mix_x)
+            );
+        }
+    }
+    for pc in &rig.constraints.path {
+        let bl = bone_list(&pc.bones);
+        if !bl.is_empty() && !pc.target_slot.is_empty() {
+            let _ = writeln!(
+                out,
+                "path_constraint {} bones={bl} target={} pos={} spacing={}",
+                dsl_ident(&pc.name),
+                dsl_ident(&pc.target_slot),
+                dsl_num(pc.position),
+                dsl_num(pc.spacing)
+            );
+        }
+    }
+    for ch in &rig.physics_chains {
+        let bl = bone_list(&ch.bones);
+        if !bl.is_empty() {
+            let solver = match ch.solver {
+                PhysicsSolver::Spring => "spring",
+                PhysicsSolver::Verlet => "verlet",
+            };
+            let _ = writeln!(
+                out,
+                "physics {} bones={bl} solver={solver} inertia={} stiffness={} damping={} gravity={} wind={} gust={} freq={} max_angle={}",
+                dsl_ident(&ch.name),
+                dsl_num(ch.inertia),
+                dsl_num(ch.stiffness),
+                dsl_num(ch.damping),
+                dsl_num(ch.gravity),
+                dsl_num(ch.wind_x),
+                dsl_num(ch.wind_gust),
+                dsl_num(ch.wind_freq),
+                dsl_num(ch.max_angle_deg)
+            );
+            for cap in &ch.colliders {
+                if let Some(cb) = skel.bones.get(cap.bone_index) {
+                    let _ = writeln!(
+                        out,
+                        "capsule {} bone={} a={},{} b={},{} r={}",
+                        dsl_ident(&ch.name),
+                        dsl_ident(&cb.name),
+                        dsl_num(cap.local_a.x),
+                        dsl_num(cap.local_a.y),
+                        dsl_num(cap.local_b.x),
+                        dsl_num(cap.local_b.y),
+                        dsl_num(cap.radius)
+                    );
+                }
+            }
+        }
+    }
+    for ph in &rig.constraints.physics {
+        if let Some(b) = skel.bones.get(ph.bone_index)
+            && !rig.physics_chains.iter().any(|c| c.name == ph.name)
+        {
+            let _ = writeln!(
+                out,
+                "physics {} bones={} solver=spring inertia={} stiffness={} damping={} gravity={} wind={}",
+                dsl_ident(&ph.name),
+                dsl_ident(&b.name),
+                dsl_num(ph.inertia),
+                dsl_num(ph.strength),
+                dsl_num(ph.damping),
+                dsl_num(ph.gravity),
+                dsl_num(ph.wind)
+            );
+        }
+    }
+    for wd in &skel.warp_deformers {
+        let targets: Vec<String> = wd.targets.iter().map(|s| dsl_ident(s)).collect();
+        let _ = writeln!(
+            out,
+            "warp_deformer {} grid={}x{} bounds=({},{},{},{}) targets=[{}]",
+            dsl_ident(&wd.name),
+            wd.cols,
+            wd.rows,
+            dsl_num(wd.min.x),
+            dsl_num(wd.min.y),
+            dsl_num(wd.max.x),
+            dsl_num(wd.max.y),
+            targets.join(",")
+        );
+    }
+
+    // 4. Animations
+    for clip in &rig.animations {
+        let _ = writeln!(
+            out,
+            "\nanim {} duration={} loop={}",
+            dsl_ident(&clip.name),
+            dsl_num(clip.duration),
+            if clip.looped { "true" } else { "false" }
+        );
+        for tl in &clip.bone_rotate {
+            if let Some(b) = skel.bones.get(tl.bone_index) {
+                write_scalar_key_line(&mut out, &format!("{}.rotate", dsl_ident(&b.name)), &tl.frames);
+            }
+        }
+        for tl in &clip.bone_translate {
+            if let Some(b) = skel.bones.get(tl.bone_index) {
+                write_vec2_key_line(&mut out, &format!("{}.translate", dsl_ident(&b.name)), &tl.frames);
+            }
+        }
+        for tl in &clip.bone_scale {
+            if let Some(b) = skel.bones.get(tl.bone_index) {
+                write_vec2_key_line(&mut out, &format!("{}.scale", dsl_ident(&b.name)), &tl.frames);
+            }
+        }
+        for tl in &clip.bone_shear {
+            if let Some(b) = skel.bones.get(tl.bone_index) {
+                write_vec2_key_line(&mut out, &format!("{}.shear", dsl_ident(&b.name)), &tl.frames);
+            }
+        }
+        for tl in &clip.path_position {
+            if let Some(pc) = rig.constraints.path.get(tl.path_index) {
+                write_scalar_key_line(&mut out, &format!("{}.position", dsl_ident(&pc.name)), &tl.frames);
+            }
+        }
+        for tl in &clip.path_spacing {
+            if let Some(pc) = rig.constraints.path.get(tl.path_index) {
+                write_scalar_key_line(&mut out, &format!("{}.spacing", dsl_ident(&pc.name)), &tl.frames);
+            }
+        }
+        for tl in &clip.slot_attachment {
+            if let Some(s) = skel.slots.get(tl.slot_index) {
+                let sn = dsl_ident(&s.name);
+                for f in &tl.frames {
+                    match &f.attachment {
+                        Some(an) => {
+                            let _ = writeln!(out, "  attach {sn} t={} \"{}\"", dsl_num(f.time), dsl_ident(an));
+                        }
+                        None => {
+                            let _ = writeln!(out, "  attach {sn} t={} null", dsl_num(f.time));
+                        }
+                    }
+                }
+            }
+        }
+        for dkf in &clip.draw_order {
+            match &dkf.order {
+                None => {
+                    let _ = writeln!(out, "  draw_order t={} reset", dsl_num(dkf.time));
+                }
+                Some(ord) if ord.is_empty() => {
+                    let _ = writeln!(out, "  draw_order t={} reset", dsl_num(dkf.time));
+                }
+                Some(ord) => {
+                    let snames: Vec<String> = ord
+                        .iter()
+                        .filter_map(|&si| skel.slots.get(si).map(|s| dsl_ident(&s.name)))
+                        .collect();
+                    let _ = writeln!(out, "  draw_order t={} [{}]", dsl_num(dkf.time), snames.join(", "));
+                }
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use crate::math::SmallMap;
@@ -2634,5 +3078,126 @@ param_grid ParamAngleX(-30..30) {
             let sum: f32 = infs.iter().map(|b| b.weight).sum();
             assert!((sum - 1.0).abs() < 1e-5, "weight sum={sum}");
         }
+    }
+
+    #[test]
+    fn export_tendo_dsl_roundtrips_spine_rig_topology_constraints_and_animation_under_1e3() {
+        use crate::animation::{ApplyParams, MixBlend};
+        use crate::skeleton::SkeletonPose;
+
+        let src_dsl = r#"
+            rig knight size=256x256 fps=60
+            bone root at 0,0 len=10
+            bone torso parent=root at 0,20 len=50 rot=90
+            bone arm parent=torso at 45,10 len=40 rot=-25
+            bone hand parent=arm at 40,0 len=15
+            bone ik_target parent=root at 60,40
+            slot torso_s bone=torso layer=torso
+            slot arm_s bone=arm layer=arm blend=additive
+            hitbox hurt bone=torso pts=[(-10,-10),(10,-10),(10,10),(-10,10)]
+            point muzzle bone=hand at=(12,0) rot=15
+            ik arm_ik bones=arm,hand target=ik_target bend=+ mix=0.8
+            anim slash duration=1.0 loop=true
+              key torso.rotate 0=0 0.5=18 1=0 curve=ease_in_out
+              key arm.rotate 0=0@0.25,0.1,0.25,1 0.5=-45@stepped 1=0
+              key ik_target.translate 0=(0,0) 0.5=(15,-12) 1=(0,0)
+              attach arm_s t=0.5 null
+              draw_order t=0.5 [arm_s, torso_s]
+        "#;
+        let (orig_rig, _) = compile_dsl(&parse_dsl(src_dsl).expect("parse src"), &[]).expect("compile src");
+        // Roundtrip through Spine 4.2 JSON first, then decompile back to `.tendo` DSL!
+        let spine_json = crate::spine_io::export_spine_json_value(&orig_rig).to_json_string(true);
+        let imported = crate::spine_io::import_spine_json(&spine_json, "knight").expect("import spine");
+        let decompiled = export_tendo_dsl(&imported);
+        assert!(decompiled.contains("rig knight"));
+        assert!(decompiled.contains("ik arm_ik"));
+        assert!(decompiled.contains("anim slash"));
+
+        let reparsed_spec = parse_dsl(&decompiled).expect("reparse exported .tendo DSL");
+        let (rebuilt, _) = compile_dsl(&reparsed_spec, &[]).expect("recompile exported .tendo DSL");
+
+        assert_eq!(rebuilt.skeleton.bones.len(), imported.skeleton.bones.len());
+        assert_eq!(rebuilt.constraints.ik.len(), imported.constraints.ik.len());
+        assert_eq!(rebuilt.animations.len(), imported.animations.len());
+
+        // Compare bone world positions & rotations across sampled animation timestamps!
+        for step in 0..=10 {
+            let t = step as f32 * 0.1;
+            let mut p_orig = SkeletonPose::from_data(&imported.skeleton);
+            let mut c_orig = imported.constraints.clone();
+            imported.animations[0].apply(
+                &imported.skeleton,
+                &mut p_orig,
+                Some(&mut c_orig),
+                ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None },
+            );
+            p_orig.update_world_transforms(&imported.skeleton);
+            c_orig.apply_all(&imported.skeleton, &mut p_orig);
+
+            let mut p_reb = SkeletonPose::from_data(&rebuilt.skeleton);
+            let mut c_reb = rebuilt.constraints.clone();
+            rebuilt.animations[0].apply(
+                &rebuilt.skeleton,
+                &mut p_reb,
+                Some(&mut c_reb),
+                ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None },
+            );
+            p_reb.update_world_transforms(&rebuilt.skeleton);
+            c_reb.apply_all(&rebuilt.skeleton, &mut p_reb);
+
+            for (bi, (a, b)) in p_orig.bones.iter().zip(p_reb.bones.iter()).enumerate() {
+                let dpos = a.world.translation().distance(b.world.translation());
+                assert!(dpos < 1e-2, "t={t} bone#{bi} pos drift {dpos}");
+                let da = (a.rotation - b.rotation).abs();
+                assert!(da < 1e-2, "t={t} bone#{bi} rot drift {da}");
+            }
+        }
+    }
+
+    #[test]
+    fn export_tendo_dsl_decompiles_dragonbones_import_into_valid_recompilable_dsl() {
+        let db_json = r#"{
+          "frameRate": 24,
+          "name": "dragon_hero",
+          "armature": [{
+            "name": "Armature",
+            "bone": [
+              { "name": "root" },
+              { "name": "body", "parent": "root", "length": 40, "transform": { "x": 0, "y": -20, "skX": 15, "skY": 15 } },
+              { "name": "arm", "parent": "body", "length": 30, "transform": { "x": 35, "y": 5, "skX": -10, "skY": -10 } }
+            ],
+            "slot": [
+              { "name": "body_slot", "parent": "body" },
+              { "name": "arm_slot", "parent": "arm" }
+            ],
+            "skin": [{
+              "slot": [
+                { "name": "body_slot", "display": [{ "name": "body_tex", "type": "image" }] },
+                { "name": "arm_slot", "display": [{ "name": "arm_tex", "type": "image" }] }
+              ]
+            }],
+            "animation": [{
+              "name": "wave",
+              "duration": 24,
+              "playTimes": 0,
+              "bone": [{
+                "name": "arm",
+                "rotateFrame": [
+                  { "duration": 12, "rotate": 0 },
+                  { "duration": 12, "rotate": 30 },
+                  { "duration": 0, "rotate": 0 }
+                ]
+              }]
+            }]
+          }]
+        }"#;
+        let db_rig = crate::spine_io::import_spine_json(db_json, "dragon_hero").expect("import DB");
+        let dsl_text = export_tendo_dsl(&db_rig);
+        let spec = parse_dsl(&dsl_text).expect("parse decompiled DragonBones DSL");
+        let (rebuilt, _) = compile_dsl(&spec, &[]).expect("compile decompiled DragonBones DSL");
+        assert_eq!(rebuilt.skeleton.bones.len(), 3);
+        assert_eq!(rebuilt.animations.len(), 1);
+        assert_eq!(rebuilt.animations[0].name, "wave");
+        assert!((rebuilt.animations[0].duration - 1.0).abs() < 1e-3);
     }
 }

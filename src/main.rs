@@ -12,9 +12,9 @@ use tendo::animation::{
     heal_loop_seam, merge_clips, mirror_rig_x, optimize_rig, prune_rig_assets, rename_rig_symbols,
     retarget_animation, retime_clip, scale_rig, slice_clip,
 };
-use tendo::atlas::{scale_atlas, unpack_atlas_file};
+use tendo::atlas::{RepackAtlasConfig, repack_rig_atlas, scale_atlas, unpack_atlas_file};
 use tendo::autorig::infer_auto_rig_from_path;
-use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
+use tendo::dsl::{compile_dsl, export_tendo_dsl, load_layers_from_source, parse_dsl};
 use tendo::eval::{
     audit_draw_calls, audit_motion_qa, diff_rigs, estimate_rig_budget, evaluate_and_autofix,
     evaluate_rig, inspect_rig_with_atlas,
@@ -90,11 +90,12 @@ USAGE:
   tendo rename       <in> [--bones a=b] [--slots a=b] [--clips a=b] [--skins a=b] --out <out>
   tendo batch        <in_dir> --out <out_dir> [--prune] [--optimize <tol>] [--scale <f>] [--format json|skel] [--json]
   tendo atlas-fix    <in.png> --out <out.png> [--bleed 2] [--premultiply]
+  tendo atlas-repack <in> --atlas <in.atlas> --out <out.atlas> [--padding 2] [--bleed 0] [--premultiply] [--json]
   tendo trace-mesh   <in.png> [--threshold 10] [--padding 2] [--max-verts 10] [--out mesh.json] [--json]
   tendo tight-mesh   <in> --atlas <a.atlas> [--threshold 10] [--padding 2] [--max-verts 10] [--min-savings 10] --out <out>
   tendo budget       <file|dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]
   tendo codegen      <in> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]
-  tendo convert      <in> --out <out> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
+  tendo convert      <in> --out <out.json|skel|tendo> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
   tendo rig-svg      <in> [--clip <n>] [--time 0.0] --out <rig.svg>
   tendo events       <in> [--clip <n>] [--fps 60] [--format json|csv]
   tendo hitboxes     <in> [--clip <n>] [--fps 30] [--out hitboxes.json]
@@ -897,6 +898,10 @@ fn write_rig_output_ver(
         let bytes = export_spine_skel(rig);
         std::fs::write(out_p, &bytes).map_err(|e| format!("write {out_path}: {e}"))?;
         Ok(bytes.len())
+    } else if out_path.ends_with(".tendo") {
+        let dsl = export_tendo_dsl(rig);
+        std::fs::write(out_p, dsl.as_bytes()).map_err(|e| format!("write {out_path}: {e}"))?;
+        Ok(dsl.len())
     } else {
         let json = if v38 {
             export_spine_38_json(rig)
@@ -1572,6 +1577,48 @@ fn run_tight_mesh(args: &[String]) -> Result<(), String> {
 }
 
 #[inline(never)]
+fn run_atlas_repack(args: &[String]) -> Result<(), String> {
+    let input_path = req_input(args, "atlas-repack")?;
+    let out_atlas = flag_req(args, "--out")?;
+    let cfg = RepackAtlasConfig {
+        padding: flag_usize(args, "--padding", 2) as u32,
+        bleed: flag_usize(args, "--bleed", 0),
+        premultiply: has_flag(args, "--premultiply"),
+        allow_rotate: !has_flag(args, "--no-rotate"),
+    };
+    let as_json = has_flag(args, "--json");
+
+    let (rig, maybe_atlas) = load_rig_for_inspection(input_path, args)?;
+    let atlas = maybe_atlas.ok_or(
+        "tendo atlas-repack requires a sibling or --atlas <in.atlas> texture atlas",
+    )?;
+    let (mut repacked, report) = repack_rig_atlas(&rig, &atlas, &cfg)?;
+
+    let out_p = Path::new(out_atlas);
+    let out_dir = out_p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = out_p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repacked");
+    let atlas_fname = out_p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repacked.atlas");
+    repacked.page_name = format!("{stem}.png");
+    repacked.save(out_dir, atlas_fname)?;
+
+    if as_json {
+        println!("{}", report.to_json().to_json_string(true));
+    } else {
+        println!("atlas-repack -> {out_atlas} ({})", report.format_human());
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn run_atlas_fix(args: &[String]) -> Result<(), String> {
     let in_png = req_input(args, "atlas-fix")?;
     let out_png = flag_req(args, "--out")?;
@@ -1900,6 +1947,12 @@ fn run_convert(args: &[String]) -> Result<(), String> {
         .is_some_and(|e| e.eq_ignore_ascii_case("skel"))
     {
         "spine-4.2-skel"
+    } else if Path::new(out_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tendo"))
+    {
+        "tendo-dsl"
     } else if v38 {
         "spine-3.8-json"
     } else {
@@ -2517,6 +2570,7 @@ fn main() -> ExitCode {
         "rename" => run_rename(&args[1..]),
         "batch" => run_batch(&args[1..]),
         "atlas-fix" => run_atlas_fix(&args[1..]),
+        "atlas-repack" => run_atlas_repack(&args[1..]),
         "trace-mesh" => run_trace_mesh(&args[1..]),
         "tight-mesh" => run_tight_mesh(&args[1..]),
         "budget" => run_budget(&args[1..]),
