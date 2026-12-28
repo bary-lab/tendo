@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::deformer::WarpDeformer;
-use crate::math::{Affine2D, Color, DEG_TO_RAD, DualQuat2D, RAD_TO_DEG, Vec2};
+use crate::math::{Aabb, Affine2D, Color, DEG_TO_RAD, DualQuat2D, RAD_TO_DEG, Vec2};
 use crate::param_rig::ParamRig;
 
 /// Spine 4.2 bone transform inheritance mode.
@@ -349,12 +349,129 @@ pub struct ClippingAttachment {
     pub blendshapes: Vec<BlendShape>,
 }
 
+/// Spine 4.2 animated polygon Hitbox / Hurtbox (`Attachment::BoundingBox`).
+/// Supports both rigid bone-attached (`weights.is_empty()`, vertices in slot-bone local space)
+/// and weighted/skinned deformable hitboxes (`weights.len() == vertices.len()`).
+#[derive(Debug, Clone)]
+pub struct BoundingBoxAttachment {
+    pub name: String,
+    /// Polygon vertices in slot-bone local space (if unweighted) or bind world space (if weighted).
+    pub vertices: Vec<Vec2>,
+    /// Optional skeletal weights matching `vertices.len()`.
+    pub weights: Vec<Vec<BoneWeight>>,
+}
+
+impl BoundingBoxAttachment {
+    pub fn is_weighted(&self) -> bool {
+        !self.weights.is_empty() && self.weights.len() == self.vertices.len()
+    }
+}
+
+/// World-space evaluated polygon hitbox / hurtbox ready for gameplay collision queries.
+#[derive(Debug, Clone)]
+pub struct WorldHitbox {
+    pub slot_name: String,
+    pub attachment_name: String,
+    pub vertices: Vec<Vec2>,
+    pub aabb: Aabb,
+}
+
+impl WorldHitbox {
+    pub fn contains_point(&self, p: Vec2) -> bool {
+        if !self.aabb.is_valid()
+            || p.x < self.aabb.min.x
+            || p.x > self.aabb.max.x
+            || p.y < self.aabb.min.y
+            || p.y > self.aabb.max.y
+        {
+            return false;
+        }
+        point_in_polygon(p, &self.vertices)
+    }
+
+    pub fn overlaps_aabb(&self, other: Aabb) -> bool {
+        aabb_overlap(self.aabb, other)
+    }
+
+    pub fn overlaps_hitbox(&self, other: &WorldHitbox) -> bool {
+        if !aabb_overlap(self.aabb, other.aabb) {
+            return false;
+        }
+        if self.vertices.iter().any(|&v| other.contains_point(v))
+            || other.vertices.iter().any(|&v| self.contains_point(v))
+        {
+            return true;
+        }
+        let na = self.vertices.len();
+        let nb = other.vertices.len();
+        if na < 2 || nb < 2 {
+            return false;
+        }
+        for i in 0..na {
+            let a0 = self.vertices[i];
+            let a1 = self.vertices[(i + 1) % na];
+            for j in 0..nb {
+                let b0 = other.vertices[j];
+                let b1 = other.vertices[(j + 1) % nb];
+                if segments_intersect_2d(a0, a1, b0, b1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Exact even-odd ray-casting point-in-polygon collision test.
+pub fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[j];
+        if (a.y > p.y) != (b.y > p.y) {
+            let x_int = (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x;
+            if p.x < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Axis-aligned bounding-box overlap test (returns `false` if either AABB is empty/invalid).
+#[inline]
+pub fn aabb_overlap(a: Aabb, b: Aabb) -> bool {
+    a.is_valid()
+        && b.is_valid()
+        && a.min.x <= b.max.x
+        && a.max.x >= b.min.x
+        && a.min.y <= b.max.y
+        && a.max.y >= b.min.y
+}
+
+fn segments_intersect_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let ccw = |p: Vec2, q: Vec2, r: Vec2| (q - p).cross(r - p);
+    let d1 = ccw(a, b, c);
+    let d2 = ccw(a, b, d);
+    let d3 = ccw(c, d, a);
+    let d4 = ccw(c, d, b);
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
 #[derive(Debug, Clone)]
 pub enum Attachment {
     Region(RegionAttachment),
     Mesh(MeshAttachment),
     Path(PathAttachment),
     Clipping(ClippingAttachment),
+    BoundingBox(BoundingBoxAttachment),
 }
 
 impl Attachment {
@@ -364,6 +481,7 @@ impl Attachment {
             Self::Mesh(m) => &m.name,
             Self::Path(p) => &p.name,
             Self::Clipping(c) => &c.name,
+            Self::BoundingBox(b) => &b.name,
         }
     }
 }
@@ -561,6 +679,72 @@ impl SkeletonData {
     /// Evaluate Live2D-class 2.5D parameter grids onto `pose` for the supplied parameter values.
     pub fn evaluate_params(&self, pose: &mut SkeletonPose, values: &HashMap<String, f32>) {
         self.param_rig.evaluate_params(self, pose, values);
+    }
+
+    /// Evaluate all currently active `Attachment::BoundingBox` hitboxes/hurtboxes in world space.
+    pub fn compute_world_hitboxes(&self, pose: &SkeletonPose) -> Vec<WorldHitbox> {
+        let mut out = Vec::new();
+        for &si in &pose.draw_order {
+            let (Some(slot), Some(spose)) = (self.slots.get(si), pose.slots.get(si)) else {
+                continue;
+            };
+            let Some(att_name) = spose.attachment.as_deref() else {
+                continue;
+            };
+            let Some(Attachment::BoundingBox(bb)) =
+                self.get_attachment(pose.active_skin.as_deref(), &slot.name, att_name)
+            else {
+                continue;
+            };
+            if bb.vertices.is_empty() {
+                continue;
+            }
+            let ffd = pose
+                .ffd_offsets
+                .get(&(slot.name.clone(), bb.name.clone()));
+            let mut world_verts = Vec::with_capacity(bb.vertices.len());
+            if bb.is_weighted() {
+                for (vi, infs) in bb.weights.iter().enumerate() {
+                    let delta = ffd
+                        .and_then(|v| v.get(vi))
+                        .copied()
+                        .unwrap_or(Vec2::ZERO);
+                    let mut p = Vec2::ZERO;
+                    for bw in infs {
+                        if let Some(bp) = pose.bones.get(bw.bone_index) {
+                            p += bp.world.transform_point(bw.bind_local + delta) * bw.weight;
+                        }
+                    }
+                    world_verts.push(p);
+                }
+            } else {
+                let bone_m = pose
+                    .bones
+                    .get(slot.bone_index)
+                    .map(|b| b.world)
+                    .unwrap_or(Affine2D::IDENTITY);
+                for (vi, &v) in bb.vertices.iter().enumerate() {
+                    let delta = ffd
+                        .and_then(|o| o.get(vi))
+                        .copied()
+                        .unwrap_or(Vec2::ZERO);
+                    world_verts.push(bone_m.transform_point(v + delta));
+                }
+            }
+            // Apply any nested WarpDeformer lattice cages targeting this hitbox slot
+            crate::skinning::apply_warp_deformers(self, pose, &slot.name, &mut world_verts);
+            let mut aabb = Aabb::EMPTY;
+            for &v in &world_verts {
+                aabb.include(v);
+            }
+            out.push(WorldHitbox {
+                slot_name: slot.name.clone(),
+                attachment_name: bb.name.clone(),
+                vertices: world_verts,
+                aabb,
+            });
+        }
+        out
     }
 
     /// Recompute bind-pose world transforms and their inverses.
@@ -873,5 +1057,70 @@ mod tests {
         // NoRotationOrReflection: world rotation = 0, inherits scale 2
         assert!(pose.bones[no_rot].world.world_rotation_x_deg().abs() < 1e-4);
         assert!((pose.bones[no_rot].world.world_scale_x() - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bounding_box_rigid_and_weighted_deformation_and_collision_queries() {
+        let mut skel = SkeletonData::new("hb_test");
+        let b0 = skel.add_bone(BoneData::new("b0", None).with_length(40.0));
+        let b1 = skel.add_bone(BoneData::new("b1", Some(b0)).with_pos(40.0, 0.0).with_length(40.0));
+        skel.add_slot(SlotData::new("rigid_box", b0));
+        skel.add_slot(SlotData::new("skinned_box", b0));
+        skel.compute_bind_poses();
+
+        // Rigid box attached to b0: [-5, 5] x [-5, 5]
+        skel.default_skin.insert(
+            "rigid_box",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "rigid_box".into(),
+                vertices: vec![
+                    Vec2::new(-5.0, -5.0),
+                    Vec2::new(5.0, -5.0),
+                    Vec2::new(5.0, 5.0),
+                    Vec2::new(-5.0, 5.0),
+                ],
+                weights: Vec::new(),
+            }),
+        );
+
+        // Weighted box spanning b0 (left) and b1 (right): x in [0..60], y in [-10..10]
+        let w_verts = vec![
+            Vec2::new(0.0, -10.0),
+            Vec2::new(60.0, -10.0),
+            Vec2::new(60.0, 10.0),
+            Vec2::new(0.0, 10.0),
+        ];
+        let w_weights = vec![
+            vec![BoneWeight { bone_index: b0, bind_local: skel.inv_bind_world[b0].transform_point(w_verts[0]), weight: 1.0 }],
+            vec![BoneWeight { bone_index: b1, bind_local: skel.inv_bind_world[b1].transform_point(w_verts[1]), weight: 1.0 }],
+            vec![BoneWeight { bone_index: b1, bind_local: skel.inv_bind_world[b1].transform_point(w_verts[2]), weight: 1.0 }],
+            vec![BoneWeight { bone_index: b0, bind_local: skel.inv_bind_world[b0].transform_point(w_verts[3]), weight: 1.0 }],
+        ];
+        skel.default_skin.insert(
+            "skinned_box",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "skinned_box".into(),
+                vertices: w_verts,
+                weights: w_weights,
+            }),
+        );
+
+        let mut pose = SkeletonPose::from_data(&skel);
+        pose.bones[b0].x = 10.0;
+        pose.bones[b1].rotation = 90.0; // bends the right side straight up to (50, 20)!
+        pose.update_world_transforms(&skel);
+
+        let hbs = skel.compute_world_hitboxes(&pose);
+        assert_eq!(hbs.len(), 2);
+
+        // Rigid hitbox moved by +10 on X -> centered at (10, 0)
+        assert!(hbs[0].contains_point(Vec2::new(10.0, 0.0)));
+        assert!(!hbs[0].contains_point(Vec2::new(0.0, 0.0)));
+
+        // Weighted hitbox right tip bent to ~(50, 20)
+        assert!(hbs[1].contains_point(Vec2::new(45.0, 15.0)));
+        assert!(!hbs[1].contains_point(Vec2::new(68.0, 0.0)));
+        assert!(hbs[0].overlaps_hitbox(&hbs[1]));
+        assert!(aabb_overlap(hbs[0].aabb, hbs[1].aabb));
     }
 }

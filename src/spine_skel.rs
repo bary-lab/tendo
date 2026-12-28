@@ -28,14 +28,16 @@ use crate::constraints::{
 use crate::math::{Aabb, Color, Vec2};
 use crate::physics::PhysicsConstraintData;
 use crate::skeleton::{
-    Attachment, BlendMode, BoneData, BoneWeight, ClippingAttachment, EventData, InheritMode,
-    MeshAttachment, PathAttachment, RegionAttachment, SkeletonData, Skin, SkinningMode, SlotData,
+    Attachment, BlendMode, BoneData, BoneWeight, BoundingBoxAttachment, ClippingAttachment,
+    EventData, InheritMode, MeshAttachment, PathAttachment, RegionAttachment, SkeletonData, Skin,
+    SkinningMode, SlotData,
 };
 
 const SPINE_VERSION: &str = "4.2.36";
 
 // Attachment type tags (matching Spine 4.2 AttachmentType ordinal)
 const ATT_REGION: u8 = 0;
+const ATT_BOUNDING_BOX: u8 = 1;
 const ATT_MESH: u8 = 2;
 const ATT_PATH: u8 = 4;
 const ATT_CLIPPING: u8 = 6;
@@ -744,6 +746,28 @@ fn write_attachment(w: &mut SkelWriter, key_name: &str, att: &Attachment) {
                 }
             } else {
                 for &v in &c.vertices {
+                    w.write_f32(v.x);
+                    w.write_f32(v.y);
+                }
+            }
+        }
+        Attachment::BoundingBox(bb) => {
+            w.write_u8(ATT_BOUNDING_BOX);
+            w.write_varint(bb.vertices.len() as i32, true);
+            let weighted = bb.is_weighted();
+            w.write_bool(weighted);
+            if weighted {
+                for infs in &bb.weights {
+                    w.write_varint(infs.len() as i32, true);
+                    for bw in infs {
+                        w.write_varint(bw.bone_index as i32, true);
+                        w.write_f32(bw.bind_local.x);
+                        w.write_f32(bw.bind_local.y);
+                        w.write_f32(bw.weight);
+                    }
+                }
+            } else {
+                for &v in &bb.vertices {
                     w.write_f32(v.x);
                     w.write_f32(v.y);
                 }
@@ -1527,6 +1551,44 @@ fn read_attachment(
                 constant_speed,
                 vertices,
                 lengths,
+            }))
+        }
+        ATT_BOUNDING_BOX => {
+            let v_count = r.read_count(65_536, "boundingbox vertices")?;
+            let weighted = r.read_bool()?;
+            let mut vertices = Vec::with_capacity(v_count);
+            let mut weights = Vec::new();
+            if weighted {
+                weights.reserve(v_count);
+                for _ in 0..v_count {
+                    let b_cnt = r.read_count(256, "boundingbox vertex bones")?;
+                    let mut infs = Vec::with_capacity(b_cnt);
+                    let mut bw_v = Vec2::ZERO;
+                    for _ in 0..b_cnt {
+                        let bi = r.read_count(4096, "boundingbox bone")?;
+                        let lp = Vec2::new(r.read_f32()?, r.read_f32()?);
+                        let wt = r.read_f32()?;
+                        if bi < skel.bind_world.len() {
+                            bw_v += skel.bind_world[bi].transform_point(lp) * wt;
+                        }
+                        infs.push(BoneWeight {
+                            bone_index: bi,
+                            bind_local: lp,
+                            weight: wt,
+                        });
+                    }
+                    vertices.push(bw_v);
+                    weights.push(infs);
+                }
+            } else {
+                for _ in 0..v_count {
+                    vertices.push(Vec2::new(r.read_f32()?, r.read_f32()?));
+                }
+            }
+            Ok(Attachment::BoundingBox(BoundingBoxAttachment {
+                name: key_name.to_string(),
+                vertices,
+                weights,
             }))
         }
         ATT_CLIPPING => {
@@ -2344,5 +2406,79 @@ mod tests {
         assert_eq!(rt.animations[0].draw_order[0].order.as_deref(), Some(&[3, 0, 2, 1][..]));
         assert!((rt.animations[0].draw_order[1].time - 0.9).abs() < 1e-5);
         assert!(rt.animations[0].draw_order[1].order.is_none());
+    }
+
+    #[test]
+    fn test_spine_skel_attachment_timeline_and_bounding_box_roundtrip() {
+        let mut skel = SkeletonData::new("att_bb_skel");
+        let root = skel.add_bone(BoneData::new("root", None).with_length(20.0));
+        let tip = skel.add_bone(BoneData::new("tip", Some(root)).with_pos(20.0, 0.0));
+        skel.add_slot(SlotData::new("hand", root));
+        skel.add_slot(SlotData::new("sword_hb", root));
+        skel.add_slot(SlotData::new("cloak_hb", root));
+        skel.compute_bind_poses();
+
+        skel.default_skin.insert(
+            "sword_hb",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "sword_hb".into(),
+                vertices: vec![Vec2::new(0.0, -4.0), Vec2::new(30.0, -4.0), Vec2::new(30.0, 4.0), Vec2::new(0.0, 4.0)],
+                weights: Vec::new(),
+            }),
+        );
+        let wverts = vec![Vec2::new(0.0, -6.0), Vec2::new(24.0, -6.0), Vec2::new(24.0, 6.0)];
+        let wweights = vec![
+            vec![BoneWeight { bone_index: root, bind_local: skel.inv_bind_world[root].transform_point(wverts[0]), weight: 1.0 }],
+            vec![BoneWeight { bone_index: tip, bind_local: skel.inv_bind_world[tip].transform_point(wverts[1]), weight: 1.0 }],
+            vec![BoneWeight { bone_index: tip, bind_local: skel.inv_bind_world[tip].transform_point(wverts[2]), weight: 1.0 }],
+        ];
+        skel.default_skin.insert(
+            "cloak_hb",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "cloak_hb".into(),
+                vertices: wverts,
+                weights: wweights,
+            }),
+        );
+
+        let mut clip = AnimationClip::new("combo", 1.0, true);
+        clip.add_slot_attachment(
+            0,
+            vec![
+                AttachmentKeyframe::new(0.25, Some("hand_fist")),
+                AttachmentKeyframe::new(0.6, Option::<String>::None),
+                AttachmentKeyframe::new(0.9, Some("hand")),
+            ],
+        );
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+        let bytes = export_spine_skel(&rig);
+        let rt = import_spine_skel(&bytes, "att_bb_skel_rt").expect("import skel");
+        assert_eq!(rt.animations[0].slot_attachment.len(), 1);
+        let frames = &rt.animations[0].slot_attachment[0].frames;
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].attachment.as_deref(), Some("hand_fist"));
+        assert_eq!(frames[1].attachment, None);
+        assert_eq!(frames[2].attachment.as_deref(), Some("hand"));
+
+        match rt.skeleton.default_skin.get("sword_hb", "sword_hb") {
+            Some(Attachment::BoundingBox(bb)) => {
+                assert_eq!(bb.vertices.len(), 4);
+                assert!(!bb.is_weighted());
+            }
+            other => panic!("expected unweighted BoundingBox, got {other:?}"),
+        }
+        match rt.skeleton.default_skin.get("cloak_hb", "cloak_hb") {
+            Some(Attachment::BoundingBox(bb)) => {
+                assert_eq!(bb.vertices.len(), 3);
+                assert!(bb.is_weighted());
+            }
+            other => panic!("expected weighted BoundingBox, got {other:?}"),
+        }
     }
 }

@@ -312,7 +312,7 @@ pub fn bind_clipping_to_bone(
 }
 
 /// Apply all `WarpDeformer` lattice cages targeting `slot_name` to world-space vertex slice `points`.
-fn apply_warp_deformers(
+pub(crate) fn apply_warp_deformers(
     skel: &SkeletonData,
     pose: &SkeletonPose,
     slot_name: &str,

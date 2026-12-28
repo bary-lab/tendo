@@ -369,3 +369,16 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **816 KB** (`835,888 B`, `<= 835 KB`), `release` (full): **996 KB** (`1,020,320 B`, `<= 1.07 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **82/82 full tests** (67 unit + 6 E2E integration + 9 stress/fuzz) & **67/67 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (including `needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.2 — Spine 4.2 Animated Slot Attachment Switching & Deformable Polygon Hitboxes (`BoundingBox`)
+- **Spine 4.2 Animated Slot Attachment Switching (`SlotAttachmentTimeline` / `AttachmentKeyframe`) (`src/animation.rs`, `src/dsl.rs`, `src/spine_io.rs`, `src/spine_skel.rs`, `src/renderer.rs`)**:
+  - Added `AttachmentKeyframe::new`, `AnimationClip::add_slot_attachment` (merge + time sort), and hardened `AnimationClip::apply` to preserve setup attachments prior to the first keyframe (`t < frames[0].time`) and respect `MixBlend::Replace` + `alpha >= 0.5`.
+  - Added `.tendo` DSL directive `attach <slot> t=0.25 "<name>"|null` inside `anim` blocks with automatic CDT meshing & skinning of alternate layer attachments referenced by name.
+  - Verified bidirectional Spine 4.2 JSON (`"slots": { "<slot>": { "attachment": [...] } }`) & binary `.skel` roundtrip and pixel-level sprite swap & `null` hiding in `renderer.rs`.
+- **Spine 4.2 Animated Polygon Hitbox / Hurtbox (`Attachment::BoundingBox`) (`src/skeleton.rs`, `src/dsl.rs`, `src/spine_io.rs`, `src/spine_skel.rs`, `src/export.rs`, `src/renderer.rs`)**:
+  - Added `BoundingBoxAttachment` / `Attachment::BoundingBox` supporting both rigid bone-attached and weighted/skinned deformable hitboxes, `WorldHitbox`, `SkeletonData::compute_world_hitboxes(pose)`, `point_in_polygon`, `aabb_overlap`, and polygon-polygon `overlaps_hitbox`.
+  - Added bidirectional Spine 4.2 JSON (`"type": "boundingbox"`, weighted & unweighted) & `.skel` (`ATT_BOUNDING_BOX = 1`) roundtrip, `.tendo` DSL `hitbox <slot> pts=[(x,y),...] [bone=<bone>] [bind=b1,b2]`, and optional dashed green **Hitbox** toggle overlay (`ov-hitbox` / `setLineDash`) in the zero-CDN HTML5 inspector.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **833 KB** (`852,528 B`, `<= 850 KB`), `release` (full): **997 KB** (`1,020,416 B`, `<= 1.09 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **87/87 full tests** (71 unit + 7 E2E integration + 9 stress/fuzz) & **71/71 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

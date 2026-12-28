@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::animation::{
-    AnimationClip, Curve, DrawOrderKeyframe, RigAsset, ScalarKeyframe, Vec2Keyframe,
+    AnimationClip, AttachmentKeyframe, Curve, DrawOrderKeyframe, RigAsset, ScalarKeyframe,
+    Vec2Keyframe,
 };
 use crate::atlas::{TextureAtlas, pack_atlas};
 use crate::constraints::{
@@ -23,8 +24,8 @@ use crate::physics::{CollisionCapsule, PhysicsChainData, PhysicsSolver};
 #[cfg(feature = "psd")]
 use crate::psd::load_psd;
 use crate::skeleton::{
-    Attachment, BlendMode, BoneData, ClippingAttachment, InheritMode, MeshAttachment, SkeletonData,
-    SkinningMode, SlotData,
+    Attachment, BlendMode, BoneData, BoneWeight, BoundingBoxAttachment, ClippingAttachment,
+    InheritMode, MeshAttachment, SkeletonData, SkinningMode, SlotData,
 };
 use crate::skinning::{
     AutoBindConfig, auto_bind_weights, bind_clipping_to_bone, bind_rigid_to_bone,
@@ -46,6 +47,7 @@ pub struct DslRigSpec {
     pub path_constraints: Vec<DslPathConstraint>,
     pub blendshapes: Vec<DslBlendShape>,
     pub clippings: Vec<DslClipping>,
+    pub hitboxes: Vec<DslHitbox>,
     pub capsules: Vec<DslCapsule>,
     pub physics: Vec<DslPhysics>,
     pub warp_deformers: Vec<DslWarpDeformer>,
@@ -184,6 +186,22 @@ pub struct DslPhysics {
 }
 
 #[derive(Debug, Clone)]
+pub struct DslHitbox {
+    pub slot: String,
+    pub name: String,
+    pub bone: Option<String>,
+    pub bind_bones: Vec<String>,
+    pub vertices: Vec<Vec2>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslAttachKey {
+    pub slot: String,
+    pub time: f32,
+    pub attachment: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DslDrawOrderKey {
     pub time: f32,
     /// Ordered slot names (`empty` means reset to setup draw order).
@@ -197,6 +215,7 @@ pub struct DslAnim {
     pub looped: bool,
     pub keys: Vec<DslKeyTrack>,
     pub draw_orders: Vec<DslDrawOrderKey>,
+    pub attachments: Vec<DslAttachKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +260,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         path_constraints: Vec::new(),
         blendshapes: Vec::new(),
         clippings: Vec::new(),
+        hitboxes: Vec::new(),
         capsules: Vec::new(),
         physics: Vec::new(),
         warp_deformers: Vec::new(),
@@ -740,6 +760,39 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     max_angle_deg: kv.get("max_angle").map(|s| parse_f32(s, line_no)).transpose()?.unwrap_or(65.0),
                 });
             }
+            "hitbox" => {
+                if tokens.len() < 3 {
+                    return Err(format!(
+                        "line {line_no}: expected `hitbox <slot> pts=[(x,y),...] [bone=<bone>] [bind=b1,b2]`"
+                    ));
+                }
+                let slot = tokens[1].to_string();
+                let (pts, remainder) = parse_hitbox_pts(line, line_no)?;
+                if pts.len() < 3 {
+                    return Err(format!("line {line_no}: hitbox requires >= 3 polygon points"));
+                }
+                let rem_tokens: Vec<&str> = remainder.split_whitespace().collect();
+                let kv = parse_kv(&rem_tokens);
+                let name = kv.get("name").copied().unwrap_or(&slot).to_string();
+                let bone = kv.get("bone").map(|s| (*s).to_string());
+                let bind_bones = kv
+                    .get("bind")
+                    .map(|s| {
+                        s.split(',')
+                            .map(str::trim)
+                            .filter(|x| !x.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                spec.hitboxes.push(DslHitbox {
+                    slot,
+                    name,
+                    bone,
+                    bind_bones,
+                    vertices: pts,
+                });
+            }
             "anim" => {
                 if tokens.len() < 2 {
                     return Err(format!("line {line_no}: expected animation name"));
@@ -758,6 +811,42 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     looped,
                     keys: Vec::new(),
                     draw_orders: Vec::new(),
+                    attachments: Vec::new(),
+                });
+            }
+            "attach" => {
+                let anim = spec
+                    .anims
+                    .last_mut()
+                    .ok_or_else(|| format!("line {line_no}: 'attach' outside 'anim' block"))?;
+                if tokens.len() < 4 {
+                    return Err(format!(
+                        "line {line_no}: expected `attach <slot> t=<time> \"<name>\"|null`"
+                    ));
+                }
+                let slot = tokens[1].to_string();
+                let time_tok = tokens[2]
+                    .strip_prefix("t=")
+                    .or_else(|| tokens[2].strip_prefix("time="))
+                    .unwrap_or(tokens[2]);
+                let time = parse_f32(time_tok, line_no)?;
+                let raw_att = tokens[3].trim();
+                let attachment = if raw_att.eq_ignore_ascii_case("null")
+                    || raw_att.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    let unq = raw_att.trim_matches(|c| c == '"' || c == '\'');
+                    if unq.is_empty() {
+                        None
+                    } else {
+                        Some(unq.to_string())
+                    }
+                };
+                anim.attachments.push(DslAttachKey {
+                    slot,
+                    time,
+                    attachment,
                 });
             }
             "draw_order" => {
@@ -892,6 +981,43 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         return Err("DSL rig must define at least one bone".into());
     }
     Ok(spec)
+}
+
+fn parse_hitbox_pts(line: &str, line_no: usize) -> Result<(Vec<Vec2>, String), String> {
+    let idx = line
+        .find("pts=")
+        .ok_or_else(|| format!("line {line_no}: hitbox missing pts=[(x,y),...]"))?;
+    let after = &line[idx + 4..];
+    let (pts_slice, rest_after) = if let Some(after_lb) = after.strip_prefix('[') {
+        let end_rb = after_lb
+            .find(']')
+            .ok_or_else(|| format!("line {line_no}: unclosed '[' in hitbox pts="))?;
+        (&after_lb[..end_rb], &after_lb[end_rb + 1..])
+    } else {
+        let end_ws = after.find(char::is_whitespace).unwrap_or(after.len());
+        (&after[..end_ws], &after[end_ws..])
+    };
+
+    let mut pts = Vec::new();
+    if pts_slice.contains('(') {
+        let mut s = pts_slice;
+        while let Some(open) = s.find('(') {
+            let after_open = &s[open + 1..];
+            let close = after_open
+                .find(')')
+                .ok_or_else(|| format!("line {line_no}: unclosed '(' in hitbox pts="))?;
+            let (x, y) = parse_pair(&after_open[..close], line_no)?;
+            pts.push(Vec2::new(x, y));
+            s = &after_open[close + 1..];
+        }
+    } else {
+        for pair in pts_slice.split(';').filter(|p| !p.trim().is_empty()) {
+            let (x, y) = parse_pair(pair.trim(), line_no)?;
+            pts.push(Vec2::new(x, y));
+        }
+    }
+    let remainder = format!("{} {}", &line[..idx], rest_after);
+    Ok((pts, remainder))
 }
 
 fn parse_param_def_token(tok: &str, line_no: usize) -> Result<ParamDef, String> {
@@ -1351,6 +1477,68 @@ pub fn compile_dsl(
             .insert(&dc.name, Attachment::Clipping(clip));
     }
 
+    // 4d. Compile Spine 4.2 animated polygon hitboxes (`hitbox <slot> pts=[...]`)
+    for hb in &spec.hitboxes {
+        let bone_idx = if let Some(bname) = &hb.bone {
+            skel.find_bone(bname)
+                .ok_or_else(|| format!("hitbox '{}' references unknown bone '{bname}'", hb.slot))?
+        } else if let Some(si) = skel.find_slot(&hb.slot) {
+            skel.slots[si].bone_index
+        } else {
+            0
+        };
+        if let Some(si) = skel.find_slot(&hb.slot) {
+            if skel.slots[si].attachment.is_none() {
+                skel.slots[si].attachment = Some(hb.name.clone());
+            }
+        } else {
+            let mut slot = SlotData::new(&hb.slot, bone_idx);
+            slot.attachment = Some(hb.name.clone());
+            skel.add_slot(slot);
+        }
+
+        let mut bind_indices = Vec::new();
+        for bn in &hb.bind_bones {
+            if let Some(bi) = skel.find_bone(bn) {
+                bind_indices.push(bi);
+            }
+        }
+        let weights = if bind_indices.len() >= 2 {
+            let mut all_w = Vec::with_capacity(hb.vertices.len());
+            for &v in &hb.vertices {
+                let mut inv_ds = Vec::with_capacity(bind_indices.len());
+                let mut sum = 0.0f32;
+                for &bi in &bind_indices {
+                    let bpos = Vec2::new(skel.bind_world[bi].tx, skel.bind_world[bi].ty);
+                    let d = v.distance(bpos).max(1.0);
+                    let w = 1.0 / (d * d);
+                    inv_ds.push((bi, w));
+                    sum += w;
+                }
+                let infs = inv_ds
+                    .into_iter()
+                    .map(|(bi, w)| BoneWeight {
+                        bone_index: bi,
+                        bind_local: skel.inv_bind_world[bi].transform_point(v),
+                        weight: w / sum.max(1e-6),
+                    })
+                    .collect();
+                all_w.push(infs);
+            }
+            all_w
+        } else {
+            Vec::new()
+        };
+        skel.default_skin.insert(
+            &hb.slot,
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: hb.name.clone(),
+                vertices: hb.vertices.clone(),
+                weights,
+            }),
+        );
+    }
+
     // 5. Secondary physics chains
     let mut physics_chains = Vec::new();
     for (idx, pc) in spec.physics.iter().enumerate() {
@@ -1511,6 +1699,97 @@ pub fn compile_dsl(
                     }
                 }
                 clip.add_draw_order(DrawOrderKeyframe::new(dk.time, order));
+            }
+        }
+        // Compile `attach <slot> t=<time> "<name>"|null` keyframes, auto-meshing alternate layers!
+        let mut att_groups: HashMap<usize, Vec<AttachmentKeyframe>> = HashMap::new();
+        for ak in &da.attachments {
+            let si = skel.find_slot(&ak.slot).ok_or_else(|| {
+                format!(
+                    "anim '{}' attach references unknown slot '{}'",
+                    da.name, ak.slot
+                )
+            })?;
+            if let Some(aname) = &ak.attachment
+                && skel.default_skin.get(&ak.slot, aname).is_none()
+                && let Some(alt_layer) = layers.iter().find(|l| l.name == *aname)
+                && let Some(region) = atlas.get_region(aname)
+            {
+                let slot_spec = spec.slots.iter().find(|s| s.name == ak.slot);
+                let bone_idx = skel.slots[si].bone_index;
+                let spacing = slot_spec.map_or(14.0, |s| s.mesh_spacing).max(6.0);
+                let skinning = slot_spec.map_or(SkinningMode::Dqs, |s| s.skinning);
+                let (trimmed, off_x, off_y) = alt_layer.image.trim_transparent(2);
+                let generated = generate_mesh_from_image(
+                    &trimmed,
+                    &MeshGenConfig {
+                        alpha_threshold: 10,
+                        dilate_px: 2,
+                        rdp_epsilon: 1.8,
+                        max_edge_len: spacing,
+                        interior_spacing: spacing,
+                    },
+                );
+                let center_world = slot_spec.and_then(|s| s.at).unwrap_or_else(|| {
+                    let cx = alt_layer.offset_x as f32 + off_x as f32 + trimmed.width as f32 * 0.5
+                        - spec.width * 0.5;
+                    let cy = spec.height * 0.5
+                        - (alt_layer.offset_y as f32 + off_y as f32 + trimmed.height as f32 * 0.5);
+                    Vec2::new(cx, cy)
+                });
+                let world_verts: Vec<Vec2> = generated
+                    .vertices
+                    .iter()
+                    .map(|&p| {
+                        Vec2::new(
+                            center_world.x + (p.x - trimmed.width as f32 * 0.5),
+                            center_world.y + (trimmed.height as f32 * 0.5 - p.y),
+                        )
+                    })
+                    .collect();
+                let mut mesh = MeshAttachment {
+                    name: aname.clone(),
+                    region_name: region.name.clone(),
+                    width: trimmed.width as f32,
+                    height: trimmed.height as f32,
+                    vertices: world_verts,
+                    uvs: generated.uvs,
+                    triangles: generated.triangles,
+                    hull_len: generated.hull_len,
+                    weights: Vec::new(),
+                    skinning,
+                    blendshapes: Vec::new(),
+                    color: Color::WHITE,
+                };
+                let mut bind_indices = Vec::new();
+                if let Some(ss) = slot_spec {
+                    for bn in &ss.bind_bones {
+                        if let Some(bi) = skel.find_bone(bn) {
+                            bind_indices.push(bi);
+                        }
+                    }
+                }
+                if bind_indices.len() <= 1 {
+                    bind_rigid_to_bone(
+                        &skel,
+                        &mut mesh,
+                        bind_indices.first().copied().unwrap_or(bone_idx),
+                    );
+                } else {
+                    auto_bind_weights(&skel, &mut mesh, &bind_indices, &AutoBindConfig::default());
+                }
+                skel.default_skin.insert(&ak.slot, Attachment::Mesh(mesh));
+            }
+            att_groups
+                .entry(si)
+                .or_default()
+                .push(AttachmentKeyframe::new(ak.time, ak.attachment.clone()));
+        }
+        let mut att_slots: Vec<usize> = att_groups.keys().copied().collect();
+        att_slots.sort_unstable();
+        for si in att_slots {
+            if let Some(frames) = att_groups.remove(&si) {
+                clip.add_slot_attachment(si, frames);
             }
         }
         animations.push(clip);
@@ -1860,5 +2139,65 @@ param_grid ParamAngleX(-30..30) {
         let img2 = render_frame(&rig.skeleton, &p2, &atlas, &cfg, None, None, None);
         let c2 = img2.get_pixel(32, 32);
         assert!(c2[2] > 200 && c2[0] < 60, "expected blue on top after draw_order reset, got {c2:?}");
+    }
+
+    #[test]
+    fn dsl_attach_switching_and_hitbox_collision_and_rendering() {
+        use crate::animation::{ApplyParams, MixBlend};
+        use crate::renderer::{RenderConfig, render_frame};
+        use crate::skeleton::SkeletonPose;
+
+        let mut open_img = RgbaImage::new(64, 64);
+        let mut blink_img = RgbaImage::new(64, 64);
+        for y in 20..44 {
+            for x in 20..44 {
+                open_img.set_pixel(x, y, [40, 210, 90, 255]); // green open eye
+                blink_img.set_pixel(x, y, [240, 170, 30, 255]); // gold blink eye
+            }
+        }
+        let layers = vec![
+            LayerImage { name: "eye".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: open_img },
+            LayerImage { name: "eye_blink".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: blink_img },
+        ];
+        let dsl = r#"
+            rig face_box size=64x64 fps=60
+            bone root at 0,0 len=10
+            bone head parent=root at 0,0 len=20
+            slot eye bone=head bind=head spacing=16
+            hitbox hurtbox bone=head pts=[(-10,-10), (10,-10), (10,10), (-10,10)]
+            anim blink duration=1.0 loop=false
+              key head.translate 0.0=(0,0) 0.5=(15,0) 1.0=(15,0)
+              attach eye t=0.25 "eye_blink"
+              attach eye t=0.55 null
+              attach eye t=0.80 "eye"
+        "#;
+        let spec = parse_dsl(dsl).expect("parse attach+hitbox DSL");
+        let (rig, atlas) = compile_dsl(&spec, &layers).expect("compile attach+hitbox DSL");
+        let cfg = RenderConfig { width: 64, height: 64, ssaa: 1, ..Default::default() };
+
+        // t=0.1: setup "eye" (green), hitbox centered at (0,0)
+        let mut p0 = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[0].apply(&rig.skeleton, &mut p0, None, ApplyParams { time: 0.1, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p0.update_world_transforms(&rig.skeleton);
+        let c0 = render_frame(&rig.skeleton, &p0, &atlas, &cfg, None, None, None).get_pixel(32, 32);
+        assert!(c0[1] > 180 && c0[0] < 80, "expected green open eye at t=0.1, got {c0:?}");
+
+        // t=0.35: switched to "eye_blink" (gold)!
+        let mut p1 = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[0].apply(&rig.skeleton, &mut p1, None, ApplyParams { time: 0.35, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p1.update_world_transforms(&rig.skeleton);
+        let c1 = render_frame(&rig.skeleton, &p1, &atlas, &cfg, None, None, None).get_pixel(42, 32);
+        assert!(c1[0] > 200 && c1[1] > 140 && c1[2] < 80, "expected gold blink eye at t=0.35, got {c1:?}");
+
+        // t=0.65: null hides slot (transparent!) & head translated +15 -> hitbox contains (15,0), not (-8,0)
+        let mut p2 = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[0].apply(&rig.skeleton, &mut p2, None, ApplyParams { time: 0.65, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p2.update_world_transforms(&rig.skeleton);
+        let img2 = render_frame(&rig.skeleton, &p2, &atlas, &cfg, None, None, None);
+        assert!(img2.data.chunks_exact(4).all(|px| px[3] == 0), "expected completely hidden slot at t=0.65");
+        let hbs = rig.skeleton.compute_world_hitboxes(&p2);
+        assert_eq!(hbs.len(), 1);
+        assert!(hbs[0].contains_point(Vec2::new(15.0, 0.0)));
+        assert!(!hbs[0].contains_point(Vec2::new(-8.0, 0.0)));
     }
 }

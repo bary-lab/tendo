@@ -467,3 +467,77 @@ fn draw_order_spine_json_skel_render_and_autocrop_sheet_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn slot_attachment_switch_bounding_box_and_html5_hitbox_end_to_end() {
+    let dir = temp_test_dir("att_hb_e2e");
+    let mut idle_img = RgbaImage::new(64, 64);
+    let mut slash_img = RgbaImage::new(64, 64);
+    for y in 20..44 {
+        for x in 20..44 {
+            idle_img.set_pixel(x, y, [50, 200, 120, 255]);
+            slash_img.set_pixel(x, y, [245, 70, 160, 255]);
+        }
+    }
+    let layers = vec![
+        tendo::image::LayerImage { name: "weapon".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: idle_img },
+        tendo::image::LayerImage { name: "weapon_slash".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: slash_img },
+    ];
+    let dsl = r#"
+        rig fighter size=64x64 fps=60
+        bone root at 0,0 len=10
+        bone arm parent=root at 0,0 len=20
+        slot weapon bone=arm bind=arm spacing=16
+        hitbox blade_hb bone=arm pts=[(-8,-8),(8,-8),(8,8),(-8,8)]
+        anim strike duration=1.0 loop=false
+          key arm.translate 0.0=(0,0) 0.5=(12,0) 1.0=(12,0)
+          attach weapon t=0.25 "weapon_slash"
+          attach weapon t=0.60 null
+    "#;
+    let spec = parse_dsl(dsl).expect("parse fighter DSL");
+    let (rig, atlas) = compile_dsl(&spec, &layers).expect("compile fighter DSL");
+
+    // Roundtrip through BOTH Spine 4.2 JSON and binary .skel
+    let json_str = export_spine_bundle(&rig, &atlas, &dir, "fighter").expect("export json");
+    let rt_json = tendo::spine_io::import_spine_json(&json_str, "fighter_json").expect("import json");
+    let skel_bytes = tendo::spine_skel::export_spine_skel(&rig);
+    let rt_skel = tendo::spine_skel::import_spine_skel(&skel_bytes, "fighter_skel").expect("import skel");
+
+    let cfg = RenderConfig { width: 64, height: 64, ssaa: 1, ..Default::default() };
+    for rt in [&rt_json, &rt_skel] {
+        // t=0.1 -> idle green; t=0.4 -> slash magenta; t=0.8 -> hidden (alpha == 0)
+        let mut p0 = tendo::skeleton::SkeletonPose::from_data(&rt.skeleton);
+        rt.animations[0].apply(&rt.skeleton, &mut p0, None, tendo::animation::ApplyParams { time: 0.1, alpha: 1.0, blend: tendo::animation::MixBlend::Replace, bone_mask: None });
+        p0.update_world_transforms(&rt.skeleton);
+        let c0 = tendo::renderer::render_frame(&rt.skeleton, &p0, &atlas, &cfg, None, None, None).get_pixel(32, 32);
+        assert!(c0[1] > 170 && c0[0] < 90, "expected green idle at t=0.1, got {c0:?}");
+
+        let mut p1 = tendo::skeleton::SkeletonPose::from_data(&rt.skeleton);
+        rt.animations[0].apply(&rt.skeleton, &mut p1, None, tendo::animation::ApplyParams { time: 0.4, alpha: 1.0, blend: tendo::animation::MixBlend::Replace, bone_mask: None });
+        p1.update_world_transforms(&rt.skeleton);
+        let c1 = tendo::renderer::render_frame(&rt.skeleton, &p1, &atlas, &cfg, None, None, None).get_pixel(40, 32);
+        assert!(c1[0] > 200 && c1[2] > 120, "expected magenta slash at t=0.4, got {c1:?}");
+
+        let mut p2 = tendo::skeleton::SkeletonPose::from_data(&rt.skeleton);
+        rt.animations[0].apply(&rt.skeleton, &mut p2, None, tendo::animation::ApplyParams { time: 0.8, alpha: 1.0, blend: tendo::animation::MixBlend::Replace, bone_mask: None });
+        p2.update_world_transforms(&rt.skeleton);
+        let img2 = tendo::renderer::render_frame(&rt.skeleton, &p2, &atlas, &cfg, None, None, None);
+        assert!(img2.data.chunks_exact(4).all(|px| px[3] == 0), "expected hidden weapon at t=0.8");
+
+        let hbs = rt.skeleton.compute_world_hitboxes(&p2);
+        assert_eq!(hbs.len(), 1);
+        assert!(hbs[0].contains_point(tendo::math::Vec2::new(12.0, 0.0)));
+        assert!(!hbs[0].contains_point(tendo::math::Vec2::new(-10.0, 0.0)));
+    }
+
+    // HTML5 inspector embeds dashed green Hitbox overlay with zero CDN
+    let (frames, panel) =
+        tendo::export::build_html_inspector_bundle(&rig, &atlas, 0, &cfg, 12.0, 1).expect("html bundle");
+    assert!(panel.overlays.iter().all(|ov| ov.hitboxes.len() == 1));
+    let html = tendo::export::generate_html_preview_with_params(&frames, 4, 12.0, "Fighter", Some(&panel))
+        .expect("gen html");
+    assert!(html.contains("ov-hitbox") && html.contains("setLineDash"));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

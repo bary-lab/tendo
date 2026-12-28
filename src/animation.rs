@@ -118,10 +118,19 @@ impl EventKeyframe {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AttachmentKeyframe {
     pub time: f32,
     pub attachment: Option<String>,
+}
+
+impl AttachmentKeyframe {
+    pub fn new(time: f32, attachment: Option<impl Into<String>>) -> Self {
+        Self {
+            time,
+            attachment: attachment.map(Into::into),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +386,21 @@ impl AnimationClip {
             .push(SlotTwoColorTimeline { slot_index, frames });
     }
 
+    pub fn add_slot_attachment(&mut self, slot_index: usize, mut frames: Vec<AttachmentKeyframe>) {
+        if let Some(existing) = self
+            .slot_attachment
+            .iter_mut()
+            .find(|tl| tl.slot_index == slot_index)
+        {
+            existing.frames.append(&mut frames);
+            existing.frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        } else {
+            frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+            self.slot_attachment
+                .push(SlotAttachmentTimeline { slot_index, frames });
+        }
+    }
+
     pub fn add_draw_order(&mut self, kf: DrawOrderKeyframe) {
         self.draw_order.push(kf);
         self.draw_order.sort_by(|a, b| a.time.total_cmp(&b.time));
@@ -607,20 +631,25 @@ impl AnimationClip {
             }
         }
 
-        // Slot attachment switching
-        for tl in &self.slot_attachment {
-            if tl.slot_index >= pose.slots.len() || tl.frames.is_empty() {
-                continue;
-            }
-            let mut chosen = &tl.frames[0].attachment;
-            for kf in &tl.frames {
-                if kf.time <= t + 1e-6 {
-                    chosen = &kf.attachment;
-                } else {
-                    break;
+        // Slot attachment switching (Spine 4.2 discrete step semantics: keep setup attachment prior to first key)
+        if blend == MixBlend::Replace && a >= 0.5 {
+            for tl in &self.slot_attachment {
+                if tl.slot_index >= pose.slots.len() || tl.frames.is_empty() {
+                    continue;
                 }
+                if t + 1e-6 < tl.frames[0].time {
+                    continue;
+                }
+                let mut chosen = &tl.frames[0].attachment;
+                for kf in &tl.frames {
+                    if kf.time <= t + 1e-6 {
+                        chosen = &kf.attachment;
+                    } else {
+                        break;
+                    }
+                }
+                pose.slots[tl.slot_index].attachment = chosen.clone();
             }
-            pose.slots[tl.slot_index].attachment = chosen.clone();
         }
 
         // Blendshapes

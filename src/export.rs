@@ -295,7 +295,7 @@ pub struct HtmlWarpCageOverlay {
     pub pts: Vec<[f32; 2]>,
 }
 
-/// Per-frame Skeleton Bone + CDT Mesh Wireframe + WarpDeformer Cage overlay data.
+/// Per-frame Skeleton Bone + CDT Mesh Wireframe + WarpDeformer Cage + Hitbox overlay data.
 #[derive(Debug, Clone, Default)]
 pub struct HtmlFrameOverlay {
     /// Bone segments `[x0, y0, x1, y1]` in frame pixel coordinates.
@@ -304,6 +304,8 @@ pub struct HtmlFrameOverlay {
     pub mesh_edges: Vec<[f32; 4]>,
     /// Active `WarpDeformer` lattice cages in frame pixel coordinates.
     pub warp_cages: Vec<HtmlWarpCageOverlay>,
+    /// Active `Attachment::BoundingBox` polygon hitboxes/hurtboxes in frame pixel coordinates.
+    pub hitboxes: Vec<Vec<[f32; 2]>>,
 }
 
 /// Named Skin track descriptor embedded in the HTML5 Canvas inspector.
@@ -436,10 +438,18 @@ pub fn extract_html_frame_overlay(
         });
     }
 
+    // 4. Active Spine 4.2 BoundingBox hitboxes/hurtboxes
+    let hitboxes: Vec<Vec<[f32; 2]>> = skel
+        .compute_world_hitboxes(pose)
+        .into_iter()
+        .map(|hb| hb.vertices.into_iter().map(to_px).collect())
+        .collect();
+
     HtmlFrameOverlay {
         bones,
         mesh_edges,
         warp_cages,
+        hitboxes,
     }
 }
 
@@ -787,10 +797,23 @@ pub fn generate_html_preview_with_params(
                         ])
                     })
                     .collect();
+                let hboxes: Vec<JsonValue> = ov
+                    .hitboxes
+                    .iter()
+                    .map(|poly| {
+                        let mut pflat = Vec::with_capacity(poly.len() * 2);
+                        for pt in poly {
+                            pflat.push(JsonValue::num(pt[0]));
+                            pflat.push(JsonValue::num(pt[1]));
+                        }
+                        JsonValue::Array(pflat)
+                    })
+                    .collect();
                 JsonValue::obj(vec![
                     ("b", JsonValue::Array(bflat)),
                     ("m", JsonValue::Array(mflat)),
                     ("w", JsonValue::Array(cages)),
+                    ("h", JsonValue::Array(hboxes)),
                 ])
             })
             .collect();
@@ -947,6 +970,7 @@ button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}
       <button id="ov-bones">Bones</button>
       <button id="ov-mesh">Mesh</button>
       <button id="ov-warp">Warp</button>
+      <button id="ov-hitbox">Hitbox</button>
     </div>
     <div class="grp" id="fps-grp"><span class="lbl">FPS</span></div>
     <div class="grp" id="bg-grp">
@@ -974,7 +998,7 @@ const metaInfo=document.getElementById("meta-info"),evtToast=document.getElement
 const img=new Image();
 let animN=META.animCount||META.frames.length,skinOff=0;
 let playing=true,curFrame=0,lastEvtFrame=-1,paramFrame=null,curFps=META.fps||60,zoom=1,accum=0,lastTs=0,toastTimer=0;
-let showBones=false,showMesh=false,showWarp=false;
+let showBones=false,showMesh=false,showWarp=false,showHitbox=false;
 scrub.max=Math.max(0,animN-1);
 metaInfo.textContent=META.frameWidth+"x"+META.frameHeight+" | "+animN+" anim frames | Atlas "+META.sheetWidth+"x"+META.sheetHeight;
 const fpsPresets=[...new Set([12,24,30,60,{default_fps}])].sort((a,b)=>a-b);
@@ -1015,6 +1039,7 @@ if(META.overlays&&META.overlays.length){{
   bindOv("ov-bones",()=>showBones,v=>showBones=v);
   bindOv("ov-mesh",()=>showMesh,v=>showMesh=v);
   bindOv("ov-warp",()=>showWarp,v=>showWarp=v);
+  bindOv("ov-hitbox",()=>showHitbox,v=>showHitbox=v);
 }}
 const evtsByFrame=new Map();
 if(META.events&&META.events.length){{
@@ -1044,7 +1069,7 @@ function fireEventsForFrame(fi){{
   }});
 }}
 function drawOverlay(idx){{
-  if(!META.overlays||(!showBones&&!showMesh&&!showWarp))return;
+  if(!META.overlays||(!showBones&&!showMesh&&!showWarp&&!showHitbox))return;
   const ov=META.overlays[idx];if(!ov)return;
   ctx.save();ctx.scale(zoom,zoom);
   if(showMesh&&ov.m&&ov.m.length){{
@@ -1063,6 +1088,18 @@ function drawOverlay(idx){{
       ctx.stroke();
       for(let i=0;i+1<p.length;i+=2){{ctx.beginPath();ctx.arc(p[i],p[i+1],2.4/zoom,0,6.2832);ctx.fill();}}
     }});
+  }}
+  if(showHitbox&&ov.h&&ov.h.length){{
+    ctx.save();
+    ctx.strokeStyle="rgba(74,245,130,0.94)";ctx.fillStyle="rgba(74,245,130,0.14)";
+    ctx.lineWidth=1.5/zoom;ctx.setLineDash([5/zoom,3/zoom]);
+    ov.h.forEach(poly=>{{
+      if(poly.length<6)return;
+      ctx.beginPath();ctx.moveTo(poly[0],poly[1]);
+      for(let i=2;i+1<poly.length;i+=2)ctx.lineTo(poly[i],poly[i+1]);
+      ctx.closePath();ctx.fill();ctx.stroke();
+    }});
+    ctx.restore();
   }}
   if(showBones&&ov.b&&ov.b.length){{
     ctx.strokeStyle="rgba(255,208,86,0.92)";ctx.fillStyle="#60d5ff";ctx.lineWidth=1.6/zoom;
@@ -1663,6 +1700,7 @@ mod html_tests {
                     rows: 2,
                     pts: vec![[2.0, 2.0], [14.0, 2.0], [2.0, 14.0], [14.0, 14.0]],
                 }],
+                hitboxes: vec![vec![[4.0, 4.0], [12.0, 4.0], [12.0, 12.0], [4.0, 12.0]]],
             }],
             skins: vec![
                 HtmlSkinTrack {
@@ -1693,6 +1731,8 @@ mod html_tests {
         assert!(html.contains("ov-bones"));
         assert!(html.contains("ov-mesh"));
         assert!(html.contains("ov-warp"));
+        assert!(html.contains("ov-hitbox"));
+        assert!(html.contains("setLineDash"));
         assert!(html.contains("face_cage"));
         assert!(html.contains("skin-select"));
         assert!(html.contains("cyber_gold"));

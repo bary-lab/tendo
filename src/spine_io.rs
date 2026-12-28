@@ -12,7 +12,10 @@ use crate::atlas::TextureAtlas;
 use crate::constraints::{PositionMode, RotateMode, SpacingMode};
 use crate::json::{JsonValue, parse_json};
 use crate::math::{Aabb, Color, Vec2};
-use crate::skeleton::{Attachment, BlendMode, EventData, InheritMode, MeshAttachment, SkeletonData, Skin};
+use crate::skeleton::{
+    Attachment, BlendMode, BoundingBoxAttachment, EventData, InheritMode, MeshAttachment,
+    SkeletonData, Skin,
+};
 
 const SPINE_VERSION: &str = "4.2.36";
 
@@ -425,6 +428,30 @@ fn serialize_skin(skel: &SkeletonData, skin: &Skin) -> JsonValue {
                         ("type", JsonValue::String("clipping".into())),
                         ("end", JsonValue::String(c.end_slot.clone())),
                         ("vertexCount", JsonValue::int(c.vertices.len() as i64)),
+                        ("vertices", JsonValue::Array(verts)),
+                    ])
+                }
+                Attachment::BoundingBox(bb) => {
+                    let mut verts = Vec::new();
+                    if bb.is_weighted() {
+                        for infs in &bb.weights {
+                            verts.push(JsonValue::int(infs.len() as i64));
+                            for bw in infs {
+                                verts.push(JsonValue::int(bw.bone_index as i64));
+                                verts.push(JsonValue::num(bw.bind_local.x));
+                                verts.push(JsonValue::num(bw.bind_local.y));
+                                verts.push(JsonValue::num(bw.weight));
+                            }
+                        }
+                    } else {
+                        for &v in &bb.vertices {
+                            verts.push(JsonValue::num(v.x));
+                            verts.push(JsonValue::num(v.y));
+                        }
+                    }
+                    JsonValue::obj(vec![
+                        ("type", JsonValue::String("boundingbox".into())),
+                        ("vertexCount", JsonValue::int(bb.vertices.len() as i64)),
                         ("vertices", JsonValue::Array(verts)),
                     ])
                 }
@@ -1372,6 +1399,62 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                                 }),
                             );
                         }
+                        "boundingbox" => {
+                            let v_count = att
+                                .get("vertexCount")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as usize;
+                            let verts_raw = att.get("vertices").and_then(|v| v.as_array());
+                            let mut vertices = Vec::new();
+                            let mut weights = Vec::new();
+                            if let Some(vr) = verts_raw {
+                                if v_count > 0 && vr.len() > v_count * 2 {
+                                    let mut idx = 0usize;
+                                    while idx < vr.len() {
+                                        let cnt = vr[idx].as_i64().unwrap_or(0).max(0) as usize;
+                                        idx += 1;
+                                        let mut infs = Vec::with_capacity(cnt);
+                                        let mut bw_v = Vec2::ZERO;
+                                        for _ in 0..cnt {
+                                            if idx + 3 >= vr.len() {
+                                                break;
+                                            }
+                                            let bi = vr[idx].as_i64().unwrap_or(0).max(0) as usize;
+                                            let lx = vr[idx + 1].as_f64().unwrap_or(0.0) as f32;
+                                            let ly = vr[idx + 2].as_f64().unwrap_or(0.0) as f32;
+                                            let wt = vr[idx + 3].as_f64().unwrap_or(0.0) as f32;
+                                            idx += 4;
+                                            let lp = Vec2::new(lx, ly);
+                                            if bi < skel.bind_world.len() {
+                                                bw_v += skel.bind_world[bi].transform_point(lp) * wt;
+                                            }
+                                            infs.push(BoneWeight {
+                                                bone_index: bi,
+                                                bind_local: lp,
+                                                weight: wt,
+                                            });
+                                        }
+                                        vertices.push(bw_v);
+                                        weights.push(infs);
+                                    }
+                                } else {
+                                    for c in vr.chunks_exact(2) {
+                                        vertices.push(Vec2::new(
+                                            c[0].as_f64().unwrap_or(0.0) as f32,
+                                            c[1].as_f64().unwrap_or(0.0) as f32,
+                                        ));
+                                    }
+                                }
+                            }
+                            parsed_skin.insert(
+                                sname.clone(),
+                                Attachment::BoundingBox(BoundingBoxAttachment {
+                                    name: aname.clone(),
+                                    vertices,
+                                    weights,
+                                }),
+                            );
+                        }
                         "path" => {
                             let verts_raw = att.get("vertices").and_then(|v| v.as_array());
                             let mut vertices = Vec::new();
@@ -2276,5 +2359,86 @@ mod tests {
         assert_eq!(rt.animations[0].draw_order.len(), 2);
         assert_eq!(rt.animations[0].draw_order[0].order.as_deref(), Some(&[2, 1, 0][..]));
         assert!(rt.animations[0].draw_order[1].order.is_none());
+    }
+
+    #[test]
+    fn spine_4_2_attachment_timeline_and_bounding_box_json_roundtrip() {
+        use crate::animation::AttachmentKeyframe;
+        use crate::skeleton::{BoneData, BoneWeight, SlotData};
+
+        let mut skel = SkeletonData::new("att_bb_json");
+        let root = skel.add_bone(BoneData::new("root", None).with_length(20.0));
+        let tip = skel.add_bone(BoneData::new("tip", Some(root)).with_pos(20.0, 0.0));
+        skel.add_slot(SlotData::new("eye", root));
+        skel.add_slot(SlotData::new("hitbox", root));
+        skel.add_slot(SlotData::new("skinned_hb", root));
+        skel.compute_bind_poses();
+
+        skel.default_skin.insert(
+            "hitbox",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "hitbox".into(),
+                vertices: vec![Vec2::new(-8.0, -8.0), Vec2::new(8.0, -8.0), Vec2::new(0.0, 10.0)],
+                weights: Vec::new(),
+            }),
+        );
+        let wverts = vec![Vec2::new(0.0, -5.0), Vec2::new(25.0, -5.0), Vec2::new(25.0, 5.0)];
+        let wweights = vec![
+            vec![BoneWeight { bone_index: root, bind_local: skel.inv_bind_world[root].transform_point(wverts[0]), weight: 1.0 }],
+            vec![BoneWeight { bone_index: tip, bind_local: skel.inv_bind_world[tip].transform_point(wverts[1]), weight: 1.0 }],
+            vec![BoneWeight { bone_index: tip, bind_local: skel.inv_bind_world[tip].transform_point(wverts[2]), weight: 1.0 }],
+        ];
+        skel.default_skin.insert(
+            "skinned_hb",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "skinned_hb".into(),
+                vertices: wverts,
+                weights: wweights,
+            }),
+        );
+
+        let mut clip = AnimationClip::new("blink_strike", 1.0, true);
+        clip.add_slot_attachment(
+            0,
+            vec![
+                AttachmentKeyframe::new(0.2, Some("eye_blink")),
+                AttachmentKeyframe::new(0.5, Option::<String>::None),
+                AttachmentKeyframe::new(0.8, Some("eye")),
+            ],
+        );
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: crate::constraints::ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+        let json_str = export_spine_json_value(&rig).to_json_string(true);
+        assert!(json_str.contains("\"boundingbox\""));
+        assert!(json_str.contains("\"attachment\""));
+        validate_spine_json(&json_str).expect("validate json");
+
+        let rt = import_spine_json(&json_str, "att_bb_rt").expect("import json");
+        assert_eq!(rt.animations[0].slot_attachment.len(), 1);
+        let frames = &rt.animations[0].slot_attachment[0].frames;
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].attachment.as_deref(), Some("eye_blink"));
+        assert_eq!(frames[1].attachment, None);
+        assert_eq!(frames[2].attachment.as_deref(), Some("eye"));
+
+        match rt.skeleton.default_skin.get("hitbox", "hitbox") {
+            Some(Attachment::BoundingBox(bb)) => {
+                assert_eq!(bb.vertices.len(), 3);
+                assert!(!bb.is_weighted());
+            }
+            other => panic!("expected unweighted BoundingBox, got {other:?}"),
+        }
+        match rt.skeleton.default_skin.get("skinned_hb", "skinned_hb") {
+            Some(Attachment::BoundingBox(bb)) => {
+                assert_eq!(bb.vertices.len(), 3);
+                assert!(bb.is_weighted());
+            }
+            other => panic!("expected weighted BoundingBox, got {other:?}"),
+        }
     }
 }

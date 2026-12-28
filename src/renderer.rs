@@ -1109,7 +1109,7 @@ fn render_frame_cached(
                         }
                     }
                 }
-                Attachment::Path(_) => {}
+                Attachment::Path(_) | Attachment::BoundingBox(_) => {}
             }
         }
 
