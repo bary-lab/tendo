@@ -1338,7 +1338,11 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
     };
 
     let root = parse_json(json_str)?;
-    let mut skel = SkeletonData::new(name);
+    let fallback_name = name.into();
+    if is_dragonbones_json(&root) {
+        return import_dragonbones_value(&root, &fallback_name);
+    }
+    let mut skel = SkeletonData::new(fallback_name);
 
     if let Some(sk) = root.get("skeleton") {
         skel.width = sk.get("width").and_then(|v| v.as_f64()).unwrap_or(512.0) as f32;
@@ -2246,6 +2250,348 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
     })
 }
 
+/// Detect whether a parsed JSON document is a DragonBones 5.5 (`*_ske.json`) skeleton file.
+pub fn is_dragonbones_json(val: &JsonValue) -> bool {
+    val.get("armature")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+        && val.get("bones").is_none()
+}
+
+/// Import a DragonBones 5.5 (`*_ske.json`) asset directly into a native Spine-4.2-compatible
+/// `RigAsset`, converting Y-down / clockwise `skX/skY` coordinates cleanly into Spine 4.2
+/// Y-up / counter-clockwise space!
+pub fn import_dragonbones_json(
+    json_str: &str,
+    fallback_name: impl Into<String>,
+) -> Result<RigAsset, String> {
+    let root = parse_json(json_str)?;
+    import_dragonbones_value(&root, &fallback_name.into())
+}
+
+fn db_curve_from_frame(frame: &JsonValue) -> Curve {
+    if let Some(arr) = frame.get("curve").and_then(|v| v.as_array())
+        && arr.len() >= 4
+    {
+        return Curve::Bezier(
+            arr[0].as_f64().unwrap_or(0.0) as f32,
+            arr[1].as_f64().unwrap_or(0.0) as f32,
+            arr[2].as_f64().unwrap_or(1.0) as f32,
+            arr[3].as_f64().unwrap_or(1.0) as f32,
+        );
+    }
+    match frame.get("tweenEasing") {
+        Some(JsonValue::Null) => Curve::Stepped,
+        Some(v) => {
+            let e = v.as_f64().unwrap_or(0.0) as f32;
+            if e.abs() < 1e-4 {
+                Curve::Linear
+            } else if e < 0.0 {
+                Curve::EASE_IN
+            } else if e > 1.0 {
+                Curve::EASE_IN_OUT
+            } else {
+                Curve::EASE_OUT
+            }
+        }
+        None => Curve::Linear,
+    }
+}
+
+fn db_rotation_and_shear(tr: &JsonValue) -> (f32, f32) {
+    let skx = tr.get("skX").and_then(|v| v.as_f64()).map(|v| v as f32);
+    let sky = tr.get("skY").and_then(|v| v.as_f64()).map(|v| v as f32);
+    match (skx, sky) {
+        (Some(x), Some(y)) => (-y, -(x - y)),
+        (Some(x), None) => (-x, 0.0),
+        (None, Some(y)) => (-y, 0.0),
+        (None, None) => (0.0, 0.0),
+    }
+}
+
+fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<RigAsset, String> {
+    use crate::animation::{ScalarKeyframe, Vec2Keyframe};
+    use crate::constraints::ConstraintRig;
+    use crate::skeleton::{BoneData, RegionAttachment, SlotData};
+
+    let arm = root
+        .get("armature")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .ok_or("DragonBones JSON missing armature[0]")?;
+
+    let arm_name = arm
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+    let fps = arm
+        .get("frameRate")
+        .or_else(|| root.get("frameRate"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(24.0)
+        .max(1.0) as f32;
+
+    let mut skel = SkeletonData::new(arm_name);
+    skel.fps = fps;
+    if let Some(aabb) = arm.get("aabb") {
+        skel.width = aabb.get("width").and_then(|v| v.as_f64()).unwrap_or(512.0).abs().max(64.0) as f32;
+        skel.height = aabb.get("height").and_then(|v| v.as_f64()).unwrap_or(512.0).abs().max(64.0) as f32;
+    }
+
+    // 1. Bones (topologically ordered even if source array is out-of-order)
+    let raw_bones = arm
+        .get("bone")
+        .and_then(|v| v.as_array())
+        .ok_or("DragonBones armature missing 'bone' array")?;
+    let mut added = vec![false; raw_bones.len()];
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for (i, b) in raw_bones.iter().enumerate() {
+            if added[i] {
+                continue;
+            }
+            let pname = b.get("parent").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let parent_idx = match pname {
+                None => None,
+                Some(pn) => match skel.find_bone(pn) {
+                    Some(pi) => Some(pi),
+                    None => continue,
+                },
+            };
+            let bname = b.get("name").and_then(|v| v.as_str()).unwrap_or("bone");
+            let mut bd = BoneData::new(bname, parent_idx);
+            bd.length = b.get("length").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            if let Some(tr) = b.get("transform") {
+                bd.x = tr.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                bd.y = -(tr.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
+                let (rot, shy) = db_rotation_and_shear(tr);
+                bd.rotation = rot;
+                bd.shear_y = shy;
+                bd.scale_x = tr.get("scX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                bd.scale_y = tr.get("scY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            }
+            skel.add_bone(bd);
+            added[i] = true;
+            progress = true;
+        }
+    }
+    if skel.bones.is_empty() {
+        return Err("DragonBones armature contains no valid bones".into());
+    }
+    skel.compute_bind_poses();
+
+    // 2. Slots (preserving draw order & displayIndex)
+    let mut slot_display_index: Vec<i32> = Vec::new();
+    if let Some(slots) = arm.get("slot").and_then(|v| v.as_array()) {
+        for s in slots {
+            let sname = s.get("name").and_then(|v| v.as_str()).unwrap_or("slot");
+            let bidx = s
+                .get("parent")
+                .and_then(|v| v.as_str())
+                .and_then(|pn| skel.find_bone(pn))
+                .unwrap_or(0);
+            let mut sd = SlotData::new(sname, bidx);
+            if let Some(bm) = s.get("blendMode").and_then(|v| v.as_str()) {
+                sd.blend = BlendMode::from_str_loose(bm);
+            }
+            if let Some(col) = s.get("color") {
+                sd.color = Color::new(
+                    col.get("rM").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32 / 100.0,
+                    col.get("gM").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32 / 100.0,
+                    col.get("bM").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32 / 100.0,
+                    col.get("aM").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32 / 100.0,
+                );
+            }
+            let d_idx = s.get("displayIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if d_idx < 0 {
+                sd.attachment = None;
+            }
+            slot_display_index.push(d_idx);
+            skel.add_slot(sd);
+        }
+    }
+
+    // 3. Skins & Region Attachments
+    if let Some(skins) = arm.get("skin").and_then(|v| v.as_array()) {
+        for (skin_i, sk) in skins.iter().enumerate() {
+            let raw_name = sk.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let is_default = raw_name.is_empty() || raw_name == "default" || skin_i == 0;
+            let mut parsed = Skin::new(if is_default { "default" } else { raw_name });
+            if let Some(sk_slots) = sk.get("slot").and_then(|v| v.as_array()) {
+                for ss in sk_slots {
+                    let Some(sname) = ss.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Some(displays) = ss.get("display").and_then(|v| v.as_array()) else {
+                        continue;
+                    };
+                    for (di, d) in displays.iter().enumerate() {
+                        let dtype = d.get("type").and_then(|v| v.as_str()).unwrap_or("image");
+                        if dtype != "image" {
+                            continue;
+                        }
+                        let dname = d.get("name").and_then(|v| v.as_str()).unwrap_or(sname);
+                        let rname = d.get("path").and_then(|v| v.as_str()).unwrap_or(dname);
+                        let (mut rx, mut ry, mut rrot, mut sx, mut sy) = (0.0, 0.0, 0.0, 1.0, 1.0);
+                        if let Some(tr) = d.get("transform") {
+                            rx = tr.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            ry = -(tr.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
+                            let (rot, _) = db_rotation_and_shear(tr);
+                            rrot = rot;
+                            sx = tr.get("scX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            sy = tr.get("scY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                        }
+                        let w = d.get("width").and_then(|v| v.as_f64()).unwrap_or(64.0) as f32;
+                        let h = d.get("height").and_then(|v| v.as_f64()).unwrap_or(64.0) as f32;
+                        parsed.insert(
+                            sname,
+                            Attachment::Region(RegionAttachment {
+                                name: dname.to_string(),
+                                region_name: rname.to_string(),
+                                x: rx,
+                                y: ry,
+                                rotation: rrot,
+                                scale_x: sx,
+                                scale_y: sy,
+                                width: w,
+                                height: h,
+                                color: Color::WHITE,
+                            }),
+                        );
+                        if is_default
+                            && let Some(si) = skel.find_slot(sname)
+                            && slot_display_index.get(si).copied().unwrap_or(0) == di as i32
+                        {
+                            skel.slots[si].attachment = Some(dname.to_string());
+                        }
+                    }
+                }
+            }
+            if is_default {
+                skel.default_skin = parsed;
+            } else {
+                skel.add_skin(parsed);
+            }
+        }
+    }
+
+    // 4. Animations (`rotateFrame`, `translateFrame`, `scaleFrame`, and legacy `frame`)
+    let mut animations = Vec::new();
+    if let Some(anims) = arm.get("animation").and_then(|v| v.as_array()) {
+        for a in anims {
+            let aname = a.get("name").and_then(|v| v.as_str()).unwrap_or("anim");
+            let dur_frames = a.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let mut dur_sec = dur_frames / fps;
+            let looped = a.get("playTimes").and_then(|v| v.as_i64()).unwrap_or(0) == 0;
+            let mut clip = AnimationClip::new(aname, dur_sec.max(0.1), looped);
+
+            if let Some(btls) = a.get("bone").and_then(|v| v.as_array()) {
+                for btl in btls {
+                    let Some(bi) = btl
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .and_then(|n| skel.find_bone(n))
+                    else {
+                        continue;
+                    };
+
+                    if let Some(rfs) = btl.get("rotateFrame").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::with_capacity(rfs.len());
+                        let mut cur_f = 0.0f32;
+                        for kf in rfs {
+                            let t = cur_f / fps;
+                            dur_sec = dur_sec.max(t);
+                            let rot_db = kf.get("rotate").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            frames.push(ScalarKeyframe::new(t, -rot_db, db_curve_from_frame(kf)));
+                            cur_f += kf.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        }
+                        if !frames.is_empty() {
+                            clip.add_rotate(bi, frames);
+                        }
+                    }
+
+                    if let Some(tfs) = btl.get("translateFrame").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::with_capacity(tfs.len());
+                        let mut cur_f = 0.0f32;
+                        for kf in tfs {
+                            let t = cur_f / fps;
+                            dur_sec = dur_sec.max(t);
+                            let tx = kf.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let ty = -(kf.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
+                            frames.push(Vec2Keyframe::new(t, tx, ty, db_curve_from_frame(kf)));
+                            cur_f += kf.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        }
+                        if !frames.is_empty() {
+                            clip.add_translate(bi, frames);
+                        }
+                    }
+
+                    if let Some(sfs) = btl.get("scaleFrame").and_then(|v| v.as_array()) {
+                        let mut frames = Vec::with_capacity(sfs.len());
+                        let mut cur_f = 0.0f32;
+                        for kf in sfs {
+                            let t = cur_f / fps;
+                            dur_sec = dur_sec.max(t);
+                            let sx = kf.get("x").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            let sy = kf.get("y").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            frames.push(Vec2Keyframe::new(t, sx, sy, db_curve_from_frame(kf)));
+                            cur_f += kf.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        }
+                        if !frames.is_empty() {
+                            clip.add_scale(bi, frames);
+                        }
+                    }
+
+                    // Legacy DragonBones unified `frame` array fallback
+                    if let Some(ufs) = btl.get("frame").and_then(|v| v.as_array()) {
+                        let mut rf = Vec::new();
+                        let mut tf = Vec::new();
+                        let mut sf = Vec::new();
+                        let mut cur_f = 0.0f32;
+                        for kf in ufs {
+                            let t = cur_f / fps;
+                            dur_sec = dur_sec.max(t);
+                            let curve = db_curve_from_frame(kf);
+                            if let Some(tr) = kf.get("transform") {
+                                let (rot, _) = db_rotation_and_shear(tr);
+                                rf.push(ScalarKeyframe::new(t, rot, curve));
+                                let tx = tr.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                let ty = -(tr.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
+                                tf.push(Vec2Keyframe::new(t, tx, ty, curve));
+                                let sx = tr.get("scX").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                                let sy = tr.get("scY").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                                sf.push(Vec2Keyframe::new(t, sx, sy, curve));
+                            }
+                            cur_f += kf.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        }
+                        if rf.iter().any(|k| k.value.abs() > 1e-4) {
+                            clip.add_rotate(bi, rf);
+                        }
+                        if tf.iter().any(|k| k.x.abs() > 1e-4 || k.y.abs() > 1e-4) {
+                            clip.add_translate(bi, tf);
+                        }
+                        if sf.iter().any(|k| (k.x - 1.0).abs() > 1e-4 || (k.y - 1.0).abs() > 1e-4) {
+                            clip.add_scale(bi, sf);
+                        }
+                    }
+                }
+            }
+
+            clip.duration = dur_sec.max(0.1);
+            animations.push(clip);
+        }
+    }
+
+    Ok(RigAsset {
+        skeleton: skel,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations,
+    })
+}
+
 fn parse_spine_scalar_curve(
     cur: &JsonValue,
     next: Option<&JsonValue>,
@@ -3000,5 +3346,95 @@ mod tests {
             tip_x_post.abs() < tip_x_pre.abs() * 0.4,
             "reset pulse at t=0.60 should snap cape back: pre={tip_x_pre:.2}, post={tip_x_post:.2}"
         );
+    }
+
+    #[test]
+    fn dragonbones_5_5_json_imports_y_up_ccw_and_roundtrips_to_spine_json_and_skel() {
+        let db_json = r#"{
+            "frameRate": 24,
+            "name": "dragon_proj",
+            "version": "5.5",
+            "armature": [{
+                "type": "Armature",
+                "frameRate": 24,
+                "name": "wyvern",
+                "aabb": { "x": -100, "y": -100, "width": 200, "height": 200 },
+                "bone": [
+                    { "name": "root", "transform": { "x": 10, "y": 20, "skX": 0, "skY": 0 } },
+                    { "name": "wing", "parent": "root", "length": 45, "transform": { "x": 15, "y": -30, "skX": 30, "skY": 30, "scX": 1.2, "scY": 0.9 } }
+                ],
+                "slot": [
+                    { "name": "wing_slot", "parent": "wing", "displayIndex": 0, "blendMode": "add" }
+                ],
+                "skin": [{
+                    "name": "",
+                    "slot": [{
+                        "name": "wing_slot",
+                        "display": [{
+                            "name": "wing_img",
+                            "path": "parts/wing_img",
+                            "type": "image",
+                            "transform": { "x": 22, "y": 8, "skX": 15, "skY": 15 }
+                        }]
+                    }]
+                }],
+                "animation": [{
+                    "duration": 24,
+                    "playTimes": 0,
+                    "name": "flap",
+                    "bone": [{
+                        "name": "wing",
+                        "rotateFrame": [
+                            { "duration": 12, "tweenEasing": 0, "rotate": 0 },
+                            { "duration": 12, "tweenEasing": null, "rotate": 45 },
+                            { "duration": 0, "rotate": 0 }
+                        ],
+                        "translateFrame": [
+                            { "duration": 12, "tweenEasing": 0, "x": 0, "y": 0 },
+                            { "duration": 12, "x": 5, "y": 10 },
+                            { "duration": 0, "x": 0, "y": 0 }
+                        ],
+                        "scaleFrame": [
+                            { "duration": 24, "x": 1.0, "y": 1.0 },
+                            { "duration": 0, "x": 1.5, "y": 0.8 }
+                        ]
+                    }]
+                }]
+            }]
+        }"#;
+
+        // Auto-detect via `import_spine_json` AND direct via `import_dragonbones_json`
+        let rig = import_spine_json(db_json, "fallback").expect("auto-import dragonbones");
+        assert_eq!(rig.skeleton.name, "wyvern");
+        assert_eq!(rig.skeleton.bones.len(), 2);
+        // Y-down (10, 20) -> Y-up (10, -20); wing (15, -30, sk=30 CW) -> (15, +30, rot=-30 CCW)
+        assert!((rig.skeleton.bones[0].x - 10.0).abs() < 1e-4);
+        assert!((rig.skeleton.bones[0].y - (-20.0)).abs() < 1e-4);
+        let wing = &rig.skeleton.bones[1];
+        assert!((wing.x - 15.0).abs() < 1e-4 && (wing.y - 30.0).abs() < 1e-4);
+        assert!((wing.rotation - (-30.0)).abs() < 1e-4);
+        assert!((wing.length - 45.0).abs() < 1e-4);
+        assert!((wing.scale_x - 1.2).abs() < 1e-4 && (wing.scale_y - 0.9).abs() < 1e-4);
+        assert_eq!(rig.skeleton.slots[0].blend, BlendMode::Additive);
+        assert_eq!(rig.skeleton.slots[0].attachment.as_deref(), Some("wing_img"));
+
+        // Animation frameRate=24, duration=24 -> 1.0s looped; rotateFrame 45 CW -> -45 CCW at t=0.5s
+        let clip = &rig.animations[0];
+        assert_eq!(clip.name, "flap");
+        assert!(clip.looped && (clip.duration - 1.0).abs() < 1e-4);
+        let rfs = &clip.bone_rotate[0].frames;
+        assert_eq!(rfs.len(), 3);
+        assert!((rfs[1].time - 0.5).abs() < 1e-4 && (rfs[1].value - (-45.0)).abs() < 1e-4);
+        assert_eq!(rfs[1].curve, Curve::Stepped);
+        let tfs = &clip.bone_translate[0].frames;
+        assert!((tfs[1].time - 0.5).abs() < 1e-4 && (tfs[1].x - 5.0).abs() < 1e-4 && (tfs[1].y - (-10.0)).abs() < 1e-4);
+
+        // Migrate losslessly to Spine 4.2 JSON & binary `.skel`!
+        let spine_json = export_spine_json_value(&rig).to_json_string(true);
+        validate_spine_json(&spine_json).expect("migrated spine json valid");
+        let skel_bytes = crate::spine_skel::export_spine_skel(&rig);
+        let rt_skel = crate::spine_skel::import_spine_skel(&skel_bytes, "wyvern_skel").expect("reimport skel");
+        assert!((rt_skel.skeleton.bones[1].rotation - (-30.0)).abs() < 1e-4);
+        assert!((rt_skel.animations[0].bone_rotate[0].frames[1].value - (-45.0)).abs() < 1e-4);
     }
 }

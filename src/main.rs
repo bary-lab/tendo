@@ -99,13 +99,27 @@ fn run_build(args: &[String]) -> Result<(), String> {
     let autofix = has_flag(args, "--autofix");
     let autocrop = has_flag(args, "--autocrop");
 
-    let dsl_text = std::fs::read_to_string(dsl_path).map_err(|e| format!("read {dsl_path}: {e}"))?;
-    let spec = parse_dsl(&dsl_text)?;
-    let src_str = flag_value(args, "--source")
-        .or(spec.source.as_deref())
-        .ok_or("missing artwork source: set `source=...` in DSL or pass --source <dir|psd>")?;
-    let layers = load_layers_from_source(Path::new(src_str))?;
-    let (mut rig, atlas) = compile_dsl(&spec, &layers)?;
+    let (mut rig, atlas) = if dsl_path.ends_with(".json") || dsl_path.ends_with(".skel") {
+        let (r, maybe_atlas) = load_rig_for_inspection(dsl_path, args)?;
+        let a = if let Some(at) = maybe_atlas {
+            at
+        } else if let Some(src_str) = flag_value(args, "--source") {
+            let layers = load_layers_from_source(Path::new(src_str))?;
+            tendo::atlas::pack_atlas(format!("{}.png", r.skeleton.name), &layers, 2, true, false)?
+        } else {
+            tendo::atlas::TextureAtlas::empty(format!("{}.png", r.skeleton.name))
+        };
+        (r, a)
+    } else {
+        let dsl_text =
+            std::fs::read_to_string(dsl_path).map_err(|e| format!("read {dsl_path}: {e}"))?;
+        let spec = parse_dsl(&dsl_text)?;
+        let src_str = flag_value(args, "--source")
+            .or(spec.source.as_deref())
+            .ok_or("missing artwork source: set `source=...` in DSL or pass --source <dir|psd>")?;
+        let layers = load_layers_from_source(Path::new(src_str))?;
+        compile_dsl(&spec, &layers)?
+    };
     if let Some(skin_spec) = flag_value(args, "--skin") {
         apply_skin_flag(&mut rig, skin_spec)?;
     }

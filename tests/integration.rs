@@ -1483,3 +1483,92 @@ fn cli_skin_bake_multi_skin_render_and_texturepacker_aseprite_sheets_end_to_end(
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_dragonbones_5_5_migration_and_motion_qa_audit_end_to_end() {
+    use std::process::Command;
+    use tendo::json::parse_json;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_v4511_e2e");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Multi-bone DragonBones 5.5 asset with intentional loop seam pop + dead leaf bone
+    let db_json = r#"{
+        "frameRate": 30,
+        "name": "mecha_db",
+        "version": "5.5",
+        "armature": [{
+            "type": "Armature",
+            "frameRate": 30,
+            "name": "mecha_bot",
+            "aabb": { "x": -64, "y": -64, "width": 128, "height": 128 },
+            "bone": [
+                { "name": "root", "transform": { "x": 0, "y": 12 } },
+                { "name": "arm", "parent": "root", "length": 36, "transform": { "x": 10, "y": -15, "skX": 45, "skY": 45 } },
+                { "name": "dead_antenna", "parent": "root", "length": 8, "transform": { "x": 0, "y": -30 } }
+            ],
+            "slot": [
+                { "name": "arm_slot", "parent": "arm", "displayIndex": 0 }
+            ],
+            "skin": [{
+                "name": "",
+                "slot": [{
+                    "name": "arm_slot",
+                    "display": [{ "name": "arm_tex", "type": "image", "transform": { "x": 18, "y": 4 } }]
+                }]
+            }],
+            "animation": [{
+                "duration": 30,
+                "playTimes": 0,
+                "name": "punch_pop",
+                "bone": [{
+                    "name": "arm",
+                    "rotateFrame": [
+                        { "duration": 15, "tweenEasing": 0, "rotate": 0 },
+                        { "duration": 15, "tweenEasing": 0, "rotate": 60 },
+                        { "duration": 0, "rotate": 60 }
+                    ]
+                }]
+            }]
+        }]
+    }"#;
+    let db_path = dir.join("mecha_ske.json");
+    fs::write(&db_path, db_json).unwrap();
+
+    // 1. `tendo inspect` auto-detects DragonBones 5.5 & emits `motionQa` with loopPop=true + deadBones=["dead_antenna"]
+    let ins = Command::new(bin)
+        .args(["inspect", db_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("inspect dragonbones");
+    assert!(ins.status.success(), "inspect failed: {}", String::from_utf8_lossy(&ins.stderr));
+    let iv = parse_json(&String::from_utf8_lossy(&ins.stdout)).expect("parse inspect json");
+    assert_eq!(iv.get("name").and_then(|v| v.as_str()), Some("mecha_bot"));
+    assert_eq!(iv.get("bones").and_then(|v| v.as_i64()), Some(3));
+    let qa = iv.get("motionQa").expect("motionQa present");
+    assert_eq!(qa.get("loopPop").and_then(|v| v.as_bool()), Some(true));
+    let dead = qa.get("deadBones").and_then(|v| v.as_array()).expect("deadBones");
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].as_str(), Some("dead_antenna"));
+
+    // 2. 1-command migration via `tendo build mecha_ske.json --formats spine,skel`
+    let dist = dir.join("migrated");
+    let b_out = Command::new(bin)
+        .args(["build", db_path.to_str().unwrap(), "--out", dist.to_str().unwrap(), "--formats", "spine,skel"])
+        .output()
+        .expect("migrate dragonbones");
+    assert!(b_out.status.success(), "build dragonbones failed: {}", String::from_utf8_lossy(&b_out.stderr));
+
+    let sp_json = fs::read_to_string(dist.join("mecha_bot.json")).unwrap();
+    tendo::spine_io::validate_spine_json(&sp_json).expect("migrated Spine JSON valid");
+    let rt = tendo::spine_skel::import_spine_skel(&fs::read(dist.join("mecha_bot.skel")).unwrap(), "rt").unwrap();
+    // Exact Y-up + CCW verification: root y=-12, arm y=+15 & rot=-45, keyframe t=0.5s rot=-60
+    assert!((rt.skeleton.bones[0].y - (-12.0)).abs() < 1e-4);
+    assert!((rt.skeleton.bones[1].y - 15.0).abs() < 1e-4);
+    assert!((rt.skeleton.bones[1].rotation - (-45.0)).abs() < 1e-4);
+    assert!((rt.animations[0].bone_rotate[0].frames[1].time - 0.5).abs() < 1e-4);
+    assert!((rt.animations[0].bone_rotate[0].frames[1].value - (-60.0)).abs() < 1e-4);
+
+    let _ = fs::remove_dir_all(&dir);
+}

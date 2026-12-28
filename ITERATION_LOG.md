@@ -480,3 +480,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **946 KB** (`969,008 B`, `<= 955 KB`), `release` (full): **1,110 KB** (`1,136,912 B`, `<= 1.16 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **117/117 full tests** (93 unit + 15 E2E integration + 9 stress/fuzz) & **93/93 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.11 — DragonBones 5.5 Native Importer & Motion QA Auditor (120+ Tests Milestone!)
+- **DragonBones 5.5 (`*_ske.json`) Native Importer & 1-Command Cross-Format Migration (`src/spine_io.rs`, `src/main.rs`)**:
+  - Implemented pure-Rust `is_dragonbones_json` and `import_dragonbones_json` mapping `armature[0]` to `RigAsset`: exact Y-down → Spine 4.2 Y-up coordinate flip (`-y`), clockwise `skX`/`skY` → counter-clockwise rotation (`-skY`) & shear (`-(skX - skY)`), `length`/`scX`/`scY` and parent-topological hierarchy resolution, slots (`displayIndex`, `blendMode`, `color`), skin region attachments (`skin[].slot[].display`), and frame-rate-scaled animations (`rotateFrame`, `translateFrame`, `scaleFrame`, legacy unified `frame`, `tweenEasing` & cubic `curve`).
+  - Auto-detected `"armature"` JSON transparently inside `import_spine_json` and extended `tendo build` to accept `.json` / `.skel` inputs directly — enabling 1-command migration from DragonBones 5.5 to Spine 4.2 JSON, compact binary `.skel`, Godot 4, Unity 2D, TexturePacker/Aseprite, or interactive HTML5 (verified `< 1e-4` coordinate/rotation/timing accuracy).
+- **Motion QA Auditor (`audit_motion_qa` / `motionQa`) (`src/eval.rs`)**:
+  - Implemented `MotionQaReport` (`LoopSeamIssue`, `AngularSpikeIssue`, `dead_bones`, `empty_slots`) & `IssueKind::AngularVelocitySpike`: detects looped-clip start/end **Loop Seam Pops** (`> 2.0 px` or `> 5.0°`), 60 FPS cadence **Angular Velocity / IK Flip Spikes** (`> 90°/step`), and unreferenced dead leaf bones / empty slots.
+  - Wired backwards-compatible `"motionQa"` telemetry directly into both `tendo eval` (`EvalReport::to_json`) and `tendo inspect --json` (`RigInspection::to_json`) while preserving 100/100 scores across all 3 showcase rigs.
+- **Verified Footprint & Tests (120+ Full Tests Milestone)**:
+  - `release-lite`: **962 KB** (`985,568 B`, `<= 975 KB`), `release` (full): **1,126 KB** (`1,153,488 B`, `<= 1.18 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **120/120 full tests** (95 unit + 16 E2E integration + 9 stress/fuzz) & **95/95 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

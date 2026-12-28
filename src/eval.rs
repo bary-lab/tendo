@@ -39,6 +39,7 @@ pub enum IssueKind {
     SkinningTear,
     BoneHyperStretch,
     LoopSeamPop,
+    AngularVelocitySpike,
     TextureBleedOrUvOob,
     PhysicsUnstable,
 }
@@ -50,10 +51,349 @@ impl IssueKind {
             Self::SkinningTear => "skinning_tear",
             Self::BoneHyperStretch => "bone_hyper_stretch",
             Self::LoopSeamPop => "loop_seam_pop",
+            Self::AngularVelocitySpike => "angular_velocity_spike",
             Self::TextureBleedOrUvOob => "texture_bleed_or_uv_oob",
             Self::PhysicsUnstable => "physics_unstable",
         }
     }
+}
+
+/// Detected loop seam discontinuity between `t = 0` and `t = duration` on a looped clip.
+#[derive(Debug, Clone)]
+pub struct LoopSeamIssue {
+    pub animation: String,
+    pub bone: String,
+    pub pos_delta_px: f32,
+    pub rot_delta_deg: f32,
+}
+
+/// Detected high angular velocity / IK knee-flip spike (`> 90°/step`) between consecutive frames.
+#[derive(Debug, Clone)]
+pub struct AngularSpikeIssue {
+    pub animation: String,
+    pub bone: String,
+    pub time: f32,
+    pub delta_deg: f32,
+}
+
+/// Comprehensive Motion QA audit report (loop seam pops, angular/IK spikes, dead bones & empty slots).
+#[derive(Debug, Clone, Default)]
+pub struct MotionQaReport {
+    pub loop_pop: bool,
+    pub loop_seam_issues: Vec<LoopSeamIssue>,
+    pub angular_spikes: Vec<AngularSpikeIssue>,
+    pub dead_bones: Vec<String>,
+    pub empty_slots: Vec<String>,
+}
+
+impl MotionQaReport {
+    pub fn to_json(&self) -> JsonValue {
+        let seams = JsonValue::Array(
+            self.loop_seam_issues
+                .iter()
+                .map(|s| {
+                    JsonValue::obj(vec![
+                        ("animation", JsonValue::String(s.animation.clone())),
+                        ("bone", JsonValue::String(s.bone.clone())),
+                        ("posDeltaPx", JsonValue::num(s.pos_delta_px)),
+                        ("rotDeltaDeg", JsonValue::num(s.rot_delta_deg)),
+                    ])
+                })
+                .collect(),
+        );
+        let spikes = JsonValue::Array(
+            self.angular_spikes
+                .iter()
+                .map(|s| {
+                    JsonValue::obj(vec![
+                        ("animation", JsonValue::String(s.animation.clone())),
+                        ("bone", JsonValue::String(s.bone.clone())),
+                        ("time", JsonValue::num(s.time)),
+                        ("deltaDeg", JsonValue::num(s.delta_deg)),
+                    ])
+                })
+                .collect(),
+        );
+        let dead = JsonValue::Array(
+            self.dead_bones
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        );
+        let empty = JsonValue::Array(
+            self.empty_slots
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        );
+        JsonValue::obj(vec![
+            ("loopPop", JsonValue::Bool(self.loop_pop)),
+            ("loopSeamIssues", seams),
+            ("angularSpikes", spikes),
+            ("deadBones", dead),
+            ("emptySlots", empty),
+        ])
+    }
+}
+
+/// Run Motion QA diagnostics across all animations, bones, and slots of `rig`:
+/// - Loop Seam Pop (`t=0` vs `t=duration` world position `> 2.0 px` or rotation `> 5.0°`)
+/// - Angular Velocity / IK Flip Spike (`> 90°/step` between consecutive sampled frames)
+/// - Dead leaf bones (unreferenced by slots, weights, constraints, physics, or animations) & empty slots
+pub fn audit_motion_qa(rig: &RigAsset) -> MotionQaReport {
+    use crate::animation::{ApplyParams, MixBlend};
+    use crate::skeleton::SkeletonPose;
+
+    let skel = &rig.skeleton;
+    let n_bones = skel.bones.len();
+    let mut rep = MotionQaReport::default();
+
+    let eval_at = |clip_idx: usize, t: f32| -> SkeletonPose {
+        let mut p = SkeletonPose::from_data(skel);
+        let mut c = rig.constraints.clone();
+        rig.animations[clip_idx].apply(
+            skel,
+            &mut p,
+            Some(&mut c),
+            ApplyParams {
+                time: t,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            },
+        );
+        p.update_world_transforms(skel);
+        c.apply_all(skel, &mut p);
+        p
+    };
+
+    for (ci, clip) in rig.animations.iter().enumerate() {
+        if clip.duration <= 1e-4 {
+            continue;
+        }
+        // 1. Loop seam check (compare world pose at exact t=0 vs t=duration)
+        if clip.looped {
+            let mut p0 = SkeletonPose::from_data(skel);
+            let mut p1 = SkeletonPose::from_data(skel);
+            let mut c0 = rig.constraints.clone();
+            let mut c1 = rig.constraints.clone();
+            let mut non_loop = clip.clone();
+            non_loop.looped = false;
+            non_loop.apply(
+                skel,
+                &mut p0,
+                Some(&mut c0),
+                ApplyParams { time: 0.0, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None },
+            );
+            non_loop.apply(
+                skel,
+                &mut p1,
+                Some(&mut c1),
+                ApplyParams { time: clip.duration, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None },
+            );
+            p0.update_world_transforms(skel);
+            p1.update_world_transforms(skel);
+            c0.apply_all(skel, &mut p0);
+            c1.apply_all(skel, &mut p1);
+
+            for bi in 0..n_bones {
+                let dpos = p0.bones[bi].world_origin().distance(p1.bones[bi].world_origin());
+                let r0 = p0.bones[bi].world.world_rotation_x_deg();
+                let r1 = p1.bones[bi].world.world_rotation_x_deg();
+                let drot = shortest_angle_delta_deg(r0, r1).abs();
+                if dpos > 2.0 || drot > 5.0 {
+                    rep.loop_pop = true;
+                    rep.loop_seam_issues.push(LoopSeamIssue {
+                        animation: clip.name.clone(),
+                        bone: skel.bones[bi].name.clone(),
+                        pos_delta_px: dpos,
+                        rot_delta_deg: drot,
+                    });
+                }
+            }
+        }
+
+        // 2. Angular velocity / IK flip spike check (> 90 deg/step at 60 FPS cadence)
+        let steps = ((clip.duration * 60.0).ceil() as usize).clamp(24, 180);
+        let mut prev_rots: Vec<f32> = eval_at(ci, 0.0)
+            .bones
+            .iter()
+            .map(|b| b.world.world_rotation_x_deg())
+            .collect();
+        let mut worst_spike: Vec<Option<(f32, f32)>> = vec![None; n_bones];
+        for s in 1..=steps {
+            let t = clip.duration * (s as f32 / steps as f32);
+            let p = if s == steps && clip.looped {
+                eval_at(ci, (clip.duration - 1e-4).max(0.0))
+            } else {
+                eval_at(ci, t)
+            };
+            for (bi, bp) in p.bones.iter().enumerate() {
+                let cur_r = bp.world.world_rotation_x_deg();
+                let delta = shortest_angle_delta_deg(prev_rots[bi], cur_r).abs();
+                prev_rots[bi] = cur_r;
+                if delta > 90.0 && worst_spike[bi].is_none_or(|(_, best_d)| delta > best_d) {
+                    worst_spike[bi] = Some((t, delta));
+                }
+            }
+        }
+        for (bi, sp) in worst_spike.into_iter().enumerate() {
+            if let Some((time, delta_deg)) = sp {
+                rep.angular_spikes.push(AngularSpikeIssue {
+                    animation: clip.name.clone(),
+                    bone: skel.bones[bi].name.clone(),
+                    time,
+                    delta_deg,
+                });
+            }
+        }
+    }
+
+    // 3. Dead leaf bones & empty slots
+    let mut bone_used = vec![false; n_bones];
+    if n_bones > 0 {
+        bone_used[0] = true;
+    }
+    for b in &skel.bones {
+        if let Some(pi) = b.parent
+            && pi < n_bones
+        {
+            bone_used[pi] = true;
+        }
+    }
+    for s in &skel.slots {
+        if s.bone_index < n_bones {
+            bone_used[s.bone_index] = true;
+        }
+    }
+    for skin in std::iter::once(&skel.default_skin).chain(skel.skins.iter()) {
+        for att in skin.attachments.values() {
+            match att {
+                Attachment::Mesh(m) => {
+                    for vw in &m.weights {
+                        for bw in vw {
+                            if bw.bone_index < n_bones {
+                                bone_used[bw.bone_index] = true;
+                            }
+                        }
+                    }
+                }
+                Attachment::BoundingBox(bb) => {
+                    for vw in &bb.weights {
+                        for bw in vw {
+                            if bw.bone_index < n_bones {
+                                bone_used[bw.bone_index] = true;
+                            }
+                        }
+                    }
+                }
+                Attachment::Clipping(c) => {
+                    for vw in &c.weights {
+                        for bw in vw {
+                            if bw.bone_index < n_bones {
+                                bone_used[bw.bone_index] = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for ik in &rig.constraints.ik {
+        for &bi in &ik.bones {
+            if bi < n_bones {
+                bone_used[bi] = true;
+            }
+        }
+        if ik.target_bone < n_bones {
+            bone_used[ik.target_bone] = true;
+        }
+    }
+    for fb in &rig.constraints.fabrik {
+        for &bi in &fb.bones {
+            if bi < n_bones {
+                bone_used[bi] = true;
+            }
+        }
+        if fb.target_bone < n_bones {
+            bone_used[fb.target_bone] = true;
+        }
+    }
+    for tc in &rig.constraints.transform {
+        for &bi in &tc.bones {
+            if bi < n_bones {
+                bone_used[bi] = true;
+            }
+        }
+        if tc.target_bone < n_bones {
+            bone_used[tc.target_bone] = true;
+        }
+    }
+    for pc in &rig.constraints.path {
+        for &bi in &pc.bones {
+            if bi < n_bones {
+                bone_used[bi] = true;
+            }
+        }
+    }
+    for ph in &rig.constraints.physics {
+        if ph.bone_index < n_bones {
+            bone_used[ph.bone_index] = true;
+        }
+    }
+    for ch in &rig.physics_chains {
+        for &bi in &ch.bones {
+            if bi < n_bones {
+                bone_used[bi] = true;
+            }
+        }
+    }
+    for clip in &rig.animations {
+        for tl in &clip.bone_rotate {
+            if tl.bone_index < n_bones {
+                bone_used[tl.bone_index] = true;
+            }
+        }
+        for tl in &clip.bone_translate {
+            if tl.bone_index < n_bones {
+                bone_used[tl.bone_index] = true;
+            }
+        }
+        for tl in &clip.bone_scale {
+            if tl.bone_index < n_bones {
+                bone_used[tl.bone_index] = true;
+            }
+        }
+        for tl in &clip.bone_shear {
+            if tl.bone_index < n_bones {
+                bone_used[tl.bone_index] = true;
+            }
+        }
+    }
+    for (bi, &used) in bone_used.iter().enumerate() {
+        if !used {
+            rep.dead_bones.push(skel.bones[bi].name.clone());
+        }
+    }
+
+    for (si, sd) in skel.slots.iter().enumerate() {
+        let has_skin_att = std::iter::once(&skel.default_skin)
+            .chain(skel.skins.iter())
+            .any(|sk| sk.attachments.keys().any(|(s, _)| s == &sd.name));
+        let has_anim_att = rig.animations.iter().any(|c| {
+            c.slot_attachment
+                .iter()
+                .any(|tl| tl.slot_index == si && tl.frames.iter().any(|k| k.attachment.is_some()))
+        });
+        if sd.attachment.is_none() && !has_skin_att && !has_anim_att {
+            rep.empty_slots.push(sd.name.clone());
+        }
+    }
+
+    rep
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +410,7 @@ pub struct EvalReport {
     pub passed: bool,
     pub issues: Vec<EvalIssue>,
     pub fixes_applied: Vec<String>,
+    pub motion_qa: MotionQaReport,
 }
 
 impl EvalReport {
@@ -97,6 +438,7 @@ impl EvalReport {
             ("issueCount", JsonValue::int(self.issues.len() as i64)),
             ("issues", JsonValue::Array(issues_arr)),
             ("fixesApplied", JsonValue::Array(fixes_arr)),
+            ("motionQa", self.motion_qa.to_json()),
         ])
     }
 }
@@ -380,6 +722,19 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
         }
     }
 
+    let motion_qa = audit_motion_qa(rig);
+    for sp in &motion_qa.angular_spikes {
+        issues.push(EvalIssue {
+            kind: IssueKind::AngularVelocitySpike,
+            severity: Severity::Warning,
+            target: format!("{}.{}", sp.animation, sp.bone),
+            message: format!(
+                "angular velocity / IK flip spike {:.1} deg/step at t={:.2}s",
+                sp.delta_deg, sp.time
+            ),
+        });
+    }
+
     let mut penalty = 0u32;
     let mut has_error = false;
     for iss in &issues {
@@ -397,6 +752,7 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
         passed: !has_error && score >= 85,
         issues,
         fixes_applied: Vec::new(),
+        motion_qa,
     }
 }
 
@@ -628,6 +984,7 @@ pub struct RigInspection {
     pub param_grid_count: usize,
     pub warp_deformer_count: usize,
     pub atlas: Option<AtlasTelemetry>,
+    pub motion_qa: MotionQaReport,
 }
 
 impl RigInspection {
@@ -697,6 +1054,7 @@ impl RigInspection {
             ("paramGrids", JsonValue::int(self.param_grid_count as i64)),
             ("warpDeformers", JsonValue::int(self.warp_deformer_count as i64)),
             ("atlas", atlas_val),
+            ("motionQa", self.motion_qa.to_json()),
         ])
     }
 
@@ -753,6 +1111,15 @@ impl RigInspection {
                 a.fill_ratio * 100.0
             );
         }
+        let _ = writeln!(
+            s,
+            "  motionQa:   loopPop={}, seams={}, spikes={}, deadBones={}, emptySlots={}",
+            self.motion_qa.loop_pop,
+            self.motion_qa.loop_seam_issues.len(),
+            self.motion_qa.angular_spikes.len(),
+            self.motion_qa.dead_bones.len(),
+            self.motion_qa.empty_slots.len()
+        );
         s
     }
 }
@@ -876,6 +1243,7 @@ pub fn inspect_rig_with_atlas(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> R
         param_grid_count: skel.param_rig.grids.len(),
         warp_deformer_count: skel.warp_deformers.len(),
         atlas: atlas_tel,
+        motion_qa: audit_motion_qa(rig),
     }
 }
 
@@ -1696,5 +2064,72 @@ mod tests {
         assert_eq!(j.get("pointsDelta").and_then(|v| v.as_i64()), Some(1));
         assert!(d.format_human().contains("+ bone head"));
         assert!(diff_rigs(&old_rig, &old_rig).is_empty());
+    }
+
+    #[test]
+    fn motion_qa_auditor_passes_clean_loop_and_flags_seam_pop_spike_dead_bone_and_empty_slot() {
+        let mut clean_s = SkeletonData::new("clean_runner");
+        let root = clean_s.add_bone(BoneData::new("root", None).with_length(15.0));
+        let leg = clean_s.add_bone(BoneData::new("leg", Some(root)).with_length(25.0));
+        clean_s.add_slot(SlotData::new("leg_slot", leg));
+        clean_s.compute_bind_poses();
+        let mut clean_clip = AnimationClip::new("walk", 1.0, true);
+        clean_clip.add_rotate(
+            leg,
+            vec![
+                ScalarKeyframe::new(0.0, 20.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.5, -20.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.0, 20.0, Curve::Linear),
+            ],
+        );
+        let clean_rig = RigAsset {
+            skeleton: clean_s,
+            constraints: Default::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clean_clip],
+        };
+        let qa_clean = audit_motion_qa(&clean_rig);
+        assert!(!qa_clean.loop_pop, "clean loop should have loop_pop == false");
+        assert!(qa_clean.loop_seam_issues.is_empty());
+        assert!(qa_clean.angular_spikes.is_empty());
+        assert!(qa_clean.dead_bones.is_empty());
+        assert!(qa_clean.empty_slots.is_empty());
+
+        let mut bad_s = SkeletonData::new("buggy_rig");
+        let r = bad_s.add_bone(BoneData::new("root", None).with_length(10.0));
+        let arm = bad_s.add_bone(BoneData::new("arm", Some(r)).with_length(20.0));
+        let _dead = bad_s.add_bone(BoneData::new("unused_leaf", Some(r)).with_length(10.0));
+        let mut empty_sl = SlotData::new("ghost_slot", arm);
+        empty_sl.attachment = None;
+        bad_s.add_slot(empty_sl);
+        bad_s.compute_bind_poses();
+
+        let mut bad_clip = AnimationClip::new("glitch", 1.0, true);
+        bad_clip.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::Stepped),
+                ScalarKeyframe::new(0.5, 140.0, Curve::Linear),
+                ScalarKeyframe::new(1.0, 140.0, Curve::Linear),
+            ],
+        );
+        let bad_rig = RigAsset {
+            skeleton: bad_s,
+            constraints: Default::default(),
+            physics_chains: Vec::new(),
+            animations: vec![bad_clip],
+        };
+        let qa_bad = audit_motion_qa(&bad_rig);
+        assert!(qa_bad.loop_pop, "broken loop must trigger loop_pop == true");
+        assert!(!qa_bad.loop_seam_issues.is_empty());
+        assert!(!qa_bad.angular_spikes.is_empty(), "140° snap must trigger angular spike");
+        assert_eq!(qa_bad.dead_bones, vec!["unused_leaf"]);
+        assert_eq!(qa_bad.empty_slots, vec!["ghost_slot"]);
+
+        let info = inspect_rig(&bad_rig).to_json();
+        assert_eq!(
+            info.get("motionQa").and_then(|m| m.get("loopPop")).and_then(|v| v.as_bool()),
+            Some(true)
+        );
     }
 }
