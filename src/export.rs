@@ -25,6 +25,45 @@ use crate::renderer::{RenderConfig, render_motion_blur_sequence_parallel, render
 use crate::skeleton::{Attachment, SkeletonData, SkeletonPose};
 use crate::skinning::deform_mesh_vertices;
 
+/// Compute the tight union alpha bounding box `(min_x, min_y, crop_w, crop_h)` across all frames.
+/// Returns `(0, 0, src_w, src_h)` if all frames are completely transparent.
+pub fn compute_union_alpha_bounds(frames: &[RgbaImage], alpha_threshold: u8) -> (u32, u32, u32, u32) {
+    let Some(first) = frames.first() else {
+        return (0, 0, 0, 0);
+    };
+    let src_w = first.width;
+    let src_h = first.height;
+    let mut min_x = src_w;
+    let mut min_y = src_h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for frame in frames {
+        let fw = frame.width.min(src_w);
+        let fh = frame.height.min(src_h);
+        for y in 0..fh {
+            let row = (y as usize) * (frame.width as usize) * 4;
+            for x in 0..fw {
+                let a = frame.data.get(row + (x as usize) * 4 + 3).copied().unwrap_or(0);
+                if a >= alpha_threshold {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    found = true;
+                }
+            }
+        }
+    }
+
+    if !found {
+        (0, 0, src_w, src_h)
+    } else {
+        (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+    }
+}
+
 /// Export rendered frames as a tight transparent Sprite Sheet PNG + JSON frame manifest.
 pub fn export_sprite_sheet(
     frames: &[RgbaImage],
@@ -33,13 +72,36 @@ pub fn export_sprite_sheet(
     out_png: impl AsRef<Path>,
     out_json: impl AsRef<Path>,
 ) -> Result<(u32, u32), String> {
+    export_sprite_sheet_ex(frames, cols, fps, false, out_png, out_json)
+}
+
+/// Export rendered frames as a transparent Sprite Sheet PNG + JSON manifest with optional
+/// tight union-alpha auto-cropping (`autocrop = true`), recording TexturePacker / Godot / Unity
+/// `sourceSize`, `spriteSourceSize`, and `pivot` metadata.
+pub fn export_sprite_sheet_ex(
+    frames: &[RgbaImage],
+    cols: usize,
+    fps: f32,
+    autocrop: bool,
+    out_png: impl AsRef<Path>,
+    out_json: impl AsRef<Path>,
+) -> Result<(u32, u32), String> {
     if frames.is_empty() {
         return Err("export_sprite_sheet requires >= 1 frame".into());
     }
     let cols = cols.max(1).min(frames.len());
     let rows = frames.len().div_ceil(cols);
-    let fw = frames[0].width;
-    let fh = frames[0].height;
+    let src_w = frames[0].width;
+    let src_h = frames[0].height;
+    let (crop_x, crop_y, fw, fh) = if autocrop {
+        compute_union_alpha_bounds(frames, 1)
+    } else {
+        (0, 0, src_w, src_h)
+    };
+    let trimmed = fw < src_w || fh < src_h;
+    let pivot_x = (src_w as f32 * 0.5 - crop_x as f32) / fw.max(1) as f32;
+    let pivot_y = (src_h as f32 * 0.5 - crop_y as f32) / fh.max(1) as f32;
+
     let sw = cols as u32 * fw;
     let sh = rows as u32 * fh;
     let mut sheet = RgbaImage::new(sw, sh);
@@ -51,10 +113,16 @@ pub fn export_sprite_sheet(
         let ox = c * fw;
         let oy = r * fh;
         for y in 0..fh {
-            let src_row = (y as usize) * (fw as usize) * 4;
+            let sy = (crop_y + y) as usize;
+            let src_row = (sy * (frame.width as usize) + (crop_x as usize)) * 4;
             let dst_row = (((oy + y) as usize) * (sw as usize) + (ox as usize)) * 4;
-            sheet.data[dst_row..dst_row + (fw as usize) * 4]
-                .copy_from_slice(&frame.data[src_row..src_row + (fw as usize) * 4]);
+            let len = (fw as usize) * 4;
+            if let (Some(src), Some(dst)) = (
+                frame.data.get(src_row..src_row + len),
+                sheet.data.get_mut(dst_row..dst_row + len),
+            ) {
+                dst.copy_from_slice(src);
+            }
         }
         meta_frames.push(JsonValue::obj(vec![
             ("index", JsonValue::int(idx as i64)),
@@ -62,6 +130,39 @@ pub fn export_sprite_sheet(
             ("y", JsonValue::int(oy as i64)),
             ("w", JsonValue::int(fw as i64)),
             ("h", JsonValue::int(fh as i64)),
+            ("trimmed", JsonValue::Bool(trimmed)),
+            (
+                "frame",
+                JsonValue::obj(vec![
+                    ("x", JsonValue::int(ox as i64)),
+                    ("y", JsonValue::int(oy as i64)),
+                    ("w", JsonValue::int(fw as i64)),
+                    ("h", JsonValue::int(fh as i64)),
+                ]),
+            ),
+            (
+                "spriteSourceSize",
+                JsonValue::obj(vec![
+                    ("x", JsonValue::int(crop_x as i64)),
+                    ("y", JsonValue::int(crop_y as i64)),
+                    ("w", JsonValue::int(fw as i64)),
+                    ("h", JsonValue::int(fh as i64)),
+                ]),
+            ),
+            (
+                "sourceSize",
+                JsonValue::obj(vec![
+                    ("w", JsonValue::int(src_w as i64)),
+                    ("h", JsonValue::int(src_h as i64)),
+                ]),
+            ),
+            (
+                "pivot",
+                JsonValue::obj(vec![
+                    ("x", JsonValue::num(pivot_x)),
+                    ("y", JsonValue::num(pivot_y)),
+                ]),
+            ),
             ("durationMs", JsonValue::num(1000.0 / fps.max(1.0))),
         ]));
     }
@@ -83,6 +184,30 @@ pub fn export_sprite_sheet(
         ("sheetHeight", JsonValue::int(sh as i64)),
         ("frameWidth", JsonValue::int(fw as i64)),
         ("frameHeight", JsonValue::int(fh as i64)),
+        ("trimmed", JsonValue::Bool(trimmed)),
+        (
+            "sourceSize",
+            JsonValue::obj(vec![
+                ("w", JsonValue::int(src_w as i64)),
+                ("h", JsonValue::int(src_h as i64)),
+            ]),
+        ),
+        (
+            "spriteSourceSize",
+            JsonValue::obj(vec![
+                ("x", JsonValue::int(crop_x as i64)),
+                ("y", JsonValue::int(crop_y as i64)),
+                ("w", JsonValue::int(fw as i64)),
+                ("h", JsonValue::int(fh as i64)),
+            ]),
+        ),
+        (
+            "pivot",
+            JsonValue::obj(vec![
+                ("x", JsonValue::num(pivot_x)),
+                ("y", JsonValue::num(pivot_y)),
+            ]),
+        ),
         ("fps", JsonValue::num(fps)),
         ("frames", JsonValue::Array(meta_frames)),
     ]);
@@ -1685,6 +1810,61 @@ mod html_tests {
         assert!(html.contains("body_cage"));
         assert!(html.contains("impact"));
         assert!(!html.contains("http://") && !html.contains("https://"));
+    }
+
+    #[test]
+    fn sprite_sheet_autocrop_trims_union_bounds_and_emits_standard_metadata() {
+        let mut f0 = RgbaImage::new(64, 64);
+        let mut f1 = RgbaImage::new(64, 64);
+        for y in 14..38 {
+            for x in 10..30 {
+                f0.set_pixel(x, y, [240, 80, 50, 255]);
+            }
+        }
+        for y in 12..34 {
+            for x in 16..42 {
+                f1.set_pixel(x, y, [60, 180, 240, 255]);
+            }
+        }
+        let bounds = compute_union_alpha_bounds(&[f0.clone(), f1.clone()], 1);
+        assert_eq!(bounds, (10, 12, 32, 26));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tendo_autocrop_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let png_p = tmp.join("sheet.png");
+        let json_p = tmp.join("sheet.json");
+        let (sw, sh) =
+            export_sprite_sheet_ex(&[f0, f1], 2, 24.0, true, &png_p, &json_p).expect("autocrop");
+        assert_eq!((sw, sh), (64, 26));
+
+        let sheet_img = RgbaImage::load_png(&png_p).expect("load sheet png");
+        assert_eq!((sheet_img.width, sheet_img.height), (64, 26));
+        // Frame 0 red pixel at original (10, 14) -> cropped (0, 2)
+        assert_eq!(sheet_img.get_pixel(0, 2), [240, 80, 50, 255]);
+        // Frame 1 blue pixel at original (41, 12) -> cropped (32 + 31, 0) = (63, 0)
+        assert_eq!(sheet_img.get_pixel(63, 0), [60, 180, 240, 255]);
+
+        let raw_json = fs::read_to_string(&json_p).expect("read json");
+        let v = crate::json::parse_json(&raw_json).expect("parse json");
+        assert_eq!(v.get("trimmed").and_then(|x| x.as_bool()), Some(true));
+        let src_sz = v.get("sourceSize").expect("sourceSize");
+        assert_eq!(src_sz.get("w").and_then(|x| x.as_i64()), Some(64));
+        assert_eq!(src_sz.get("h").and_then(|x| x.as_i64()), Some(64));
+        let sss = v.get("spriteSourceSize").expect("spriteSourceSize");
+        assert_eq!(sss.get("x").and_then(|x| x.as_i64()), Some(10));
+        assert_eq!(sss.get("y").and_then(|x| x.as_i64()), Some(12));
+        assert_eq!(sss.get("w").and_then(|x| x.as_i64()), Some(32));
+        assert_eq!(sss.get("h").and_then(|x| x.as_i64()), Some(26));
+        let pv = v.get("pivot").expect("pivot");
+        let px = pv.get("x").and_then(|x| x.as_f64()).expect("pivot.x");
+        let py = pv.get("y").and_then(|x| x.as_f64()).expect("pivot.y");
+        assert!((px - (32.0 - 10.0) / 32.0).abs() < 1e-4, "pivot.x={px}");
+        assert!((py - (32.0 - 12.0) / 26.0).abs() < 1e-4, "pivot.y={py}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

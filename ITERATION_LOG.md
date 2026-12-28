@@ -354,3 +354,18 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **800 KB** (`819,232 B`, `<= 820 KB`), `release` (full): **980 KB** (`1,003,680 B`, `<= 1.05 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **76/76 full tests** (62 unit + 5 E2E integration + 9 stress/fuzz) & **62/62 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings across `full` & `lite`.
+
+## v4.5.1 — Spine 4.2 Animated `drawOrder` Timeline, `--autocrop` Sprite Sheets & CI Queue Optimization
+- **CI Queue Optimization (`.github/workflows/ci.yml`)**:
+  - Removed redundant `tags: ["v*"]` push trigger from `ci.yml` so `release.yml` exclusively handles `v*` tag builds without duplicate CI runs.
+- **Spine 4.2 Animated Slot Draw-Order Timeline (`src/animation.rs`, `src/dsl.rs`, `src/spine_io.rs`, `src/spine_skel.rs`, `src/renderer.rs`)**:
+  - Added `DrawOrderKeyframe` & `AnimationClip::draw_order` with exact LIS-based minimal bijective Spine 4.2 `(slot_index, offset)` encoding/decoding (`to_spine_offsets` / `from_spine_offsets`, verified across all $4! = 24$ permutations), discrete step application into `SkeletonPose::draw_order`, and midpoint cross-fade selection in `blend_poses_shortest_arc`.
+  - Added `.tendo` DSL directive `draw_order t=0.5 [slot_a, slot_b, ...]` (and `draw_order t=0.9 reset`) inside `anim` blocks.
+  - Added bidirectional Spine 4.2 JSON `"drawOrder"` (`"offsets"`) and compact binary `.skel` drawOrder timeline encoding/decoding, verified with pixel-level front/back occlusion swap rendering tests.
+- **Tight Alpha Auto-Crop for Sprite Sheets (`src/export.rs`, `src/main.rs`)**:
+  - Added `compute_union_alpha_bounds` and `export_sprite_sheet_ex(..., autocrop)` + CLI `--autocrop` flag on `tendo build` and `tendo render-spine`.
+  - Computes the tight union non-transparent bounding box across all animation frames, trims wasted margins (saving 30–60%+ GPU texture memory), and emits TexturePacker / Godot / Unity standard `sourceSize`, `spriteSourceSize`, `trimmed`, `frame`, and `pivot` metadata in `spritesheet.json`.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **816 KB** (`835,888 B`, `<= 835 KB`), `release` (full): **996 KB** (`1,020,320 B`, `<= 1.07 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **82/82 full tests** (67 unit + 6 E2E integration + 9 stress/fuzz) & **67/67 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (including `needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

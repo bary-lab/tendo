@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe, Vec2Keyframe};
+use crate::animation::{
+    AnimationClip, Curve, DrawOrderKeyframe, RigAsset, ScalarKeyframe, Vec2Keyframe,
+};
 use crate::atlas::{TextureAtlas, pack_atlas};
 use crate::constraints::{
     ConstraintRig, FabrikConstraintData, IkConstraintData, TransformConstraintData,
@@ -182,11 +184,19 @@ pub struct DslPhysics {
 }
 
 #[derive(Debug, Clone)]
+pub struct DslDrawOrderKey {
+    pub time: f32,
+    /// Ordered slot names (`empty` means reset to setup draw order).
+    pub slots: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DslAnim {
     pub name: String,
     pub duration: f32,
     pub looped: bool,
     pub keys: Vec<DslKeyTrack>,
+    pub draw_orders: Vec<DslDrawOrderKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -747,7 +757,41 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     duration,
                     looped,
                     keys: Vec::new(),
+                    draw_orders: Vec::new(),
                 });
+            }
+            "draw_order" => {
+                let anim = spec
+                    .anims
+                    .last_mut()
+                    .ok_or_else(|| format!("line {line_no}: 'draw_order' outside 'anim' block"))?;
+                if tokens.len() < 3 {
+                    return Err(format!(
+                        "line {line_no}: expected `draw_order t=<time> [slot_a, slot_b, ...]`"
+                    ));
+                }
+                let time_tok = tokens[1]
+                    .strip_prefix("t=")
+                    .or_else(|| tokens[1].strip_prefix("time="))
+                    .unwrap_or(tokens[1]);
+                let time = parse_f32(time_tok, line_no)?;
+                let rest = tokens[2..].join(" ");
+                let rest_trim = rest.trim();
+                let slots = if rest_trim.eq_ignore_ascii_case("reset") || rest_trim == "[]" {
+                    Vec::new()
+                } else {
+                    let inner = rest_trim
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(rest_trim);
+                    inner
+                        .split([',', ' '])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                };
+                anim.draw_orders.push(DslDrawOrderKey { time, slots });
             }
             "key" => {
                 let anim = spec
@@ -1443,6 +1487,32 @@ pub fn compile_dsl(
                 }
             }
         }
+        for dk in &da.draw_orders {
+            if dk.slots.is_empty() {
+                clip.add_draw_order(DrawOrderKeyframe::reset(dk.time));
+            } else {
+                let mut order = Vec::with_capacity(skel.slots.len());
+                let mut seen = vec![false; skel.slots.len()];
+                for sname in &dk.slots {
+                    let si = skel.find_slot(sname).ok_or_else(|| {
+                        format!(
+                            "anim '{}' draw_order references unknown slot '{}'",
+                            da.name, sname
+                        )
+                    })?;
+                    if !seen[si] {
+                        seen[si] = true;
+                        order.push(si);
+                    }
+                }
+                for (si, &was_seen) in seen.iter().enumerate() {
+                    if !was_seen {
+                        order.push(si);
+                    }
+                }
+                clip.add_draw_order(DrawOrderKeyframe::new(dk.time, order));
+            }
+        }
         animations.push(clip);
     }
 
@@ -1734,5 +1804,61 @@ param_grid ParamAngleX(-30..30) {
             v0[bot_idx].x,
             v30[bot_idx].x
         );
+    }
+
+    #[test]
+    fn dsl_draw_order_swaps_rendered_front_back_occlusion_pixels() {
+        use crate::animation::{ApplyParams, MixBlend};
+        use crate::renderer::{RenderConfig, render_frame};
+        use crate::skeleton::SkeletonPose;
+
+        let mut red = RgbaImage::new(64, 64);
+        let mut blue = RgbaImage::new(64, 64);
+        for y in 16..48 {
+            for x in 16..48 {
+                red.set_pixel(x, y, [235, 30, 30, 255]);
+                blue.set_pixel(x, y, [30, 70, 240, 255]);
+            }
+        }
+        let layers = vec![
+            LayerImage { name: "red_back".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: red },
+            LayerImage { name: "blue_front".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: blue },
+        ];
+        let dsl = "
+            rig swap_test size=64x64 fps=60
+            bone root at 0,0 len=10
+            slot red_back bone=root bind=root spacing=16
+            slot blue_front bone=root bind=root spacing=16
+            anim flip duration=1.0 loop=false
+              draw_order t=0.5 [blue_front, red_back]
+              draw_order t=0.9 reset
+        ";
+        let spec = parse_dsl(dsl).expect("parse draw_order DSL");
+        let (rig, atlas) = compile_dsl(&spec, &layers).expect("compile draw_order DSL");
+        let cfg = RenderConfig { width: 64, height: 64, ssaa: 1, ..Default::default() };
+
+        // Before keyframe (t=0.2): setup order [red_back, blue_front] -> blue on top!
+        let mut p0 = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[0].apply(&rig.skeleton, &mut p0, None, ApplyParams { time: 0.2, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p0.update_world_transforms(&rig.skeleton);
+        let img0 = render_frame(&rig.skeleton, &p0, &atlas, &cfg, None, None, None);
+        let c0 = img0.get_pixel(32, 32);
+        assert!(c0[2] > 200 && c0[0] < 60, "expected blue on top before swap, got {c0:?}");
+
+        // After keyframe (t=0.6): draw_order [blue_front, red_back] -> red on top!
+        let mut p1 = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[0].apply(&rig.skeleton, &mut p1, None, ApplyParams { time: 0.6, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p1.update_world_transforms(&rig.skeleton);
+        let img1 = render_frame(&rig.skeleton, &p1, &atlas, &cfg, None, None, None);
+        let c1 = img1.get_pixel(32, 32);
+        assert!(c1[0] > 200 && c1[2] < 60, "expected red on top after draw_order swap, got {c1:?}");
+
+        // After reset keyframe (t=0.95): back to [red_back, blue_front] -> blue on top!
+        let mut p2 = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[0].apply(&rig.skeleton, &mut p2, None, ApplyParams { time: 0.95, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p2.update_world_transforms(&rig.skeleton);
+        let img2 = render_frame(&rig.skeleton, &p2, &atlas, &cfg, None, None, None);
+        let c2 = img2.get_pixel(32, 32);
+        assert!(c2[2] > 200 && c2[0] < 60, "expected blue on top after draw_order reset, got {c2:?}");
     }
 }

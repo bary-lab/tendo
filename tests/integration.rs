@@ -408,3 +408,62 @@ fn svg_import_auto_rig_and_upgraded_html5_inspector_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn draw_order_spine_json_skel_render_and_autocrop_sheet_end_to_end() {
+    let dir = temp_test_dir("draw_order_e2e");
+    let mut back = RgbaImage::new(80, 80);
+    let mut front = RgbaImage::new(80, 80);
+    for y in 24..56 {
+        for x in 24..56 {
+            back.set_pixel(x, y, [240, 40, 40, 255]);
+            front.set_pixel(x, y, [40, 90, 245, 255]);
+        }
+    }
+    let layers = vec![
+        tendo::image::LayerImage { name: "red_layer".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: back },
+        tendo::image::LayerImage { name: "blue_layer".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: front },
+    ];
+    let dsl = "
+        rig occlusion_e2e size=80x80 fps=60
+        bone root at 0,0 len=12
+        slot red_layer bone=root bind=root spacing=16
+        slot blue_layer bone=root bind=root spacing=16
+        anim turn duration=1.0 loop=false
+          key root.rotate 0.0=0 1.0=0
+          draw_order t=0.5 [blue_layer, red_layer]
+    ";
+    let spec = parse_dsl(dsl).expect("parse dsl");
+    let (rig, atlas) = compile_dsl(&spec, &layers).expect("compile dsl");
+
+    // Roundtrip through both Spine 4.2 JSON and binary .skel
+    let json_str = export_spine_bundle(&rig, &atlas, &dir, "occ").expect("export json");
+    let rt_json = tendo::spine_io::import_spine_json(&json_str, "occ_json").expect("import json");
+    let skel_bytes = tendo::spine_skel::export_spine_skel(&rig);
+    let rt_skel = tendo::spine_skel::import_spine_skel(&skel_bytes, "occ_skel").expect("import skel");
+
+    let cfg = RenderConfig { width: 80, height: 80, ssaa: 1, ..Default::default() };
+    for rt in [&rt_json, &rt_skel] {
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, 0));
+        let (poses, _) = rt.bake_sequence(&st, 1.0, 4, 0, false);
+        let frames = render_sequence_parallel(&rt.skeleton, &poses, &atlas, &cfg, None, None, None);
+        // Frame 0 (t=0.0): blue in front; Frame 3 (t=0.75): red in front
+        let px_before = frames[0].get_pixel(40, 40);
+        let px_after = frames[3].get_pixel(40, 40);
+        assert!(px_before[2] > 200 && px_before[0] < 60, "before={px_before:?}");
+        assert!(px_after[0] > 200 && px_after[2] < 60, "after={px_after:?}");
+
+        // Tight alpha auto-crop sprite sheet trims 80x80 down to ~36x36 per frame
+        let spng = dir.join("occ_crop.png");
+        let sjson = dir.join("occ_crop.json");
+        let (sw, sh) =
+            tendo::export::export_sprite_sheet_ex(&frames, 4, 24.0, true, &spng, &sjson)
+                .expect("autocrop sheet");
+        assert!(sw < 80 * 4 && sh < 80, "expected autocrop to shrink sheet, got {sw}x{sh}");
+        let raw = fs::read_to_string(&sjson).unwrap();
+        assert!(raw.contains("\"sourceSize\"") && raw.contains("\"spriteSourceSize\"") && raw.contains("\"pivot\""));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

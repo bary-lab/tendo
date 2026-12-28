@@ -194,7 +194,135 @@ pub struct IkMixTimeline {
     pub frames: Vec<ScalarKeyframe>,
 }
 
-/// Complete animation clip containing bone, slot, blendshape, FFD deform, IK, and event timelines.
+/// Spine 4.2 animated slot draw-order keyframe (discrete step timeline).
+///
+/// `order` is either `None` (reset to setup slot order `0..slots.len()`) or `Some(Vec<usize>)`
+/// storing a full permutation of `0..slots.len()` painted back-to-front.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawOrderKeyframe {
+    pub time: f32,
+    pub order: Option<Vec<usize>>,
+}
+
+impl DrawOrderKeyframe {
+    pub fn new(time: f32, order: Vec<usize>) -> Self {
+        Self {
+            time,
+            order: Some(order),
+        }
+    }
+
+    pub fn reset(time: f32) -> Self {
+        Self { time, order: None }
+    }
+
+    /// Reconstruct a full draw-order permutation from Spine 4.2 `(slot_index, offset)` pairs.
+    pub fn from_spine_offsets(time: f32, slot_count: usize, offsets: &[(usize, i32)]) -> Self {
+        if slot_count == 0 || offsets.is_empty() {
+            return Self::reset(time);
+        }
+        let mut sorted = offsets.to_vec();
+        sorted.sort_by_key(|&(slot_idx, _)| slot_idx);
+        sorted.dedup_by_key(|p| p.0);
+
+        let mut draw_order: Vec<Option<usize>> = vec![None; slot_count];
+        let mut unchanged: Vec<usize> = Vec::with_capacity(slot_count);
+        let mut orig = 0usize;
+        for &(slot_idx, offset) in &sorted {
+            if slot_idx >= slot_count {
+                continue;
+            }
+            while orig < slot_idx {
+                unchanged.push(orig);
+                orig += 1;
+            }
+            let dst = (slot_idx as isize + offset as isize)
+                .clamp(0, (slot_count - 1) as isize) as usize;
+            if draw_order[dst].is_none() {
+                draw_order[dst] = Some(slot_idx);
+            } else {
+                // Collision guard for malformed third-party offsets
+                unchanged.push(slot_idx);
+            }
+            orig = slot_idx + 1;
+        }
+        while orig < slot_count {
+            unchanged.push(orig);
+            orig += 1;
+        }
+
+        let mut u_idx = unchanged.len();
+        for slot in draw_order.iter_mut().rev() {
+            if slot.is_none() && u_idx > 0 {
+                u_idx -= 1;
+                *slot = Some(unchanged[u_idx]);
+            }
+        }
+        let order: Vec<usize> = draw_order
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| s.unwrap_or(i))
+            .collect();
+        Self {
+            time,
+            order: Some(order),
+        }
+    }
+
+    /// Encode this keyframe as minimal lossless Spine 4.2 `(slot_index, offset)` pairs
+    /// using the Longest Increasing Subsequence (LIS) of the target permutation.
+    pub fn to_spine_offsets(&self, slot_count: usize) -> Vec<(usize, i32)> {
+        let Some(order) = &self.order else {
+            return Vec::new();
+        };
+        if slot_count == 0 || order.len() != slot_count {
+            return Vec::new();
+        }
+        if order.iter().enumerate().all(|(i, &s)| i == s) {
+            return Vec::new();
+        }
+
+        // Compute LIS over `order` so unchanged slots stay in ascending index order.
+        let n = order.len();
+        let mut dp = vec![1usize; n];
+        let mut prev = vec![usize::MAX; n];
+        let mut best_len = 0usize;
+        let mut best_end = 0usize;
+        for i in 0..n {
+            for j in 0..i {
+                if order[j] < order[i] && dp[j] + 1 > dp[i] {
+                    dp[i] = dp[j] + 1;
+                    prev[i] = j;
+                }
+            }
+            if dp[i] > best_len {
+                best_len = dp[i];
+                best_end = i;
+            }
+        }
+
+        let mut in_lis = vec![false; slot_count];
+        let mut cur = best_end;
+        while cur != usize::MAX {
+            let s = order[cur];
+            if s < slot_count {
+                in_lis[s] = true;
+            }
+            cur = prev[cur];
+        }
+
+        let mut offsets = Vec::new();
+        for (pos, &slot_idx) in order.iter().enumerate() {
+            if slot_idx < slot_count && !in_lis[slot_idx] {
+                offsets.push((slot_idx, pos as i32 - slot_idx as i32));
+            }
+        }
+        offsets.sort_by_key(|&(slot_idx, _)| slot_idx);
+        offsets
+    }
+}
+
+/// Complete animation clip containing bone, slot, blendshape, FFD deform, IK, draw-order, and event timelines.
 #[derive(Debug, Clone)]
 pub struct AnimationClip {
     pub name: String,
@@ -210,6 +338,7 @@ pub struct AnimationClip {
     pub blendshapes: Vec<BlendShapeTimeline>,
     pub deforms: Vec<DeformTimeline>,
     pub ik_mix: Vec<IkMixTimeline>,
+    pub draw_order: Vec<DrawOrderKeyframe>,
     pub events: Vec<EventKeyframe>,
 }
 
@@ -238,6 +367,7 @@ impl AnimationClip {
             blendshapes: Vec::new(),
             deforms: Vec::new(),
             ik_mix: Vec::new(),
+            draw_order: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -245,6 +375,11 @@ impl AnimationClip {
     pub fn add_slot_two_color(&mut self, slot_index: usize, frames: Vec<TwoColorKeyframe>) {
         self.slot_two_color
             .push(SlotTwoColorTimeline { slot_index, frames });
+    }
+
+    pub fn add_draw_order(&mut self, kf: DrawOrderKeyframe) {
+        self.draw_order.push(kf);
+        self.draw_order.sort_by(|a, b| a.time.total_cmp(&b.time));
     }
 
     pub fn add_event(&mut self, ev: EventKeyframe) {
@@ -532,6 +667,44 @@ impl AnimationClip {
                     && let Some(v) = sample_scalar(&tl.frames, t)
                 {
                     rig.ik[tl.ik_index].mix = lerp_f32(rig.ik[tl.ik_index].mix, v, a);
+                }
+            }
+        }
+
+        // Animated slot draw-order timeline (discrete step, Spine 4.2 semantics)
+        if !self.draw_order.is_empty()
+            && blend == MixBlend::Replace
+            && a >= 0.5
+            && t + 1e-6 >= self.draw_order[0].time
+        {
+            let mut chosen = &self.draw_order[0];
+            for kf in &self.draw_order {
+                if kf.time <= t + 1e-6 {
+                    chosen = kf;
+                } else {
+                    break;
+                }
+            }
+            let n_slots = skel.slots.len();
+            match &chosen.order {
+                Some(ord) => {
+                    pose.draw_order.clear();
+                    let mut seen = vec![false; n_slots];
+                    for &si in ord {
+                        if si < n_slots && !seen[si] {
+                            seen[si] = true;
+                            pose.draw_order.push(si);
+                        }
+                    }
+                    for (si, &was_seen) in seen.iter().enumerate() {
+                        if !was_seen {
+                            pose.draw_order.push(si);
+                        }
+                    }
+                }
+                None => {
+                    pose.draw_order.clear();
+                    pose.draw_order.extend(0..n_slots);
                 }
             }
         }
@@ -915,6 +1088,12 @@ fn blend_poses_shortest_arc(
         };
     }
 
+    out.draw_order = if a < 0.5 {
+        from.draw_order.clone()
+    } else {
+        to.draw_order.clone()
+    };
+
     // Blend FFD vertex offset maps across union of active deformed attachments
     out.ffd_offsets.clear();
     for (k, v0) in &from.ffd_offsets {
@@ -1213,5 +1392,54 @@ mod tests {
         // FFD vertex midpoint between (10, 0) and (0, 20) -> (5, 10)
         let ffd = &pose.ffd_offsets[&("body".to_string(), "body".to_string())];
         assert!(ffd[0].distance(Vec2::new(5.0, 10.0)) < 1e-3);
+    }
+
+    #[test]
+    fn draw_order_spine_offsets_exact_roundtrip_for_all_permutations_and_runtime_apply() {
+        // Exhaustively verify all 4! = 24 permutations roundtrip bijectively via LIS offsets
+        let mut perms: Vec<Vec<usize>> = Vec::new();
+        for a in 0..4 {
+            for b in 0..4 {
+                if b == a { continue; }
+                for c in 0..4 {
+                    if c == a || c == b { continue; }
+                    let d = 6 - a - b - c;
+                    perms.push(vec![a, b, c, d]);
+                }
+            }
+        }
+        assert_eq!(perms.len(), 24);
+        for perm in perms {
+            let kf = DrawOrderKeyframe::new(0.5, perm.clone());
+            let offsets = kf.to_spine_offsets(4);
+            let rt = DrawOrderKeyframe::from_spine_offsets(0.5, 4, &offsets);
+            let recovered = rt.order.unwrap_or_else(|| vec![0, 1, 2, 3]);
+            assert_eq!(recovered, perm, "failed LIS offset roundtrip for {perm:?} (offsets={offsets:?})");
+        }
+
+        // Verify runtime draw_order application and reset
+        use crate::skeleton::SlotData;
+        let mut skel = SkeletonData::new("do_test");
+        let root = skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("cape", root));
+        skel.add_slot(SlotData::new("torso", root));
+        skel.add_slot(SlotData::new("arm", root));
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("turn", 1.0, false);
+        clip.add_draw_order(DrawOrderKeyframe::new(0.4, vec![2, 1, 0]));
+        clip.add_draw_order(DrawOrderKeyframe::reset(0.8));
+
+        let mut pose = SkeletonPose::from_data(&skel);
+        clip.apply(&skel, &mut pose, None, ApplyParams { time: 0.2, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        assert_eq!(pose.draw_order, vec![0, 1, 2]);
+
+        pose.set_to_setup_pose(&skel);
+        clip.apply(&skel, &mut pose, None, ApplyParams { time: 0.5, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        assert_eq!(pose.draw_order, vec![2, 1, 0]);
+
+        pose.set_to_setup_pose(&skel);
+        clip.apply(&skel, &mut pose, None, ApplyParams { time: 0.9, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        assert_eq!(pose.draw_order, vec![0, 1, 2]);
     }
 }

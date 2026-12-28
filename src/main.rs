@@ -13,9 +13,11 @@ use tendo::export::export_apng_file;
 use tendo::export::export_gif_file;
 #[cfg(feature = "mp4")]
 use tendo::export::export_video_ffmpeg;
+#[cfg(feature = "vector-synth")]
+use tendo::export::export_sprite_sheet;
 use tendo::export::{
     build_html_inspector_bundle, export_html_preview_with_params, export_png_sequence,
-    export_sprite_sheet,
+    export_sprite_sheet_ex,
 };
 use tendo::lipsync::{
     LipSyncConfig, generate_lipsync_clip, lipsync_to_json, lipsync_to_tendo_dsl,
@@ -36,7 +38,7 @@ fn print_help() {
 
 USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--formats spine,skel,sheet,html,apng,gif,mp4,contact,wireframe] [--autofix]
+                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--autocrop] [--formats spine,skel,sheet,html,apng,gif,mp4,contact,wireframe] [--autofix]
   tendo auto-rig     <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]
   tendo import-svg   <character.svg> --out <layers_dir> [--size 512] [--auto-rig] [--rig-out <rig.tendo>] [--fps 60]
   tendo lipsync      <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
@@ -79,6 +81,7 @@ fn run_build(args: &[String]) -> Result<(), String> {
         .unwrap_or(1);
     let formats = flag_value(args, "--formats").unwrap_or("spine,sheet,contact,wireframe");
     let autofix = has_flag(args, "--autofix");
+    let autocrop = has_flag(args, "--autocrop");
 
     let dsl_text = std::fs::read_to_string(dsl_path).map_err(|e| format!("read {dsl_path}: {e}"))?;
     let spec = parse_dsl(&dsl_text)?;
@@ -191,8 +194,13 @@ fn run_build(args: &[String]) -> Result<(), String> {
             if want("sheet") {
                 let spng = out_p.join(format!("{}_{}_spritesheet.png", rig.skeleton.name, clip.name));
                 let sjson = out_p.join(format!("{}_{}_spritesheet.json", rig.skeleton.name, clip.name));
-                export_sprite_sheet(&frames, 8, fps as f32, &spng, &sjson)?;
-                println!("  exported Sprite Sheet -> {}", spng.display());
+                let (sw, sh) =
+                    export_sprite_sheet_ex(&frames, 8, fps as f32, autocrop, &spng, &sjson)?;
+                println!(
+                    "  exported Sprite Sheet -> {} ({sw}x{sh}{})",
+                    spng.display(),
+                    if autocrop { ", autocrop" } else { "" }
+                );
             }
             if want("html") {
                 let hpath = out_p.join(format!("{}_{}_preview.html", rig.skeleton.name, clip.name));
@@ -261,6 +269,7 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         .unwrap_or(2);
     let formats = flag_value(args, "--formats").unwrap_or("contact,wireframe");
     let autofix = has_flag(args, "--autofix");
+    let autocrop = has_flag(args, "--autocrop");
 
     let stem = Path::new(json_path)
         .file_stem()
@@ -355,10 +364,11 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
             None,
         );
         if want("sheet") {
-            export_sprite_sheet(
+            export_sprite_sheet_ex(
                 &frames,
                 8,
                 fps as f32,
+                autocrop,
                 out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
                 out_p.join(format!("{stem}_{}_spritesheet.json", clip.name)),
             )?;

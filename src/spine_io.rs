@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::animation::{AnimationClip, Curve, RigAsset, sample_scalar};
+use crate::animation::{AnimationClip, Curve, DrawOrderKeyframe, RigAsset, sample_scalar};
 use crate::atlas::TextureAtlas;
 use crate::constraints::{PositionMode, RotateMode, SpacingMode};
 use crate::json::{JsonValue, parse_json};
@@ -829,7 +829,35 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
         anim_obj.push(("ik".into(), JsonValue::Object(ik_entries)));
     }
 
-    // 5. Event keyframes
+    // 5. DrawOrder keyframes (Spine 4.2 "drawOrder")
+    if !clip.draw_order.is_empty() {
+        let do_keys: Vec<JsonValue> = clip
+            .draw_order
+            .iter()
+            .map(|kf| {
+                let mut entry = vec![("time", JsonValue::num(kf.time))];
+                let offsets = kf.to_spine_offsets(skel.slots.len());
+                if !offsets.is_empty() {
+                    let off_arr: Vec<JsonValue> = offsets
+                        .into_iter()
+                        .filter_map(|(si, off)| {
+                            skel.slots.get(si).map(|s| {
+                                JsonValue::obj(vec![
+                                    ("slot", JsonValue::String(s.name.clone())),
+                                    ("offset", JsonValue::int(off as i64)),
+                                ])
+                            })
+                        })
+                        .collect();
+                    entry.push(("offsets", JsonValue::Array(off_arr)));
+                }
+                JsonValue::obj(entry)
+            })
+            .collect();
+        anim_obj.push(("drawOrder".into(), JsonValue::Array(do_keys)));
+    }
+
+    // 6. Event keyframes
     if !clip.events.is_empty() {
         let ev_keys: Vec<JsonValue> = clip
             .events
@@ -1755,6 +1783,39 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                 }
             }
 
+            // DrawOrder keyframes (Spine 4.2 "drawOrder")
+            if let Some(do_arr) = aval
+                .get("drawOrder")
+                .or_else(|| aval.get("draworder"))
+                .and_then(|v| v.as_array())
+            {
+                for k in do_arr {
+                    let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    duration = duration.max(t);
+                    if let Some(off_arr) = k.get("offsets").and_then(|v| v.as_array())
+                        && !off_arr.is_empty()
+                    {
+                        let mut pairs = Vec::with_capacity(off_arr.len());
+                        for item in off_arr {
+                            if let Some(sname) = item.get("slot").and_then(|v| v.as_str())
+                                && let Some(si) = skel.find_slot(sname)
+                            {
+                                let off =
+                                    item.get("offset").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                pairs.push((si, off));
+                            }
+                        }
+                        clip.add_draw_order(DrawOrderKeyframe::from_spine_offsets(
+                            t,
+                            skel.slots.len(),
+                            &pairs,
+                        ));
+                    } else {
+                        clip.add_draw_order(DrawOrderKeyframe::reset(t));
+                    }
+                }
+            }
+
             // Event keyframes
             if let Some(ev_arr) = aval.get("events").and_then(|v| v.as_array()) {
                 for k in ev_arr {
@@ -2184,5 +2245,36 @@ mod tests {
         ] {
             assert!((a - b).abs() < 1e-4, "physics JSON field '{label}' drifted: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn spine_4_2_draw_order_json_roundtrip() {
+        use crate::skeleton::{BoneData, SlotData};
+        let mut skel = SkeletonData::new("do_json");
+        let root = skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("cape", root));
+        skel.add_slot(SlotData::new("torso", root));
+        skel.add_slot(SlotData::new("weapon", root));
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("spin", 1.0, true);
+        clip.add_draw_order(DrawOrderKeyframe::new(0.4, vec![2, 1, 0]));
+        clip.add_draw_order(DrawOrderKeyframe::reset(0.9));
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: crate::constraints::ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+        let json_str = export_spine_json_value(&rig).to_json_string(true);
+        assert!(json_str.contains("\"drawOrder\""));
+        assert!(json_str.contains("\"offsets\""));
+        validate_spine_json(&json_str).expect("validate drawOrder json");
+
+        let rt = import_spine_json(&json_str, "do_json_rt").expect("import drawOrder json");
+        assert_eq!(rt.animations[0].draw_order.len(), 2);
+        assert_eq!(rt.animations[0].draw_order[0].order.as_deref(), Some(&[2, 1, 0][..]));
+        assert!(rt.animations[0].draw_order[1].order.is_none());
     }
 }

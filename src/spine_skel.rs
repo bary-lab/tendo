@@ -16,8 +16,9 @@ use std::path::Path;
 
 use crate::animation::{
     AnimationClip, AttachmentKeyframe, ColorKeyframe, Curve, DeformKeyframe, DeformTimeline,
-    EventKeyframe, IkMixTimeline, RigAsset, ScalarKeyframe, SlotAttachmentTimeline,
-    SlotColorTimeline, SlotTwoColorTimeline, TwoColorKeyframe, Vec2Keyframe, sample_scalar,
+    DrawOrderKeyframe, EventKeyframe, IkMixTimeline, RigAsset, ScalarKeyframe,
+    SlotAttachmentTimeline, SlotColorTimeline, SlotTwoColorTimeline, TwoColorKeyframe,
+    Vec2Keyframe, sample_scalar,
 };
 use crate::atlas::TextureAtlas;
 use crate::constraints::{
@@ -1053,7 +1054,19 @@ fn write_animation(
         }
     }
 
-    // 5. Event timeline
+    // 5. DrawOrder timeline
+    w.write_varint(clip.draw_order.len() as i32, true);
+    for kf in &clip.draw_order {
+        w.write_f32(kf.time);
+        let offsets = kf.to_spine_offsets(skel.slots.len());
+        w.write_varint(offsets.len() as i32, true);
+        for (slot_idx, off) in offsets {
+            w.write_varint(slot_idx as i32, true);
+            w.write_varint(off, false);
+        }
+    }
+
+    // 6. Event timeline
     w.write_varint(clip.events.len() as i32, true);
     for ev in &clip.events {
         let ev_idx = all_events
@@ -1833,7 +1846,30 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
         });
     }
 
-    // 5. Event timeline
+    // 5. DrawOrder timeline
+    let do_cnt = r.read_count(65_536, "drawOrder frames")?;
+    for _ in 0..do_cnt {
+        let t = r.read_f32()?;
+        let off_cnt = r.read_count(16_384, "drawOrder offsets")?;
+        let mut pairs = Vec::with_capacity(off_cnt);
+        for _ in 0..off_cnt {
+            let slot_idx = r.read_count(skel.slots.len().max(1), "drawOrder slot")?;
+            let off = r.read_varint(false)?;
+            pairs.push((slot_idx, off));
+        }
+        duration = duration.max(t);
+        if pairs.is_empty() {
+            clip.add_draw_order(DrawOrderKeyframe::reset(t));
+        } else {
+            clip.add_draw_order(DrawOrderKeyframe::from_spine_offsets(
+                t,
+                skel.slots.len(),
+                &pairs,
+            ));
+        }
+    }
+
+    // 6. Event timeline
     let ev_cnt = r.read_count(65_536, "event frames")?;
     for _ in 0..ev_cnt {
         let t = r.read_f32()?;
@@ -2279,5 +2315,34 @@ mod tests {
         ] {
             assert!((a - b).abs() < 1e-6, "physics .skel field '{label}' drifted: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn test_spine_skel_draw_order_roundtrip() {
+        let mut skel = SkeletonData::new("do_skel");
+        let root = skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("cape", root));
+        skel.add_slot(SlotData::new("torso", root));
+        skel.add_slot(SlotData::new("arm", root));
+        skel.add_slot(SlotData::new("sword", root));
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("turn_around", 1.2, true);
+        clip.add_draw_order(DrawOrderKeyframe::new(0.3, vec![3, 0, 2, 1]));
+        clip.add_draw_order(DrawOrderKeyframe::reset(0.9));
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+        let bytes = export_spine_skel(&rig);
+        let rt = import_spine_skel(&bytes, "do_skel_rt").expect("import drawOrder skel");
+        assert_eq!(rt.animations[0].draw_order.len(), 2);
+        assert!((rt.animations[0].draw_order[0].time - 0.3).abs() < 1e-5);
+        assert_eq!(rt.animations[0].draw_order[0].order.as_deref(), Some(&[3, 0, 2, 1][..]));
+        assert!((rt.animations[0].draw_order[1].time - 0.9).abs() < 1e-5);
+        assert!(rt.animations[0].draw_order[1].order.is_none());
     }
 }
