@@ -625,3 +625,125 @@ fn point_attachment_and_cli_inspect_json_across_tendo_json_and_skel() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_diff_and_godot_spriteframes_tres_export_end_to_end() {
+    use std::process::Command;
+
+    let dir = temp_test_dir("diff_godot_e2e");
+    let v1_dsl = r#"
+        rig hero_v1 size=64x64 fps=30
+        bone root at 0,0 len=10
+        bone torso parent=root at 0,10 len=20
+        anim idle duration=1.0 loop=true
+          key torso.rotate 0.0=0 0.5=5 1.0=0
+    "#;
+    let v2_dsl = r#"
+        rig hero_v2 size=64x64 fps=30
+        bone root at 0,0 len=10
+        bone torso parent=root at 0,12 len=20
+        bone head parent=torso at 0,22 len=14
+        point vfx bone=head at=(0,14) rot=0
+        anim idle duration=1.4 loop=true
+          key torso.rotate 0.0=0 0.7=6 1.4=0
+        anim attack duration=0.6 loop=false
+          key head.rotate 0.0=0 0.3=-12 0.6=0
+    "#;
+    let p1 = dir.join("v1.tendo");
+    let p2 = dir.join("v2.tendo");
+    fs::write(&p1, v1_dsl).unwrap();
+    fs::write(&p2, v2_dsl).unwrap();
+
+    // Also export v1 to .json and v2 to .skel to verify cross-format `tendo diff`!
+    let (r1, a1) = compile_dsl(&parse_dsl(v1_dsl).unwrap(), &[]).unwrap();
+    let (r2, a2) = compile_dsl(&parse_dsl(v2_dsl).unwrap(), &[]).unwrap();
+    export_spine_bundle(&r1, &a1, &dir, "v1").unwrap();
+    tendo::spine_skel::export_spine_skel_bundle(&r2, &a2, &dir, "v2").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    for (old_p, new_p) in [
+        (p1.clone(), p2.clone()),
+        (dir.join("v1.json"), dir.join("v2.skel")),
+    ] {
+        let out = Command::new(bin)
+            .args(["diff", old_p.to_str().unwrap(), new_p.to_str().unwrap(), "--json"])
+            .output()
+            .expect("run tendo diff");
+        assert!(
+            out.status.success(),
+            "tendo diff failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = parse_json(&String::from_utf8_lossy(&out.stdout)).expect("valid diff json");
+        assert_eq!(v.get("identical").and_then(|x| x.as_bool()), Some(false));
+        assert_eq!(v.get("pointsDelta").and_then(|x| x.as_i64()), Some(1));
+        assert_eq!(
+            v.get("bones")
+                .and_then(|b| b.get("added"))
+                .and_then(|a| a.as_array())
+                .map(|a| a.len()),
+            Some(1)
+        );
+        assert_eq!(
+            v.get("animations")
+                .and_then(|a| a.get("added"))
+                .and_then(|a| a.as_array())
+                .map(|a| a.len()),
+            Some(1)
+        );
+    }
+
+    // Build with `--formats godot --autocrop` via real CLI!
+    let layers_dir = dir.join("layers");
+    fs::create_dir_all(&layers_dir).unwrap();
+    let mut img = RgbaImage::new(64, 64);
+    for y in 16..48 {
+        for x in 16..48 {
+            img.set_pixel(x, y, [80, 190, 250, 255]);
+        }
+    }
+    img.save_png(layers_dir.join("body.png")).unwrap();
+    let godot_dsl = dir.join("godot_bot.tendo");
+    fs::write(
+        &godot_dsl,
+        format!(
+            "rig gbot size=64x64 fps=24 source={}\nbone root at 0,0 len=12\nslot body bone=root bind=root spacing=16\nanim walk duration=0.5 loop=true\n  key root.rotate 0.0=0 0.25=10 0.5=0\n",
+            portable_path(&layers_dir)
+        ),
+    )
+    .unwrap();
+    let out_dir = dir.join("godot_out");
+    let build_out = Command::new(bin)
+        .args([
+            "build",
+            godot_dsl.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--fps",
+            "12",
+            "--ssaa",
+            "1",
+            "--autocrop",
+            "--formats",
+            "godot",
+        ])
+        .output()
+        .expect("run tendo build --formats godot");
+    assert!(
+        build_out.status.success(),
+        "tendo build --formats godot failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let tres_path = out_dir.join("gbot_walk_spriteframes.tres");
+    let png_path = out_dir.join("gbot_walk_spritesheet.png");
+    assert!(tres_path.exists() && png_path.exists());
+    let tres = fs::read_to_string(&tres_path).unwrap();
+    assert!(tres.contains("[gd_resource type=\"SpriteFrames\""));
+    assert!(tres.contains("format=3]"));
+    assert!(tres.contains("path=\"res://gbot_walk_spritesheet.png\""));
+    assert!(tres.contains("\"name\": &\"walk\""));
+    assert!(tres.contains("\"speed\": 12.00"));
+    assert!(tres.contains("margin = Rect2("));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -140,7 +140,7 @@ fn sanitize_ident(raw: &str, used: &mut HashSet<String>) -> String {
 
 fn classify_role(name: &str, centroid_x: f32, ref_center_x: f32) -> SemanticRole {
     let s = name.to_ascii_lowercase();
-    let has = |keys: &[&str]| keys.iter().any(|k| s.contains(k));
+    let has = |keys: &str| keys.split('|').any(|k| s.contains(k));
 
     let is_left_hint = s.ends_with("_l")
         || s.contains("_l_")
@@ -153,41 +153,28 @@ fn classify_role(name: &str, centroid_x: f32, ref_center_x: f32) -> SemanticRole
         || s.contains("front")
         || s.starts_with("r_");
 
-    if has(&[
-        "eye", "sclera", "iris", "eyelid", "brow", "mouth", "nose", "blush", "glasses", "visor",
-    ]) {
+    if has("eye|sclera|iris|eyelid|brow|mouth|nose|blush|glasses|visor") {
         return SemanticRole::FaceFeature;
     }
-    if has(&[
-        "hair", "bangs", "ahoge", "ponytail", "braid", "twintail", "lock",
-    ]) {
+    if has("hair|bangs|ahoge|ponytail|braid|twintail|lock") {
         return SemanticRole::Hair;
     }
-    if has(&[
-        "cape", "cloak", "scarf", "ribbon", "tail", "sash", "tassel", "skirt", "coat", "tent",
-        "flag",
-    ]) {
+    if has("cape|cloak|scarf|ribbon|tail|sash|tassel|skirt|coat|tent|flag") {
         return SemanticRole::ClothTail;
     }
-    if has(&[
-        "weapon", "sword", "katana", "blade", "staff", "wand", "bow", "shield", "spear", "gun",
-        "axe", "dagger", "lance",
-    ]) {
+    if has("weapon|sword|katana|blade|staff|wand|bow|shield|spear|gun|axe|dagger|lance") {
         return SemanticRole::Weapon;
     }
-    if has(&["wing", "feather", "fin"]) {
+    if has("wing|feather|fin") {
         return SemanticRole::Wing;
     }
-    if has(&["head", "face", "skull", "helmet", "hood", "neck", "crown"]) {
+    if has("head|face|skull|helmet|hood|neck|crown") {
         return SemanticRole::Head;
     }
-    if has(&[
-        "torso", "body", "chest", "core", "waist", "hips", "pelvis", "armor", "suit", "dress",
-        "shirt", "shoulder",
-    ]) {
+    if has("torso|body|chest|core|waist|hips|pelvis|armor|suit|dress|shirt|shoulder") {
         return SemanticRole::Torso;
     }
-    if has(&["arm", "hand", "sleeve", "gauntlet", "glove", "elbow"]) {
+    if has("arm|hand|sleeve|gauntlet|glove|elbow") {
         if is_left_hint && !is_right_hint {
             return SemanticRole::ArmLeft;
         }
@@ -200,7 +187,7 @@ fn classify_role(name: &str, centroid_x: f32, ref_center_x: f32) -> SemanticRole
             SemanticRole::ArmRight
         };
     }
-    if has(&["leg", "thigh", "shin", "foot", "feet", "boot", "shoe", "knee"]) {
+    if has("leg|thigh|shin|foot|feet|boot|shoe|knee") {
         if is_left_hint && !is_right_hint {
             return SemanticRole::LegLeft;
         }

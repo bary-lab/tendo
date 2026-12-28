@@ -2,9 +2,9 @@
 
 > [English](./README.md) | **简体中文**
 
-**`tendo` v4.5.3** 是一款纯 Rust 从零打造的极致轻量级（**lite 档 849 KB / 全功能档 1,013 KB**）、AI 原生无头 2D 骨骼绑定、多孤岛约束 Delaunay 三角剖分（CDT）网格蒙皮、纯 Rust **SVG 矢量分层导入器（`tendo import-svg`）**、Live2D 级 **`WarpDeformer` 晶格笼变形器**、2.5D 参数网格与多边形蒙版裁剪、纯 Rust WAV 音频自动口型同步、浏览器原生 **WASM 零拷贝帧缓冲 API**、IK/碰撞物理仿真与跨平台 **ARM64 NEON + x86_64 SSE2** 全 5 模式 SIMD 加速 60fps 离线渲染引擎，正面替代高价闭源的 **Spine 2D Pro（$389+）** 与 **Live2D Cubism**。
+**`tendo` v4.5.4** 是一款纯 Rust 从零打造的极致轻量级（**lite 档 865 KB / 全功能档 1,029 KB**）、AI 原生无头 2D 骨骼绑定、多孤岛约束 Delaunay 三角剖分（CDT）网格蒙皮、纯 Rust **SVG 矢量分层导入器（`tendo import-svg`）**、Live2D 级 **`WarpDeformer` 晶格笼变形器**、2.5D 参数网格与多边形蒙版裁剪、纯 Rust WAV 音频自动口型同步、浏览器原生 **WASM 零拷贝帧缓冲 API**、IK/碰撞物理仿真与跨平台 **ARM64 NEON + x86_64 SSE2** 全 5 模式 SIMD 加速 60fps 离线渲染引擎，正面替代高价闭源的 **Spine 2D Pro（$389+）** 与 **Live2D Cubism**。
 
-开发者与 AI Agent 只需输入多图层透明 PNG 文件夹、分层 **8/16-bit Adobe PSD（`.psd`，含混合模式、透明度、可见性与 `lsct`/`lsdk` 图层组解析）**、**Illustrator/Figma 导出的 `.svg` 矢量角色（`tendo import-svg --auto-rig`）**、`.wav` 语音文件（`tendo lipsync`）或内置专业 Cubic Bézier 矢量插画部件 —— 支持 **零手写 DSL 一键 `tendo auto-rig`**、声明式 `.tendo` DSL v3（含 `warp_deformer` 晶格笼、`param_grid` 2.5D 参数网格、`draw_order` 渲染层级、`attach` 附件切换、`hitbox` 多边形碰撞盒与 `point` 特效挂点）、**Slim 5 工具 MCP 服务** 或浏览器 WebAssembly（`WasmSession`） —— 即可全自动完成：骨骼层级推理与防出血纹理图集打包 → 多孤岛轮廓提取与曲率自适应 CDT 剖分 → 测地线热扩散自动权重绑定 → LBS/DQS 蒙皮 + Live2D `WarpDeformer` 双三次/Bernstein 晶格笼与 2.5D 双线性参数网格（`ParamAngleX/Y`、`ParamBodyAngleX`、`ParamEyeBallX/Y`、`ParamBreath`）+ 多轨姿态平滑 Cross-Fade（`mix_duration`）与真叠加层（`MixBlend::Add`）+ 2-Bone/FABRIK IK + Spine 4.2 原生 14 参数物理 & 胶囊碰撞 Verlet/Spring 物理 + Live2D 动态蒙版裁剪 + **动态槽位渲染序（`drawOrder`）、槽位附件帧切换（`SlotAttachmentTimeline`）、可变形多边形碰撞盒（`Attachment::BoundingBox`）与 VFX/武器挂点（`Attachment::Point`）** + 多命名皮肤 + 动画事件 + 双色染色 → `tendo inspect --json` 毫秒级无渲染诊断与 `eval --autofix` 动画体检自愈 → 一键导出 **Spine 4.2 兼容 JSON 与紧凑二进制 `.skel` + `.atlas` + 图集 PNG**，以及透明 **Sprite Sheet（支持 `--autocrop` 联合透明边自动裁剪与 TexturePacker/Godot/Unity 标准 `sourceSize`/`spriteSourceSize`/`pivot` 元数据）、零 CDN 单文件 HTML5 Live2D/Spine 交互检视器（实时骨骼/CDT 网格/WarpDeformer 晶格笼/绿色虚线 Hitbox/挂点准星叠加切换、多命名皮肤切换、2.5D 参数滑块与动画事件弹窗/日志）、60fps PNG 序列、动态模糊帧、APNG、GIF89a 与 MP4/WebM**。
+开发者与 AI Agent 只需输入多图层透明 PNG 文件夹、分层 **8/16-bit Adobe PSD（`.psd`，含混合模式、透明度、可见性与 `lsct`/`lsdk` 图层组解析）**、**Illustrator/Figma 导出的 `.svg` 矢量角色（`tendo import-svg --auto-rig`）**、`.wav` 语音文件（`tendo lipsync`）或内置专业 Cubic Bézier 矢量插画部件 —— 支持 **零手写 DSL 一键 `tendo auto-rig`**、声明式 `.tendo` DSL v3（含 `warp_deformer` 晶格笼、`param_grid` 2.5D 参数网格、`draw_order` 渲染层级、`attach` 附件切换、`hitbox` 多边形碰撞盒与 `point` 特效挂点）、**Slim 5 工具 MCP 服务** 或浏览器 WebAssembly（`WasmSession`） —— 即可全自动完成：骨骼层级推理与防出血纹理图集打包 → 多孤岛轮廓提取与曲率自适应 CDT 剖分 → 测地线热扩散自动权重绑定 → LBS/DQS 蒙皮 + Live2D `WarpDeformer` 双三次/Bernstein 晶格笼与 2.5D 双线性参数网格（`ParamAngleX/Y`、`ParamBodyAngleX`、`ParamEyeBallX/Y`、`ParamBreath`）+ 多轨姿态平滑 Cross-Fade（`mix_duration`）与真叠加层（`MixBlend::Add`）+ 2-Bone/FABRIK IK + Spine 4.2 原生 14 参数物理 & 胶囊碰撞 Verlet/Spring 物理 + Live2D 动态蒙版裁剪 + **动态槽位渲染序（`drawOrder`）、槽位附件帧切换（`SlotAttachmentTimeline`）、可变形多边形碰撞盒（`Attachment::BoundingBox`）与 VFX/武器挂点（`Attachment::Point`）** + 多命名皮肤 + 动画事件 + 双色染色 → `tendo inspect` / `tendo diff --json` 毫秒级诊断与语义差异对比、`eval --autofix` 动画体检自愈 → 一键导出 **Spine 4.2 兼容 JSON 与紧凑二进制 `.skel` + `.atlas` + 图集 PNG**，以及透明 **Sprite Sheet（支持 `--autocrop`）、零插件 Godot 4 `SpriteFrames`（`.tres`，`--formats godot`）、零 CDN 单文件 HTML5 Live2D/Spine 交互检视器（实时骨骼/CDT 网格/WarpDeformer 晶格笼/绿色虚线 Hitbox/挂点准星叠加切换、多命名皮肤切换、2.5D 参数滑块与动画事件弹窗/日志）、60fps PNG 序列、动态模糊帧、APNG、GIF89a 与 MP4/WebM**。
 
 ---
 
@@ -32,8 +32,8 @@
 ## 核心特性
 
 - **极致轻量化单二进制 + 浏览器原生 WASM API + 100% 零生产 Unwrap 加固**：仅依赖唯一纯 Rust 压缩库 `miniz_oxide`，全仓库 **`src/**/*.rs` 零生产 `.unwrap()/.expect()`（0 处）**；内置零依赖 **`WasmSession`**（`src/wasm_api.rs`，通过 `wasm32-unknown-unknown` 完整构建校验），支持浏览器端直接零拷贝 RGBA8 帧渲染、实时参数调节与时间轴推进；CI 与 Release 覆盖 **macOS arm64、Linux x86_64、Windows x86_64**：
-  - **`release-lite` 纯 CPU 核心档**：**849 KB**（严格 `<= 865 KB`），冷启动 **~3.5–5 ms**。
-  - **`release` 全功能满血档（含 SVG 导入 / 动态 `drawOrder` & `SlotAttachment` / `BoundingBox` 碰撞盒 / `Point` 特效挂点 / `tendo inspect` / `--autocrop` 精灵图集 / WarpDeformer / WASM API / Auto-Rig / WAV 口型 / 2.5D 参数网格 / Spine JSON/`.skel` / 8&16-bit PSD / 升级版 HTML5 检视器 / APNG / GIF / MP4 / MCP / Bézier 精绘与 3 套角色）**：**1,013 KB**（严格 `<= 1.10 MB`），冷启动 **~4–5 ms**。
+  - **`release-lite` 纯 CPU 核心档**：**865 KB**（严格 `<= 880 KB`），冷启动 **~3.5–5 ms**。
+  - **`release` 全功能满血档（含 SVG 导入 / 动态 `drawOrder` & `SlotAttachment` / `BoundingBox` 碰撞盒 / `Point` 特效挂点 / `tendo inspect` & `diff` / Godot 4 `.tres` / `--autocrop` 精灵图集 / WarpDeformer / WASM API / Auto-Rig / WAV 口型 / 2.5D 参数网格 / Spine JSON/`.skel` / 8&16-bit PSD / 升级版 HTML5 检视器 / APNG / GIF / MP4 / MCP / Bézier 精绘与 3 套角色）**：**1,029 KB**（严格 `<= 1.12 MB`），冷启动 **~4–5 ms**。
 - **纯 Rust SVG 矢量分层导入 + 零 DSL `tendo auto-rig` + WAV 自动口型同步 + 8/16-bit 分层 PSD**：
   - **`tendo import-svg <character.svg> --out <layers_dir> [--size 512] [--auto-rig]`**（`src/svg_io.rs`）零新增依赖解析 `<svg viewBox>`、命名分组 `<g id="...">`、`<path d="M/m/L/l/H/h/V/v/C/c/S/s/Q/q/T/t/Z/z">`、`<rect>`、`<circle>`、`<ellipse>`、`<polygon>`、hex/rgb 填充描边透明度及 `transform="translate/scale/rotate"`，依托内置抗锯齿 Bézier 光栅器输出对齐透明图层 PNG，加 `--auto-rig` 即可 **1 条命令完成 `.svg` → 分层 PNG → CDT 绑骨 `.tendo` + 呼吸待机动画**！
   - **`tendo auto-rig <dir|psd|svg> --out <rig.tendo>`**（及 MCP `auto_rig: true`）自动分析图层包围盒、Alpha 质心、重叠邻接关系与语义图层名，一键生成骨骼层级、CDT 槽位、头发/披风/丝带二级物理链与呼吸待机动画！
@@ -49,7 +49,7 @@
 - **跨平台全 5 模式 SIMD 混合光栅器（ARM64 NEON + x86_64 SSE2）+ 全栈生产导出**：
   - **双向 Spine 4.2 JSON 与原生紧凑二进制 `.skel`（体积再缩小 `2.6×`！）** + `.atlas` + PNG。
   - 8 核并行 + **ARM64 NEON & x86_64 SSE2 全 5 混合模式预乘 Alpha SIMD（`Normal` / `Additive` / `Multiply` / `Screen` / `Overlay`）+ 2×2 SSAA + `--motion-blur`**，Apple M1 实测 `512×512` 1× 高达 **598–1,332 fps**，SSAA 2× 高达 **170–398 fps**！
-  - 一键导出透明 **Sprite Sheet + JSON（支持 `--autocrop` 透明边联合自动裁剪及 TexturePacker/Godot/Unity `sourceSize`/`spriteSourceSize`/`pivot` 元数据）、零 CDN 单文件 HTML5 Live2D/Spine 交互检视器（`--formats html`，支持骨骼/CDT 网格/WarpDeformer 晶格笼/绿色虚线 Hitbox/挂点准星矢量叠加切换、多命名皮肤选择器、2.5D 参数滑块与动画事件弹窗/日志）、60fps PNG 序列、原生 APNG、透明 GIF89a 与 H.264 MP4 / VP9 WebM**。
+  - 一键导出透明 **Sprite Sheet + JSON（支持 `--autocrop` 透明边联合自动裁剪及 TexturePacker/Godot/Unity `sourceSize`/`spriteSourceSize`/`pivot` 元数据）、零插件 Godot 4 `SpriteFrames`（`.tres`，`format=3`，`--formats godot`，自动写入 `AtlasTexture` `region` 与 `--autocrop` `margin`）、零 CDN 单文件 HTML5 Live2D/Spine 交互检视器（`--formats html`，支持骨骼/CDT 网格/WarpDeformer 晶格笼/绿色虚线 Hitbox/挂点准星矢量叠加切换、多命名皮肤选择器、2.5D 参数滑块与动画事件弹窗/日志）、60fps PNG 序列、原生 APNG、透明 GIF89a 与 H.264 MP4 / VP9 WebM**。
 - **AI 原生开发闭环**：
   - **`.tendo` 声明式 DSL v3**：支持骨骼、CDT 槽位、IK/FABRIK/Path、`blendshape`、`clipping` 蒙版、`physics` 与 `capsule` 胶囊碰撞体。
   - **`eval --autofix`** 6 维动画体检自愈 + **Slim 5 工具 MCP 服务（`tendo mcp`）**。
@@ -60,10 +60,10 @@
 
 ### 编译双档二进制
 ```bash
-# 全功能版（1,013 KB，含 SVG 导入、drawOrder、SlotAttachment、BoundingBox 碰撞盒、Point 挂点、tendo inspect、--autocrop、Auto-Rig、WAV 口型、WarpDeformer、2.5D 参数网格、WASM API、Spine JSON/.skel、8/16-bit PSD、升级版 HTML5 检视器、APNG、GIF、MP4、MCP 与 3 套精绘角色）
+# 全功能版（1,029 KB，含 SVG 导入、drawOrder、SlotAttachment、BoundingBox 碰撞盒、Point 挂点、tendo inspect/diff、Godot 4 .tres、--autocrop、Auto-Rig、WAV 口型、WarpDeformer、2.5D 参数网格、WASM API、Spine JSON/.skel、8/16-bit PSD、升级版 HTML5 检视器、APNG、GIF、MP4、MCP 与 3 套精绘角色）
 cargo build --release
 
-# 极简纯 CPU lite 版（849 KB）
+# 极简纯 CPU lite 版（865 KB）
 cargo build --profile release-lite --no-default-features --features lite
 ```
 
@@ -87,15 +87,13 @@ cargo build --profile release-lite --no-default-features --features lite
 # 纯 Rust WAV 音频自动提取 A/I/U/E/O 口型关键帧（导出 .tendo 或 .json）
 ./target/release/tendo lipsync dialogue.wav --out ./lipsync.tendo --fps 60 --slot mouth --jaw jaw
 
-# 毫秒级零渲染结构体检（支持 .tendo / Spine .json / 二进制 .skel）
+# 毫秒级零渲染结构体检与跨版本语义差异对比（支持 .tendo / Spine .json / 二进制 .skel）
 ./target/release/tendo inspect examples/samurai_bot.tendo --json
+./target/release/tendo diff hero_v1.skel hero_v2.skel --json
 
-# 动画体检与自动自愈
-./target/release/tendo eval examples/samurai_bot.tendo --autofix --json
-
-# 从 DSL + PSD/PNG 一键构建 Spine JSON + 二进制 .skel + 单文件 HTML5 交互预览 + 自动裁剪动态模糊精灵图集/视频
+# 从 DSL + PSD/PNG 一键构建 Spine JSON + .skel + Godot 4 SpriteFrames (.tres) + HTML5 检视器 + 自动裁剪精灵图集/视频
 ./target/release/tendo build examples/samurai_bot.tendo --out ./dist --motion-blur 3 --autocrop \
-  --formats spine,skel,sheet,html,apng,gif,mp4,contact,wireframe --autofix
+  --formats spine,skel,sheet,godot,html,apng,gif,mp4,contact,wireframe --autofix
 
 # 直接无头渲染并自愈任意外部 Spine 4.2 .json 或二进制 .skel + .atlas 资产（支持单文件 HTML5 预览）
 ./target/release/tendo render-spine character.skel --atlas character.atlas --out ./preview \

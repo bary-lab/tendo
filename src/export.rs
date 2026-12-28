@@ -75,19 +75,16 @@ pub fn export_sprite_sheet(
     export_sprite_sheet_ex(frames, cols, fps, false, out_png, out_json)
 }
 
-/// Export rendered frames as a transparent Sprite Sheet PNG + JSON manifest with optional
-/// tight union-alpha auto-cropping (`autocrop = true`), recording TexturePacker / Godot / Unity
-/// `sourceSize`, `spriteSourceSize`, and `pivot` metadata.
-pub fn export_sprite_sheet_ex(
+/// Pack frames into a single grid `RgbaImage` with optional union-alpha auto-cropping.
+/// Returns `(sheet, rects, crop_x, crop_y, src_w, src_h, fw, fh)`.
+#[allow(clippy::type_complexity)]
+fn pack_sprite_sheet_grid(
     frames: &[RgbaImage],
     cols: usize,
-    fps: f32,
     autocrop: bool,
-    out_png: impl AsRef<Path>,
-    out_json: impl AsRef<Path>,
-) -> Result<(u32, u32), String> {
+) -> Result<(RgbaImage, Vec<(u32, u32, u32, u32)>, u32, u32, u32, u32, u32, u32), String> {
     if frames.is_empty() {
-        return Err("export_sprite_sheet requires >= 1 frame".into());
+        return Err("sprite sheet export requires >= 1 frame".into());
     }
     let cols = cols.max(1).min(frames.len());
     let rows = frames.len().div_ceil(cols);
@@ -98,15 +95,10 @@ pub fn export_sprite_sheet_ex(
     } else {
         (0, 0, src_w, src_h)
     };
-    let trimmed = fw < src_w || fh < src_h;
-    let pivot_x = (src_w as f32 * 0.5 - crop_x as f32) / fw.max(1) as f32;
-    let pivot_y = (src_h as f32 * 0.5 - crop_y as f32) / fh.max(1) as f32;
-
     let sw = cols as u32 * fw;
     let sh = rows as u32 * fh;
     let mut sheet = RgbaImage::new(sw, sh);
-
-    let mut meta_frames = Vec::with_capacity(frames.len());
+    let mut rects = Vec::with_capacity(frames.len());
     for (idx, frame) in frames.iter().enumerate() {
         let c = (idx % cols) as u32;
         let r = (idx / cols) as u32;
@@ -124,6 +116,31 @@ pub fn export_sprite_sheet_ex(
                 dst.copy_from_slice(src);
             }
         }
+        rects.push((ox, oy, fw, fh));
+    }
+    Ok((sheet, rects, crop_x, crop_y, src_w, src_h, fw, fh))
+}
+
+/// Export rendered frames as a transparent Sprite Sheet PNG + JSON manifest with optional
+/// tight union-alpha auto-cropping (`autocrop = true`), recording TexturePacker / Godot / Unity
+/// `sourceSize`, `spriteSourceSize`, and `pivot` metadata.
+pub fn export_sprite_sheet_ex(
+    frames: &[RgbaImage],
+    cols: usize,
+    fps: f32,
+    autocrop: bool,
+    out_png: impl AsRef<Path>,
+    out_json: impl AsRef<Path>,
+) -> Result<(u32, u32), String> {
+    let (sheet, rects, crop_x, crop_y, src_w, src_h, fw, fh) =
+        pack_sprite_sheet_grid(frames, cols, autocrop)?;
+    let (sw, sh) = (sheet.width, sheet.height);
+    let trimmed = fw < src_w || fh < src_h;
+    let pivot_x = (src_w as f32 * 0.5 - crop_x as f32) / fw.max(1) as f32;
+    let pivot_y = (src_h as f32 * 0.5 - crop_y as f32) / fh.max(1) as f32;
+
+    let mut meta_frames = Vec::with_capacity(rects.len());
+    for (idx, &(ox, oy, _, _)) in rects.iter().enumerate() {
         meta_frames.push(JsonValue::obj(vec![
             ("index", JsonValue::int(idx as i64)),
             ("x", JsonValue::int(ox as i64)),
@@ -213,6 +230,98 @@ pub fn export_sprite_sheet_ex(
     ]);
     fs::write(out_json.as_ref(), meta.to_json_string(true))
         .map_err(|e| format!("write spritesheet json: {e}"))?;
+    Ok((sw, sh))
+}
+
+/// Generate a zero-plugin Godot 4 `SpriteFrames` (`.tres`, `format=3`) resource string
+/// referencing `image_filename` via `[sub_resource type="AtlasTexture"]` entries.
+/// Optional `margin = Some((crop_x, crop_y, w_loss, h_loss))` preserves exact original pivot
+/// alignment in Godot 4 `AnimatedSprite2D` when `--autocrop` trims transparent borders.
+pub fn generate_godot_spriteframes_tres(
+    image_filename: &str,
+    anim_name: &str,
+    frame_rects: &[(u32, u32, u32, u32)],
+    margin: Option<(u32, u32, u32, u32)>,
+    fps: f32,
+    looped: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let load_steps = frame_rects.len() + 2;
+    let safe_img = image_filename.replace('\\', "/").replace('"', "\\\"");
+    let safe_anim = anim_name.replace('"', "\\\"");
+    let mut s = String::with_capacity(frame_rects.len() * 140 + 256);
+
+    let _ = write!(
+        s,
+        "[gd_resource type=\"SpriteFrames\" load_steps={load_steps} format=3]\n\n[ext_resource type=\"Texture2D\" path=\"res://{safe_img}\" id=\"1_atlas\"]\n\n"
+    );
+    for (i, &(x, y, w, h)) in frame_rects.iter().enumerate() {
+        let _ = write!(
+            s,
+            "[sub_resource type=\"AtlasTexture\" id=\"AtlasTexture_{i:04}\"]\natlas = ExtResource(\"1_atlas\")\nregion = Rect2({x}, {y}, {w}, {h})\n"
+        );
+        if let Some((mx, my, mw, mh)) = margin
+            && (mx > 0 || my > 0 || mw > 0 || mh > 0)
+        {
+            let _ = writeln!(s, "margin = Rect2({mx}, {my}, {mw}, {mh})");
+        }
+        s.push('\n');
+    }
+
+    s.push_str("[resource]\nanimations = [{\n\"frames\": [");
+    for i in 0..frame_rects.len() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        let _ = write!(
+            s,
+            "{{\n\"duration\": 1.0,\n\"texture\": SubResource(\"AtlasTexture_{i:04}\")\n}}"
+        );
+    }
+    let _ = writeln!(
+        s,
+        "],\n\"loop\": {},\n\"name\": &\"{safe_anim}\",\n\"speed\": {:.2}\n}}]",
+        if looped { "true" } else { "false" },
+        fps.max(1.0)
+    );
+    s
+}
+
+/// Export a zero-plugin Godot 4 `SpriteFrames` bundle: packed transparent sprite sheet PNG
+/// (`out_png`) + standards-compliant Godot 4 `.tres` resource (`out_tres`), honoring `autocrop`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_godot_spriteframes_tres(
+    frames: &[RgbaImage],
+    cols: usize,
+    fps: f32,
+    looped: bool,
+    anim_name: &str,
+    autocrop: bool,
+    out_png: impl AsRef<Path>,
+    out_tres: impl AsRef<Path>,
+) -> Result<(u32, u32), String> {
+    let (sheet, rects, crop_x, crop_y, src_w, src_h, fw, fh) =
+        pack_sprite_sheet_grid(frames, cols, autocrop)?;
+    let (sw, sh) = (sheet.width, sheet.height);
+    sheet.save_png(&out_png)?;
+    let img_name = out_png
+        .as_ref()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("spritesheet.png");
+    let margin = if fw < src_w || fh < src_h {
+        Some((crop_x, crop_y, src_w - fw, src_h - fh))
+    } else {
+        None
+    };
+    let tres = generate_godot_spriteframes_tres(img_name, anim_name, &rects, margin, fps, looped);
+    if let Some(parent) = out_tres.as_ref().parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create godot tres dir: {e}"))?;
+    }
+    fs::write(out_tres.as_ref(), tres.as_bytes())
+        .map_err(|e| format!("write godot tres: {e}"))?;
     Ok((sw, sh))
 }
 
@@ -1938,6 +2047,44 @@ mod html_tests {
         assert!((px - (32.0 - 10.0) / 32.0).abs() < 1e-4, "pivot.x={px}");
         assert!((py - (32.0 - 12.0) / 26.0).abs() < 1e-4, "pivot.y={py}");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn godot_spriteframes_tres_emits_valid_format3_regions_margin_and_fps() {
+        let mut f0 = RgbaImage::new(48, 48);
+        let mut f1 = RgbaImage::new(48, 48);
+        for y in 8..32 {
+            for x in 12..36 {
+                f0.set_pixel(x, y, [220, 90, 60, 255]);
+                f1.set_pixel(x, y, [60, 180, 230, 255]);
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("tendo_godot_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let png_p = tmp.join("hero_idle.png");
+        let tres_p = tmp.join("hero_idle.tres");
+        let (sw, sh) = export_godot_spriteframes_tres(
+            &[f0, f1],
+            2,
+            24.0,
+            true,
+            "idle",
+            true,
+            &png_p,
+            &tres_p,
+        )
+        .expect("export godot tres");
+        assert_eq!((sw, sh), (48, 24));
+        let tres = fs::read_to_string(&tres_p).expect("read tres");
+        assert!(tres.contains("[gd_resource type=\"SpriteFrames\" load_steps=4 format=3]"));
+        assert!(tres.contains("path=\"res://hero_idle.png\""));
+        assert!(tres.contains("region = Rect2(0, 0, 24, 24)"));
+        assert!(tres.contains("region = Rect2(24, 0, 24, 24)"));
+        assert!(tres.contains("margin = Rect2(12, 8, 24, 24)"));
+        assert!(tres.contains("\"name\": &\"idle\""));
+        assert!(tres.contains("\"loop\": true"));
+        assert!(tres.contains("\"speed\": 24.00"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

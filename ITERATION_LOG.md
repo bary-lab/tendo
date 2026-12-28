@@ -393,3 +393,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **849 KB** (`869,136 B`, `<= 865 KB`), `release` (full): **1,013 KB** (`1,037,040 B`, `<= 1.10 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **93/93 full tests** (76 unit + 8 E2E integration + 9 stress/fuzz) & **76/76 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.4 — Semantic Rig Revision Diff (`tendo diff`) & Zero-Plugin Godot 4 `SpriteFrames` (`.tres`) Export
+- **Semantic Rig & Animation Revision Diff (`src/eval.rs`, `src/main.rs`)**:
+  - Added `RigDiff`, `BoneDiff`, `SlotDiff`, `MeshDelta`, `AnimDurationDelta`, `diff_rigs(&RigAsset, &RigAsset)`, and CLI `tendo diff <old.tendo|json|skel> <new.tendo|json|skel> [--json]` comparing added/removed/reparented/transformed bones, slots, mesh vertex/triangle deltas, constraints, skins, animation additions/removals/duration shifts, hitboxes, socket points, events, param grids, and warp deformers across `.tendo`, `.json`, and `.skel` formats.
+- **Zero-Plugin Godot 4 `SpriteFrames` (`.tres`) Export (`src/export.rs`, `src/main.rs`)**:
+  - Added `generate_godot_spriteframes_tres`, `export_godot_spriteframes_tres`, and `--formats godot` on `tendo build` and `tendo render-spine`, emitting standards-compliant Godot 4 `[gd_resource type="SpriteFrames" format=3]` with `[sub_resource type="AtlasTexture"]` regions, `--autocrop` `margin = Rect2(...)` pivot preservation, FPS, and looping metadata for drag-and-drop `AnimatedSprite2D` playback.
+- **Binary Footprint Craft (`src/autorig.rs`, `src/eval.rs`, `src/export.rs`)**:
+  - Replaced static `&[&str]` relocation pointer tables in `autorig::classify_role` and redundant `HashMap`/`HashSet` monomorphizations in `eval.rs` with zero-relocation delimited matching & sorted merge walks, saving a full 16 KB Mach-O `__DATA_CONST` page on `release-lite`.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **865 KB** (`885,824 B`, `<= 880 KB`), `release` (full): **1,029 KB** (`1,053,728 B`, `<= 1.12 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **96/96 full tests** (78 unit + 9 E2E integration + 9 stress/fuzz) & **78/78 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

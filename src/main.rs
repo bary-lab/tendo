@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use tendo::animation::{AnimationState, TrackEntry};
 use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
-use tendo::eval::{evaluate_and_autofix, evaluate_rig, inspect_rig_with_atlas};
+use tendo::eval::{diff_rigs, evaluate_and_autofix, evaluate_rig, inspect_rig_with_atlas};
 #[cfg(feature = "apng")]
 use tendo::export::export_apng_file;
 #[cfg(feature = "gif")]
@@ -16,8 +16,8 @@ use tendo::export::export_video_ffmpeg;
 #[cfg(feature = "vector-synth")]
 use tendo::export::export_sprite_sheet;
 use tendo::export::{
-    build_html_inspector_bundle, export_html_preview_with_params, export_png_sequence,
-    export_sprite_sheet_ex,
+    build_html_inspector_bundle, export_godot_spriteframes_tres, export_html_preview_with_params,
+    export_png_sequence, export_sprite_sheet_ex,
 };
 use tendo::lipsync::{
     LipSyncConfig, generate_lipsync_clip, lipsync_to_json, lipsync_to_tendo_dsl,
@@ -38,14 +38,15 @@ fn print_help() {
 
 USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--autocrop] [--formats spine,skel,sheet,html,apng,gif,mp4,contact,wireframe] [--autofix]
+                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--autocrop] [--formats spine,skel,sheet,godot,html,apng,gif,mp4,contact,wireframe] [--autofix]
   tendo auto-rig     <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]
   tendo import-svg   <character.svg> --out <layers_dir> [--size 512] [--auto-rig] [--rig-out <rig.tendo>] [--fps 60]
   tendo lipsync      <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
   tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
-                     [--formats contact,wireframe,sheet,html,apng,gif,mp4] [--autofix]
+                     [--autocrop] [--formats contact,wireframe,sheet,godot,html,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
   tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
+  tendo diff         <old.tendo|json|skel> <new.tendo|json|skel> [--json]
   tendo psd-unpack   <in.psd> --out <dir>
   tendo psd-pack     <png_dir> --out <out.psd>
   tendo showcase     <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
@@ -179,7 +180,7 @@ fn run_build(args: &[String]) -> Result<(), String> {
             }
         }
 
-        if want("sheet") || want("html") || want("seq") || want("apng") || want("gif") || want("mp4") {
+        if want("sheet") || want("godot") || want("html") || want("seq") || want("apng") || want("gif") || want("mp4") {
             let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(4, 300);
             let mut st = AnimationState::default();
             st.set_track(TrackEntry::new(0, anim_idx));
@@ -201,6 +202,24 @@ fn run_build(args: &[String]) -> Result<(), String> {
                     "  exported Sprite Sheet -> {} ({sw}x{sh}{})",
                     spng.display(),
                     if autocrop { ", autocrop" } else { "" }
+                );
+            }
+            if want("godot") {
+                let gpng = out_p.join(format!("{}_{}_spritesheet.png", rig.skeleton.name, clip.name));
+                let gtres = out_p.join(format!("{}_{}_spriteframes.tres", rig.skeleton.name, clip.name));
+                let (sw, sh) = export_godot_spriteframes_tres(
+                    &frames,
+                    8,
+                    fps as f32,
+                    clip.looped,
+                    &clip.name,
+                    autocrop,
+                    &gpng,
+                    &gtres,
+                )?;
+                println!(
+                    "  exported Godot 4 SpriteFrames -> {} ({sw}x{sh})",
+                    gtres.display()
                 );
             }
             if want("html") {
@@ -350,7 +369,7 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if want("sheet") || want("html") || want("apng") || want("gif") || want("mp4") {
+    if want("sheet") || want("godot") || want("html") || want("apng") || want("gif") || want("mp4") {
         let n_frames = ((clip.duration * fps as f32).round() as usize).clamp(8, 240);
         let mut st = AnimationState::default();
         st.set_track(TrackEntry::new(0, anim_idx));
@@ -372,6 +391,18 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
                 autocrop,
                 out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
                 out_p.join(format!("{stem}_{}_spritesheet.json", clip.name)),
+            )?;
+        }
+        if want("godot") {
+            export_godot_spriteframes_tres(
+                &frames,
+                8,
+                fps as f32,
+                clip.looped,
+                &clip.name,
+                autocrop,
+                out_p.join(format!("{stem}_{}_spritesheet.png", clip.name)),
+                out_p.join(format!("{stem}_{}_spriteframes.tres", clip.name)),
             )?;
         }
         if want("html") {
@@ -561,11 +592,10 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn run_inspect(args: &[String]) -> Result<(), String> {
-    let input_path = args
-        .first()
-        .ok_or("usage: tendo inspect <file.tendo|json|skel> [--atlas <file.atlas>] [--source <dir|psd|svg>] [--json]")?;
-    let as_json = has_flag(args, "--json");
+fn load_rig_for_inspection(
+    input_path: &str,
+    args: &[String],
+) -> Result<(tendo::animation::RigAsset, Option<tendo::atlas::TextureAtlas>), String> {
     let p = Path::new(input_path);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("rig");
     let ext = p
@@ -574,18 +604,18 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let (rig, atlas_opt) = match ext.as_str() {
+    match ext.as_str() {
         "skel" => {
             let bytes = std::fs::read(p).map_err(|e| format!("read {input_path}: {e}"))?;
             let rig = import_spine_skel(&bytes, stem)?;
             let atlas = resolve_inspect_atlas(args, p);
-            (rig, atlas)
+            Ok((rig, atlas))
         }
         "json" => {
             let text = std::fs::read_to_string(p).map_err(|e| format!("read {input_path}: {e}"))?;
             let rig = tendo::spine_io::import_spine_json(&text, stem)?;
             let atlas = resolve_inspect_atlas(args, p);
-            (rig, atlas)
+            Ok((rig, atlas))
         }
         _ => {
             let dsl_text =
@@ -600,15 +630,43 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
                 (Vec::new(), false)
             };
             let (rig, atlas) = compile_dsl(&spec, &layers)?;
-            (rig, has_layers.then_some(atlas))
+            Ok((rig, has_layers.then_some(atlas)))
         }
-    };
+    }
+}
 
+fn run_inspect(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo inspect <file.tendo|json|skel> [--atlas <file.atlas>] [--source <dir|psd|svg>] [--json]")?;
+    let as_json = has_flag(args, "--json");
+    let (rig, atlas_opt) = load_rig_for_inspection(input_path, args)?;
     let info = inspect_rig_with_atlas(&rig, atlas_opt.as_ref());
     if as_json {
         println!("{}", info.to_json().to_json_string(true));
     } else {
         print!("{}", info.format_human());
+    }
+    Ok(())
+}
+
+fn run_diff(args: &[String]) -> Result<(), String> {
+    let positional: Vec<&str> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    if positional.len() < 2 {
+        return Err("usage: tendo diff <old.tendo|json|skel> <new.tendo|json|skel> [--json]".into());
+    }
+    let as_json = has_flag(args, "--json");
+    let (old_rig, _) = load_rig_for_inspection(positional[0], &[])?;
+    let (new_rig, _) = load_rig_for_inspection(positional[1], &[])?;
+    let d = diff_rigs(&old_rig, &new_rig);
+    if as_json {
+        println!("{}", d.to_json().to_json_string(true));
+    } else {
+        print!("{}", d.format_human());
     }
     Ok(())
 }
@@ -1028,6 +1086,7 @@ fn main() -> ExitCode {
         "render-spine" => run_render_spine(&args[1..]),
         "eval" => run_eval(&args[1..]),
         "inspect" => run_inspect(&args[1..]),
+        "diff" => run_diff(&args[1..]),
         #[cfg(feature = "psd")]
         "psd-unpack" => run_psd_unpack(&args[1..]),
         #[cfg(feature = "psd")]

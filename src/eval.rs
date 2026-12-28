@@ -8,8 +8,6 @@
 //! 5. Texture UV out-of-bounds & insufficient atlas anti-bleed padding
 //! 6. Secondary physics instability / under-damped oscillation
 
-use std::collections::HashSet;
-
 use crate::animation::{
     AnimationState, Curve, RigAsset, ScalarKeyframe, TrackEntry, Vec2Keyframe, sample_scalar,
     sample_vec2,
@@ -698,56 +696,44 @@ impl RigInspection {
     pub fn format_human(&self) -> String {
         use std::fmt::Write as _;
         let mut s = String::with_capacity(512);
-        let _ = writeln!(
+        let anim_desc = if self.animations.is_empty() {
+            "(none)".to_string()
+        } else {
+            self.animations
+                .iter()
+                .map(|(n, d, l)| format!("{n} ({d:.2}s{})", if *l { " loop" } else { "" }))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = write!(
             s,
-            "tendo inspect: {} ({:.0}x{:.0} @ {:.0}fps)",
-            self.name, self.width, self.height, self.fps
-        );
-        let _ = writeln!(
-            s,
-            "  skeleton:   {} bones (max depth {}), {} slots",
-            self.bone_count, self.max_bone_depth, self.slot_count
-        );
-        let _ = writeln!(
-            s,
-            "  geometry:   {} meshes ({} verts, {} tris), {} regions, {} clippings",
+            "tendo inspect: {} ({:.0}x{:.0} @ {:.0}fps)\n  skeleton:   {} bones (max depth {}), {} slots\n  geometry:   {} meshes ({} verts, {} tris), {} regions, {} clippings\n  gameplay:   {} hitboxes, {} socket points, {} events\n  kinematics: IK={}, FABRIK={}, Transform={}, Path={}, Physics={}, SecondaryPhys={}\n  live2d:     {} param grids, {} warp deformers\n  skins:      [{}]\n  animations: {}\n",
+            self.name,
+            self.width,
+            self.height,
+            self.fps,
+            self.bone_count,
+            self.max_bone_depth,
+            self.slot_count,
             self.mesh_count,
             self.total_vertices,
             self.total_triangles,
             self.region_count,
-            self.clipping_count
-        );
-        let _ = writeln!(
-            s,
-            "  gameplay:   {} hitboxes, {} socket points, {} events",
-            self.hitbox_count, self.point_count, self.event_count
-        );
-        let _ = writeln!(
-            s,
-            "  kinematics: IK={}, FABRIK={}, Transform={}, Path={}, Physics={}, SecondaryPhys={}",
+            self.clipping_count,
+            self.hitbox_count,
+            self.point_count,
+            self.event_count,
             self.ik_count,
             self.fabrik_count,
             self.transform_count,
             self.path_count,
             self.native_physics_count,
-            self.secondary_physics_count
+            self.secondary_physics_count,
+            self.param_grid_count,
+            self.warp_deformer_count,
+            self.skin_names.join(", "),
+            anim_desc,
         );
-        let _ = writeln!(
-            s,
-            "  live2d:     {} param grids, {} warp deformers",
-            self.param_grid_count, self.warp_deformer_count
-        );
-        let _ = writeln!(s, "  skins:      [{}]", self.skin_names.join(", "));
-        if self.animations.is_empty() {
-            let _ = writeln!(s, "  animations: (none)");
-        } else {
-            let anim_desc: Vec<String> = self
-                .animations
-                .iter()
-                .map(|(n, d, l)| format!("{n} ({d:.2}s{})", if *l { " loop" } else { "" }))
-                .collect();
-            let _ = writeln!(s, "  animations: {}", anim_desc.join(", "));
-        }
         if let Some(a) = &self.atlas {
             let _ = writeln!(
                 s,
@@ -824,12 +810,14 @@ pub fn inspect_rig_with_atlas(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> R
         skin_names.push(s.name.clone());
     }
 
-    let mut unique_events: HashSet<&str> = skel.events.iter().map(|e| e.name.as_str()).collect();
+    let mut unique_events: Vec<&str> = skel.events.iter().map(|e| e.name.as_str()).collect();
     for clip in &rig.animations {
         for ev in &clip.events {
-            unique_events.insert(ev.name.as_str());
+            unique_events.push(ev.name.as_str());
         }
     }
+    unique_events.sort_unstable();
+    unique_events.dedup();
 
     let animations = rig
         .animations
@@ -871,6 +859,584 @@ pub fn inspect_rig_with_atlas(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> R
         param_grid_count: skel.param_rig.grids.len(),
         warp_deformer_count: skel.warp_deformers.len(),
         atlas: atlas_tel,
+    }
+}
+
+// ============================================================================
+// Semantic Rig & Animation Revision Diff (`diff_rigs` / `tendo diff`)
+// ============================================================================
+
+/// Semantic change record for a bone present in both old and new rigs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoneDiff {
+    pub name: String,
+    pub parent_changed: Option<(Option<String>, Option<String>)>,
+    pub transform_changed: bool,
+}
+
+/// Semantic change record for a slot present in both old and new rigs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotDiff {
+    pub name: String,
+    pub attachment_changed: Option<(Option<String>, Option<String>)>,
+    pub blend_changed: Option<(String, String)>,
+}
+
+/// Mesh geometry vertex/triangle count delta on a `(slot, attachment)` pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshDelta {
+    pub slot: String,
+    pub attachment: String,
+    pub old_verts: usize,
+    pub new_verts: usize,
+    pub old_tris: usize,
+    pub new_tris: usize,
+}
+
+/// Animation clip duration or loop-flag change record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimDurationDelta {
+    pub name: String,
+    pub old_duration: f32,
+    pub new_duration: f32,
+    pub old_looped: bool,
+    pub new_looped: bool,
+}
+
+/// Semantic structural diff between two rig revisions (`old` -> `new`).
+#[derive(Debug, Clone)]
+pub struct RigDiff {
+    pub old_name: String,
+    pub new_name: String,
+    pub bones_added: Vec<String>,
+    pub bones_removed: Vec<String>,
+    pub bones_modified: Vec<BoneDiff>,
+    pub slots_added: Vec<String>,
+    pub slots_removed: Vec<String>,
+    pub slots_modified: Vec<SlotDiff>,
+    pub mesh_deltas: Vec<MeshDelta>,
+    pub vertex_delta: isize,
+    pub triangle_delta: isize,
+    pub constraints_added: Vec<String>,
+    pub constraints_removed: Vec<String>,
+    pub skins_added: Vec<String>,
+    pub skins_removed: Vec<String>,
+    pub anims_added: Vec<String>,
+    pub anims_removed: Vec<String>,
+    pub anims_modified: Vec<AnimDurationDelta>,
+    pub hitboxes_delta: isize,
+    pub points_delta: isize,
+    pub events_delta: isize,
+    pub param_grids_delta: isize,
+    pub warp_deformers_delta: isize,
+}
+
+impl RigDiff {
+    pub fn is_empty(&self) -> bool {
+        self.bones_added.is_empty()
+            && self.bones_removed.is_empty()
+            && self.bones_modified.is_empty()
+            && self.slots_added.is_empty()
+            && self.slots_removed.is_empty()
+            && self.slots_modified.is_empty()
+            && self.mesh_deltas.is_empty()
+            && self.vertex_delta == 0
+            && self.triangle_delta == 0
+            && self.constraints_added.is_empty()
+            && self.constraints_removed.is_empty()
+            && self.skins_added.is_empty()
+            && self.skins_removed.is_empty()
+            && self.anims_added.is_empty()
+            && self.anims_removed.is_empty()
+            && self.anims_modified.is_empty()
+            && self.hitboxes_delta == 0
+            && self.points_delta == 0
+            && self.events_delta == 0
+            && self.param_grids_delta == 0
+            && self.warp_deformers_delta == 0
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let str_arr = |xs: &[String]| {
+            JsonValue::Array(xs.iter().map(|s| JsonValue::String(s.clone())).collect())
+        };
+        let opt_str = |o: &Option<String>| {
+            o.as_ref()
+                .map_or(JsonValue::Null, |s| JsonValue::String(s.clone()))
+        };
+        let bones_mod = JsonValue::Array(
+            self.bones_modified
+                .iter()
+                .map(|b| {
+                    let mut f = vec![
+                        ("name", JsonValue::String(b.name.clone())),
+                        ("transformChanged", JsonValue::Bool(b.transform_changed)),
+                    ];
+                    if let Some((op, np)) = &b.parent_changed {
+                        f.push((
+                            "parentChanged",
+                            JsonValue::obj(vec![("old", opt_str(op)), ("new", opt_str(np))]),
+                        ));
+                    }
+                    JsonValue::obj(f)
+                })
+                .collect(),
+        );
+        let slots_mod = JsonValue::Array(
+            self.slots_modified
+                .iter()
+                .map(|s| {
+                    let mut f = vec![("name", JsonValue::String(s.name.clone()))];
+                    if let Some((oa, na)) = &s.attachment_changed {
+                        f.push((
+                            "attachmentChanged",
+                            JsonValue::obj(vec![("old", opt_str(oa)), ("new", opt_str(na))]),
+                        ));
+                    }
+                    if let Some((ob, nb)) = &s.blend_changed {
+                        f.push((
+                            "blendChanged",
+                            JsonValue::obj(vec![
+                                ("old", JsonValue::String(ob.clone())),
+                                ("new", JsonValue::String(nb.clone())),
+                            ]),
+                        ));
+                    }
+                    JsonValue::obj(f)
+                })
+                .collect(),
+        );
+        let meshes = JsonValue::Array(
+            self.mesh_deltas
+                .iter()
+                .map(|m| {
+                    JsonValue::obj(vec![
+                        ("slot", JsonValue::String(m.slot.clone())),
+                        ("attachment", JsonValue::String(m.attachment.clone())),
+                        ("oldVerts", JsonValue::int(m.old_verts as i64)),
+                        ("newVerts", JsonValue::int(m.new_verts as i64)),
+                        ("oldTris", JsonValue::int(m.old_tris as i64)),
+                        ("newTris", JsonValue::int(m.new_tris as i64)),
+                    ])
+                })
+                .collect(),
+        );
+        let anims_mod = JsonValue::Array(
+            self.anims_modified
+                .iter()
+                .map(|a| {
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::String(a.name.clone())),
+                        ("oldDuration", JsonValue::num(a.old_duration)),
+                        ("newDuration", JsonValue::num(a.new_duration)),
+                        ("oldLooped", JsonValue::Bool(a.old_looped)),
+                        ("newLooped", JsonValue::Bool(a.new_looped)),
+                    ])
+                })
+                .collect(),
+        );
+
+        JsonValue::obj(vec![
+            ("oldName", JsonValue::String(self.old_name.clone())),
+            ("newName", JsonValue::String(self.new_name.clone())),
+            ("identical", JsonValue::Bool(self.is_empty())),
+            (
+                "bones",
+                JsonValue::obj(vec![
+                    ("added", str_arr(&self.bones_added)),
+                    ("removed", str_arr(&self.bones_removed)),
+                    ("modified", bones_mod),
+                ]),
+            ),
+            (
+                "slots",
+                JsonValue::obj(vec![
+                    ("added", str_arr(&self.slots_added)),
+                    ("removed", str_arr(&self.slots_removed)),
+                    ("modified", slots_mod),
+                ]),
+            ),
+            (
+                "geometry",
+                JsonValue::obj(vec![
+                    ("vertexDelta", JsonValue::int(self.vertex_delta as i64)),
+                    ("triangleDelta", JsonValue::int(self.triangle_delta as i64)),
+                    ("meshDeltas", meshes),
+                ]),
+            ),
+            (
+                "constraints",
+                JsonValue::obj(vec![
+                    ("added", str_arr(&self.constraints_added)),
+                    ("removed", str_arr(&self.constraints_removed)),
+                ]),
+            ),
+            (
+                "skins",
+                JsonValue::obj(vec![
+                    ("added", str_arr(&self.skins_added)),
+                    ("removed", str_arr(&self.skins_removed)),
+                ]),
+            ),
+            (
+                "animations",
+                JsonValue::obj(vec![
+                    ("added", str_arr(&self.anims_added)),
+                    ("removed", str_arr(&self.anims_removed)),
+                    ("modified", anims_mod),
+                ]),
+            ),
+            ("hitboxesDelta", JsonValue::int(self.hitboxes_delta as i64)),
+            ("pointsDelta", JsonValue::int(self.points_delta as i64)),
+            ("eventsDelta", JsonValue::int(self.events_delta as i64)),
+            ("paramGridsDelta", JsonValue::int(self.param_grids_delta as i64)),
+            (
+                "warpDeformersDelta",
+                JsonValue::int(self.warp_deformers_delta as i64),
+            ),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = format!("tendo diff: {} -> {}\n", self.old_name, self.new_name);
+        if self.is_empty() {
+            s.push_str("  (no semantic changes)\n");
+            return s;
+        }
+        let push_list = |out: &mut String, prefix: &str, items: &[String]| {
+            for it in items {
+                out.push_str(prefix);
+                out.push_str(it);
+                out.push('\n');
+            }
+        };
+        if !self.bones_added.is_empty()
+            || !self.bones_removed.is_empty()
+            || !self.bones_modified.is_empty()
+        {
+            let _ = writeln!(
+                s,
+                "  bones: +{} -{} ~{}",
+                self.bones_added.len(),
+                self.bones_removed.len(),
+                self.bones_modified.len()
+            );
+            push_list(&mut s, "    + bone ", &self.bones_added);
+            push_list(&mut s, "    - bone ", &self.bones_removed);
+            for bm in &self.bones_modified {
+                let _ = writeln!(s, "    ~ bone {}", bm.name);
+            }
+        }
+        if !self.slots_added.is_empty()
+            || !self.slots_removed.is_empty()
+            || !self.slots_modified.is_empty()
+        {
+            let _ = writeln!(
+                s,
+                "  slots: +{} -{} ~{}",
+                self.slots_added.len(),
+                self.slots_removed.len(),
+                self.slots_modified.len()
+            );
+            push_list(&mut s, "    + slot ", &self.slots_added);
+            push_list(&mut s, "    - slot ", &self.slots_removed);
+            for sm in &self.slots_modified {
+                let _ = writeln!(s, "    ~ slot {}", sm.name);
+            }
+        }
+        if self.vertex_delta != 0 || self.triangle_delta != 0 || !self.mesh_deltas.is_empty() {
+            let _ = writeln!(
+                s,
+                "  geometry: verts {:+}, tris {:+} ({} meshes)",
+                self.vertex_delta,
+                self.triangle_delta,
+                self.mesh_deltas.len()
+            );
+        }
+        if !self.constraints_added.is_empty() || !self.constraints_removed.is_empty() {
+            push_list(&mut s, "  + constraint ", &self.constraints_added);
+            push_list(&mut s, "  - constraint ", &self.constraints_removed);
+        }
+        if !self.skins_added.is_empty() || !self.skins_removed.is_empty() {
+            push_list(&mut s, "  + skin ", &self.skins_added);
+            push_list(&mut s, "  - skin ", &self.skins_removed);
+        }
+        if !self.anims_added.is_empty()
+            || !self.anims_removed.is_empty()
+            || !self.anims_modified.is_empty()
+        {
+            push_list(&mut s, "  + anim ", &self.anims_added);
+            push_list(&mut s, "  - anim ", &self.anims_removed);
+            for am in &self.anims_modified {
+                let _ = writeln!(
+                    s,
+                    "  ~ anim {} ({:.2}s -> {:.2}s)",
+                    am.name, am.old_duration, am.new_duration
+                );
+            }
+        }
+        if self.hitboxes_delta != 0
+            || self.points_delta != 0
+            || self.events_delta != 0
+            || self.param_grids_delta != 0
+            || self.warp_deformers_delta != 0
+        {
+            let _ = writeln!(
+                s,
+                "  extras: hitboxes {:+}, points {:+}, events {:+}, paramGrids {:+}, warpDeformers {:+}",
+                self.hitboxes_delta,
+                self.points_delta,
+                self.events_delta,
+                self.param_grids_delta,
+                self.warp_deformers_delta
+            );
+        }
+        s
+    }
+}
+
+fn collect_constraint_labels(rig: &RigAsset) -> Vec<String> {
+    let mut v = Vec::new();
+    for c in &rig.constraints.ik {
+        v.push(format!("ik:{}", c.name));
+    }
+    for c in &rig.constraints.fabrik {
+        v.push(format!("fabrik:{}", c.name));
+    }
+    for c in &rig.constraints.transform {
+        v.push(format!("transform:{}", c.name));
+    }
+    for c in &rig.constraints.path {
+        v.push(format!("path:{}", c.name));
+    }
+    for c in &rig.constraints.physics {
+        v.push(format!("physics:{}", c.name));
+    }
+    for c in &rig.physics_chains {
+        v.push(format!("secondary_physics:{}", c.name));
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn collect_mesh_counts(rig: &RigAsset) -> Vec<(&str, &str, usize, usize)> {
+    let mut out = Vec::new();
+    for ((slot, att), a) in &rig.skeleton.default_skin.attachments {
+        if let Attachment::Mesh(m) = a {
+            out.push((slot.as_str(), att.as_str(), m.vertices.len(), m.triangles.len()));
+        }
+    }
+    out.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    out
+}
+
+/// Compute a semantic structural & animation revision diff between `old` and `new`.
+pub fn diff_rigs(old: &RigAsset, new: &RigAsset) -> RigDiff {
+    let old_info = inspect_rig(old);
+    let new_info = inspect_rig(new);
+
+    // 1. Bones (linear lookup avoids extra HashMap monomorphizations)
+    let mut bones_added = Vec::new();
+    let mut bones_removed = Vec::new();
+    let mut bones_modified = Vec::new();
+    for b in &new.skeleton.bones {
+        if old.skeleton.find_bone(&b.name).is_none() {
+            bones_added.push(b.name.clone());
+        }
+    }
+    for ob in &old.skeleton.bones {
+        let Some(ni) = new.skeleton.find_bone(&ob.name) else {
+            bones_removed.push(ob.name.clone());
+            continue;
+        };
+        let nb = &new.skeleton.bones[ni];
+        let op = ob.parent.and_then(|pi| old.skeleton.bones.get(pi)).map(|p| p.name.clone());
+        let np = nb.parent.and_then(|pi| new.skeleton.bones.get(pi)).map(|p| p.name.clone());
+        let parent_changed = (op != np).then_some((op, np));
+        let transform_changed = (ob.x - nb.x).abs() > 1e-3
+            || (ob.y - nb.y).abs() > 1e-3
+            || (ob.rotation - nb.rotation).abs() > 1e-3
+            || (ob.length - nb.length).abs() > 1e-3
+            || (ob.scale_x - nb.scale_x).abs() > 1e-3
+            || (ob.scale_y - nb.scale_y).abs() > 1e-3;
+        if parent_changed.is_some() || transform_changed {
+            bones_modified.push(BoneDiff {
+                name: ob.name.clone(),
+                parent_changed,
+                transform_changed,
+            });
+        }
+    }
+
+    // 2. Slots
+    let mut slots_added = Vec::new();
+    let mut slots_removed = Vec::new();
+    let mut slots_modified = Vec::new();
+    for s in &new.skeleton.slots {
+        if old.skeleton.find_slot(&s.name).is_none() {
+            slots_added.push(s.name.clone());
+        }
+    }
+    for os in &old.skeleton.slots {
+        let Some(ni) = new.skeleton.find_slot(&os.name) else {
+            slots_removed.push(os.name.clone());
+            continue;
+        };
+        let ns = &new.skeleton.slots[ni];
+        let attachment_changed = (os.attachment != ns.attachment)
+            .then_some((os.attachment.clone(), ns.attachment.clone()));
+        let blend_changed = (os.blend != ns.blend).then_some((
+            os.blend.as_spine_str().to_string(),
+            ns.blend.as_spine_str().to_string(),
+        ));
+        if attachment_changed.is_some() || blend_changed.is_some() {
+            slots_modified.push(SlotDiff {
+                name: os.name.clone(),
+                attachment_changed,
+                blend_changed,
+            });
+        }
+    }
+
+    // 3. Mesh geometry deltas (sorted merge walk)
+    let old_meshes = collect_mesh_counts(old);
+    let new_meshes = collect_mesh_counts(new);
+    let mut mesh_deltas = Vec::new();
+    let (mut oi, mut ni) = (0usize, 0usize);
+    while oi < old_meshes.len() || ni < new_meshes.len() {
+        let take_old = match (old_meshes.get(oi), new_meshes.get(ni)) {
+            (Some(a), Some(b)) => (a.0, a.1).cmp(&(b.0, b.1)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => break,
+        };
+        match take_old {
+            std::cmp::Ordering::Less => {
+                let (s, a, ov, ot) = old_meshes[oi];
+                mesh_deltas.push(MeshDelta {
+                    slot: s.into(),
+                    attachment: a.into(),
+                    old_verts: ov,
+                    new_verts: 0,
+                    old_tris: ot,
+                    new_tris: 0,
+                });
+                oi += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                let (s, a, nv, nt) = new_meshes[ni];
+                mesh_deltas.push(MeshDelta {
+                    slot: s.into(),
+                    attachment: a.into(),
+                    old_verts: 0,
+                    new_verts: nv,
+                    old_tris: 0,
+                    new_tris: nt,
+                });
+                ni += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let (s, a, ov, ot) = old_meshes[oi];
+                let (_, _, nv, nt) = new_meshes[ni];
+                if ov != nv || ot != nt {
+                    mesh_deltas.push(MeshDelta {
+                        slot: s.into(),
+                        attachment: a.into(),
+                        old_verts: ov,
+                        new_verts: nv,
+                        old_tris: ot,
+                        new_tris: nt,
+                    });
+                }
+                oi += 1;
+                ni += 1;
+            }
+        }
+    }
+
+    // 4. Constraints
+    let old_c = collect_constraint_labels(old);
+    let new_c = collect_constraint_labels(new);
+    let constraints_added: Vec<String> = new_c
+        .iter()
+        .filter(|x| old_c.binary_search(x).is_err())
+        .cloned()
+        .collect();
+    let constraints_removed: Vec<String> = old_c
+        .iter()
+        .filter(|x| new_c.binary_search(x).is_err())
+        .cloned()
+        .collect();
+
+    // 5. Skins
+    let mut skins_added: Vec<String> = new_info
+        .skin_names
+        .iter()
+        .filter(|s| !old_info.skin_names.contains(s))
+        .cloned()
+        .collect();
+    let mut skins_removed: Vec<String> = old_info
+        .skin_names
+        .iter()
+        .filter(|s| !new_info.skin_names.contains(s))
+        .cloned()
+        .collect();
+    skins_added.sort();
+    skins_removed.sort();
+
+    // 6. Animations
+    let mut anims_added = Vec::new();
+    let mut anims_removed = Vec::new();
+    let mut anims_modified = Vec::new();
+    for a in &new.animations {
+        if old.find_animation(&a.name).is_none() {
+            anims_added.push(a.name.clone());
+        }
+    }
+    for oa in &old.animations {
+        let Some(ni) = new.find_animation(&oa.name) else {
+            anims_removed.push(oa.name.clone());
+            continue;
+        };
+        let na = &new.animations[ni];
+        if (oa.duration - na.duration).abs() > 1e-3 || oa.looped != na.looped {
+            anims_modified.push(AnimDurationDelta {
+                name: oa.name.clone(),
+                old_duration: oa.duration,
+                new_duration: na.duration,
+                old_looped: oa.looped,
+                new_looped: na.looped,
+            });
+        }
+    }
+
+    RigDiff {
+        old_name: old.skeleton.name.clone(),
+        new_name: new.skeleton.name.clone(),
+        bones_added,
+        bones_removed,
+        bones_modified,
+        slots_added,
+        slots_removed,
+        slots_modified,
+        mesh_deltas,
+        vertex_delta: new_info.total_vertices as isize - old_info.total_vertices as isize,
+        triangle_delta: new_info.total_triangles as isize - old_info.total_triangles as isize,
+        constraints_added,
+        constraints_removed,
+        skins_added,
+        skins_removed,
+        anims_added,
+        anims_removed,
+        anims_modified,
+        hitboxes_delta: new_info.hitbox_count as isize - old_info.hitbox_count as isize,
+        points_delta: new_info.point_count as isize - old_info.point_count as isize,
+        events_delta: new_info.event_count as isize - old_info.event_count as isize,
+        param_grids_delta: new_info.param_grid_count as isize - old_info.param_grid_count as isize,
+        warp_deformers_delta: new_info.warp_deformer_count as isize
+            - old_info.warp_deformer_count as isize,
     }
 }
 
@@ -1031,5 +1597,67 @@ mod tests {
         assert_eq!(j.get("points").and_then(|v| v.as_i64()), Some(1));
         assert_eq!(j.get("hitboxes").and_then(|v| v.as_i64()), Some(1));
         assert!(info.format_human().contains("hero_inspect"));
+    }
+
+    #[test]
+    fn diff_rigs_detects_bone_slot_constraint_skin_anim_and_extra_deltas() {
+        use crate::skeleton::{BlendMode, PointAttachment, Skin};
+
+        let mut old_s = SkeletonData::new("hero_v1");
+        let r1 = old_s.add_bone(BoneData::new("root", None));
+        let t1 = old_s.add_bone(BoneData::new("torso", Some(r1)).with_pos(0.0, 20.0));
+        let _old_only = old_s.add_bone(BoneData::new("tail", Some(r1)));
+        old_s.add_slot(SlotData::new("body", t1));
+        old_s.compute_bind_poses();
+        let old_rig = RigAsset {
+            skeleton: old_s,
+            constraints: Default::default(),
+            physics_chains: Vec::new(),
+            animations: vec![AnimationClip::new("idle", 1.0, true)],
+        };
+
+        let mut new_s = SkeletonData::new("hero_v2");
+        let r2 = new_s.add_bone(BoneData::new("root", None));
+        let t2 = new_s.add_bone(BoneData::new("torso", Some(r2)).with_pos(0.0, 25.0)); // moved
+        let h2 = new_s.add_bone(BoneData::new("head", Some(t2)).with_pos(0.0, 40.0)); // added
+        let mut s_body = SlotData::new("body", t2);
+        s_body.blend = BlendMode::Additive; // changed blend
+        new_s.add_slot(s_body);
+        new_s.add_slot(SlotData::new("muzzle", h2)); // added slot
+        new_s.default_skin.insert(
+            "muzzle",
+            Attachment::Point(PointAttachment::new("muzzle", 5.0, 0.0, 0.0)),
+        );
+        new_s.add_skin(Skin::new("neon"));
+        new_s.compute_bind_poses();
+        let new_rig = RigAsset {
+            skeleton: new_s,
+            constraints: Default::default(),
+            physics_chains: vec![PhysicsChainData::new("hair_phys", vec![h2])],
+            animations: vec![
+                AnimationClip::new("idle", 1.5, true), // duration shifted
+                AnimationClip::new("slash", 0.8, false), // added anim
+            ],
+        };
+
+        let d = diff_rigs(&old_rig, &new_rig);
+        assert!(!d.is_empty());
+        assert_eq!(d.bones_added, vec!["head"]);
+        assert_eq!(d.bones_removed, vec!["tail"]);
+        assert_eq!(d.bones_modified.len(), 1);
+        assert!(d.bones_modified[0].transform_changed);
+        assert_eq!(d.slots_added, vec!["muzzle"]);
+        assert_eq!(d.slots_modified.len(), 1);
+        assert_eq!(d.constraints_added, vec!["secondary_physics:hair_phys"]);
+        assert_eq!(d.skins_added, vec!["neon"]);
+        assert_eq!(d.anims_added, vec!["slash"]);
+        assert_eq!(d.anims_modified.len(), 1);
+        assert_eq!(d.points_delta, 1);
+
+        let j = d.to_json();
+        assert_eq!(j.get("identical").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(j.get("pointsDelta").and_then(|v| v.as_i64()), Some(1));
+        assert!(d.format_human().contains("+ bone head"));
+        assert!(diff_rigs(&old_rig, &old_rig).is_empty());
     }
 }
