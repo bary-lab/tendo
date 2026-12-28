@@ -3403,6 +3403,200 @@ pub fn export_hitboxes_json(tables: &[ClipHitboxTable]) -> crate::json::JsonValu
     )])
 }
 
+fn scale_skin_geometry(skin: &mut crate::skeleton::Skin, factor: f32) {
+    use crate::skeleton::Attachment;
+    for att in skin.attachments.values_mut() {
+        match att {
+            Attachment::Region(r) => {
+                r.x *= factor;
+                r.y *= factor;
+                r.width *= factor;
+                r.height *= factor;
+            }
+            Attachment::Mesh(m) => {
+                m.width *= factor;
+                m.height *= factor;
+                for v in &mut m.vertices {
+                    *v = *v * factor;
+                }
+                for vw in &mut m.weights {
+                    for bw in vw {
+                        bw.bind_local = bw.bind_local * factor;
+                    }
+                }
+                for bs in &mut m.blendshapes {
+                    for d in &mut bs.deltas {
+                        *d = *d * factor;
+                    }
+                }
+            }
+            Attachment::BoundingBox(bb) => {
+                for v in &mut bb.vertices {
+                    *v = *v * factor;
+                }
+                for vw in &mut bb.weights {
+                    for bw in vw {
+                        bw.bind_local = bw.bind_local * factor;
+                    }
+                }
+            }
+            Attachment::Clipping(c) => {
+                for v in &mut c.vertices {
+                    *v = *v * factor;
+                }
+                for vw in &mut c.weights {
+                    for bw in vw {
+                        bw.bind_local = bw.bind_local * factor;
+                    }
+                }
+                for bs in &mut c.blendshapes {
+                    for d in &mut bs.deltas {
+                        *d = *d * factor;
+                    }
+                }
+            }
+            Attachment::Point(pt) => {
+                pt.x *= factor;
+                pt.y *= factor;
+            }
+            Attachment::Path(pa) => {
+                for v in &mut pa.vertices {
+                    *v = *v * factor;
+                }
+                for l in &mut pa.lengths {
+                    *l *= factor;
+                }
+            }
+        }
+    }
+}
+
+/// Uniformly scale an entire [`RigAsset`] by `factor` (`> 0`, e.g. `0.5` for `@0.5x` mobile LOD
+/// or `0.25` for web mini-games): scales bones, all skin attachments, warp deformers, 2.5D param
+/// grid deltas, spatial constraint offsets, physics capsules, and translation/FFD animation keys
+/// while preserving rotations, scales, shears, UVs, and skinning weights bit-for-bit.
+pub fn scale_rig(rig: &RigAsset, factor: f32) -> Result<RigAsset, String> {
+    use crate::constraints::{PositionMode, SpacingMode};
+    if !factor.is_finite() || factor <= 1e-5 {
+        return Err(format!("scale factor must be finite and > 0, got {factor}"));
+    }
+    let mut out = rig.clone();
+    let skel = &mut out.skeleton;
+    skel.width *= factor;
+    skel.height *= factor;
+    for b in &mut skel.bones {
+        b.x *= factor;
+        b.y *= factor;
+        b.length *= factor;
+    }
+    scale_skin_geometry(&mut skel.default_skin, factor);
+    for sk in &mut skel.skins {
+        scale_skin_geometry(sk, factor);
+    }
+    for w in &mut skel.warp_deformers {
+        w.min = w.min * factor;
+        w.max = w.max * factor;
+        for o in &mut w.rest_offsets {
+            *o = *o * factor;
+        }
+    }
+    for g in &mut skel.param_rig.grids {
+        for cell in &mut g.cells {
+            for bd in &mut cell.bone_deltas {
+                bd.dx *= factor;
+                bd.dy *= factor;
+            }
+            for fd in &mut cell.ffd_deltas {
+                for o in &mut fd.offsets {
+                    *o = *o * factor;
+                }
+                if let Some(u) = &mut fd.uniform_shift {
+                    *u = *u * factor;
+                }
+            }
+            for wd in &mut cell.warp_deltas {
+                for (_, _, d) in &mut wd.point_deltas {
+                    *d = *d * factor;
+                }
+                if let Some(s) = &mut wd.perspective_skew {
+                    *s = *s * factor;
+                }
+            }
+        }
+    }
+    skel.compute_bind_poses();
+
+    for c in &mut out.constraints.ik {
+        c.softness *= factor;
+    }
+    for c in &mut out.constraints.transform {
+        c.offset_x *= factor;
+        c.offset_y *= factor;
+    }
+    for c in &mut out.constraints.path {
+        if c.position_mode == PositionMode::Fixed {
+            c.position *= factor;
+        }
+        if c.spacing_mode == SpacingMode::Fixed {
+            c.spacing *= factor;
+        }
+    }
+    for c in &mut out.constraints.physics {
+        c.x *= factor;
+        c.y *= factor;
+        c.limit *= factor;
+    }
+    for ch in &mut out.physics_chains {
+        for cap in &mut ch.colliders {
+            cap.local_a = cap.local_a * factor;
+            cap.local_b = cap.local_b * factor;
+            cap.radius *= factor;
+        }
+    }
+
+    for clip in &mut out.animations {
+        for tl in &mut clip.bone_translate {
+            for k in &mut tl.frames {
+                k.x *= factor;
+                k.y *= factor;
+            }
+        }
+        for tl in &mut clip.deforms {
+            for k in &mut tl.frames {
+                for o in &mut k.offsets {
+                    *o = *o * factor;
+                }
+            }
+        }
+        for tl in &mut clip.path_position {
+            if out
+                .constraints
+                .path
+                .get(tl.path_index)
+                .is_some_and(|p| p.position_mode == PositionMode::Fixed)
+            {
+                for k in &mut tl.frames {
+                    k.value *= factor;
+                }
+            }
+        }
+        for tl in &mut clip.path_spacing {
+            if out
+                .constraints
+                .path
+                .get(tl.path_index)
+                .is_some_and(|p| p.spacing_mode == SpacingMode::Fixed)
+            {
+                for k in &mut tl.frames {
+                    k.value *= factor;
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4487,5 +4681,165 @@ mod tests {
 
         let jv = export_hitboxes_json(&[table]);
         assert_eq!(jv.get("clips").and_then(|v| v.as_array()).map(<[_]>::len), Some(1));
+    }
+
+    #[test]
+    fn scale_rig_satisfies_double_scale_identity_and_pose_hitbox_homothety() {
+        use crate::skeleton::{
+            Attachment, BoneWeight, BoundingBoxAttachment, MeshAttachment, PointAttachment,
+            RegionAttachment, SkinningMode, SlotData,
+        };
+
+        let mut skel = SkeletonData::new("lod_hero");
+        let root = skel.add_bone(BoneData::new("root", None).with_pos(10.0, 20.0));
+        let arm = skel.add_bone(
+            BoneData::new("arm", Some(root))
+                .with_pos(16.0, 40.0)
+                .with_rotation(30.0)
+                .with_length(50.0),
+        );
+        let mut s_reg = SlotData::new("body", root);
+        s_reg.attachment = Some("body".into());
+        let mut s_mesh = SlotData::new("cape", arm);
+        s_mesh.attachment = Some("cape".into());
+        let mut s_hb = SlotData::new("hitbox", arm);
+        s_hb.attachment = Some("hit".into());
+        let mut s_pt = SlotData::new("muzzle", arm);
+        s_pt.attachment = Some("tip".into());
+        for sd in [s_reg, s_mesh, s_hb, s_pt] {
+            skel.add_slot(sd);
+        }
+        skel.default_skin.insert(
+            "body",
+            Attachment::Region(RegionAttachment {
+                name: "body".into(),
+                region_name: "body".into(),
+                x: 4.0,
+                y: 8.0,
+                rotation: 15.0,
+                scale_x: 1.2,
+                scale_y: 0.9,
+                width: 64.0,
+                height: 80.0,
+                color: Color::WHITE,
+            }),
+        );
+        skel.default_skin.insert(
+            "cape",
+            Attachment::Mesh(MeshAttachment {
+                name: "cape".into(),
+                region_name: "cape".into(),
+                width: 40.0,
+                height: 60.0,
+                vertices: vec![Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(20.0, 60.0)],
+                uvs: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.5, 1.0)],
+                triangles: vec![[0, 1, 2]],
+                hull_len: 3,
+                weights: vec![
+                    vec![BoneWeight { bone_index: root, bind_local: Vec2::new(0.0, 0.0), weight: 1.0 }],
+                    vec![BoneWeight { bone_index: arm, bind_local: Vec2::new(24.0, -40.0), weight: 1.0 }],
+                    vec![BoneWeight { bone_index: arm, bind_local: Vec2::new(4.0, 20.0), weight: 1.0 }],
+                ],
+                skinning: SkinningMode::Dqs,
+                blendshapes: Vec::new(),
+                color: Color::WHITE,
+            }),
+        );
+        skel.default_skin.insert(
+            "hitbox",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "hit".into(),
+                vertices: vec![Vec2::new(0.0, -6.0), Vec2::new(40.0, -6.0), Vec2::new(40.0, 6.0), Vec2::new(0.0, 6.0)],
+                weights: Vec::new(),
+            }),
+        );
+        skel.default_skin.insert(
+            "muzzle",
+            Attachment::Point(PointAttachment::new("tip", 50.0, 4.0, 12.0)),
+        );
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("attack", 1.0, false);
+        clip.add_translate(
+            root,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear),
+                Vec2Keyframe::new(1.0, 32.0, -16.0, Curve::Linear),
+            ],
+        );
+        clip.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.0, 75.0, Curve::Linear),
+            ],
+        );
+        clip.deforms.push(DeformTimeline {
+            slot_name: "cape".into(),
+            attachment_name: "cape".into(),
+            frames: vec![DeformKeyframe {
+                time: 0.5,
+                offsets: vec![Vec2::new(2.0, -4.0), Vec2::new(6.0, 8.0), Vec2::ZERO],
+                curve: Curve::Linear,
+            }],
+        });
+        let orig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        assert!(scale_rig(&orig, 0.0).is_err());
+        assert!(scale_rig(&orig, -1.0).is_err());
+
+        // 1. Scale 0.5x and verify pose world positions + hitboxes + points are EXACT 0.5x & rotations identical!
+        let half = scale_rig(&orig, 0.5).expect("scale 0.5x");
+        for &t in &[0.0f32, 0.35, 0.7, 1.0] {
+            let mut po = SkeletonPose::from_data(&orig.skeleton);
+            let mut ph = SkeletonPose::from_data(&half.skeleton);
+            orig.animations[0].apply(&orig.skeleton, &mut po, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            half.animations[0].apply(&half.skeleton, &mut ph, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            po.update_world_transforms(&orig.skeleton);
+            ph.update_world_transforms(&half.skeleton);
+            for bi in 0..orig.skeleton.bones.len() {
+                let wo = po.bones[bi].world_origin();
+                let wh = ph.bones[bi].world_origin();
+                assert!((wh.x - wo.x * 0.5).abs() < 1e-4 && (wh.y - wo.y * 0.5).abs() < 1e-4);
+                let drot = shortest_angle_delta_deg(
+                    po.bones[bi].world.world_rotation_x_deg(),
+                    ph.bones[bi].world.world_rotation_x_deg(),
+                ).abs();
+                assert!(drot < 1e-4);
+            }
+            let hbo = orig.skeleton.compute_world_hitboxes(&po);
+            let hbh = half.skeleton.compute_world_hitboxes(&ph);
+            for (vo, vh) in hbo[0].vertices.iter().zip(hbh[0].vertices.iter()) {
+                assert!((vh.x - vo.x * 0.5).abs() < 1e-4 && (vh.y - vo.y * 0.5).abs() < 1e-4);
+            }
+            let pto = orig.skeleton.compute_world_points(&po);
+            let pth = half.skeleton.compute_world_points(&ph);
+            assert!((pth[0].position.x - pto[0].position.x * 0.5).abs() < 1e-4);
+            assert!((pth[0].position.y - pto[0].position.y * 0.5).abs() < 1e-4);
+            assert!(shortest_angle_delta_deg(pto[0].rotation, pth[0].rotation).abs() < 1e-4);
+        }
+
+        // 2. Double-scale identity: scale_rig(scale_rig(rig, 0.5), 2.0) == rig within < 1e-4!
+        let rt = scale_rig(&half, 2.0).expect("scale back 2x");
+        for (a, b) in orig.skeleton.bones.iter().zip(rt.skeleton.bones.iter()) {
+            assert!((a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4 && (a.length - b.length).abs() < 1e-4);
+            assert!((a.rotation - b.rotation).abs() < 1e-4);
+        }
+        assert!((rt.animations[0].bone_translate[0].frames[1].x - 32.0).abs() < 1e-4);
+        assert!((rt.animations[0].deforms[0].frames[0].offsets[1].y - 8.0).abs() < 1e-4);
+        // UVs and weights must stay bit-exact!
+        if let (Some(Attachment::Mesh(m1)), Some(Attachment::Mesh(m2))) = (
+            orig.skeleton.default_skin.get("cape", "cape"),
+            rt.skeleton.default_skin.get("cape", "cape"),
+        ) {
+            assert_eq!(m1.uvs, m2.uvs);
+            assert!((m1.vertices[1].x - m2.vertices[1].x).abs() < 1e-4);
+            assert!((m1.weights[1][0].bind_local.x - m2.weights[1][0].bind_local.x).abs() < 1e-4);
+        }
     }
 }

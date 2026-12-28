@@ -1834,3 +1834,124 @@ fn cli_retarget_cross_proportion_and_hitboxes_table_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_scale_lod_rig_and_atlas_homothety_and_roundtrip_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe, Vec2Keyframe};
+    use tendo::atlas::pack_atlas;
+    use tendo::constraints::ConstraintRig;
+    use tendo::image::{LayerImage, RgbaImage};
+    use tendo::math::{Color, Vec2};
+    use tendo::skeleton::{
+        Attachment, BoneData, BoundingBoxAttachment, RegionAttachment, SkeletonData, SlotData,
+    };
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4514_scale_lod");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut img = RgbaImage::new(64, 64);
+    for y in 8..56 {
+        for x in 12..52 {
+            img.set_pixel(x, y, [80, 180, 240, 255]);
+        }
+    }
+    let atlas = pack_atlas(
+        "hero.png",
+        &[LayerImage { name: "torso".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: img }],
+        4,
+        true,
+        false,
+    )
+    .unwrap();
+    atlas.save(&dir, "hero.atlas").unwrap();
+
+    let mut skel = SkeletonData::new("hero");
+    let root = skel.add_bone(BoneData::new("root", None).with_pos(20.0, 10.0));
+    let upper = skel.add_bone(BoneData::new("upper", Some(root)).with_pos(0.0, 40.0).with_rotation(45.0).with_length(60.0));
+    let mut s_reg = SlotData::new("torso", upper);
+    s_reg.attachment = Some("torso".into());
+    let mut s_hb = SlotData::new("hb", upper);
+    s_hb.attachment = Some("box".into());
+    skel.add_slot(s_reg);
+    skel.add_slot(s_hb);
+    skel.default_skin.insert(
+        "torso",
+        Attachment::Region(RegionAttachment {
+            name: "torso".into(),
+            region_name: "torso".into(),
+            x: 10.0,
+            y: 4.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 40.0,
+            height: 48.0,
+            color: Color::WHITE,
+        }),
+    );
+    skel.default_skin.insert(
+        "hb",
+        Attachment::BoundingBox(BoundingBoxAttachment {
+            name: "box".into(),
+            vertices: vec![Vec2::new(0.0, -8.0), Vec2::new(60.0, -8.0), Vec2::new(60.0, 8.0), Vec2::new(0.0, 8.0)],
+            weights: Vec::new(),
+        }),
+    );
+    skel.compute_bind_poses();
+    let mut clip = AnimationClip::new("dash", 1.0, false);
+    clip.add_translate(root, vec![Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear), Vec2Keyframe::new(1.0, 100.0, 20.0, Curve::Linear)]);
+    clip.add_rotate(upper, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(1.0, 30.0, Curve::Linear)]);
+    let rig = RigAsset { skeleton: skel, constraints: ConstraintRig::default(), physics_chains: Vec::new(), animations: vec![clip] };
+
+    let in_json = dir.join("hero.json");
+    let half_skel = dir.join("hero_05x.skel");
+    let back_json = dir.join("hero_10x.json");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    // 1. Scale 0.5x (both rig -> .skel AND atlas -> hero_05x.atlas + hero_05x.png)
+    let out1 = Command::new(bin)
+        .args([
+            "scale",
+            in_json.to_str().unwrap(),
+            "--factor",
+            "0.5",
+            "--atlas",
+            dir.join("hero.atlas").to_str().unwrap(),
+            "--out",
+            half_skel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tendo scale 0.5");
+    assert!(out1.status.success(), "scale 0.5 failed: {}", String::from_utf8_lossy(&out1.stderr));
+    assert!(dir.join("hero_05x.atlas").exists());
+    assert!(dir.join("hero_05x.png").exists());
+
+    let loaded_atlas = tendo::atlas::TextureAtlas::load_spine_atlas(dir.join("hero_05x.atlas")).unwrap();
+    assert_eq!(loaded_atlas.image.width, (atlas.image.width as f32 * 0.5).round() as u32);
+    assert_eq!(loaded_atlas.get_region("torso").unwrap().orig_width, 32);
+
+    // 2. Scale 2.0x back from binary .skel -> JSON and confirm exact roundtrip identity (< 1e-4)
+    let out2 = Command::new(bin)
+        .args([
+            "scale",
+            half_skel.to_str().unwrap(),
+            "--factor",
+            "2.0",
+            "--out",
+            back_json.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tendo scale 2.0");
+    assert!(out2.status.success(), "scale 2.0 failed: {}", String::from_utf8_lossy(&out2.stderr));
+    let back_rig = tendo::spine_io::import_spine_json(&fs::read_to_string(&back_json).unwrap(), "back").unwrap();
+    assert!((back_rig.skeleton.bones[0].x - 20.0).abs() < 1e-4);
+    assert!((back_rig.skeleton.bones[1].length - 60.0).abs() < 1e-4);
+    assert!((back_rig.skeleton.bones[1].rotation - 45.0).abs() < 1e-4);
+    assert!((back_rig.animations[0].bone_translate[0].frames[1].x - 100.0).abs() < 1e-4);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1322,6 +1322,10 @@ pub struct SpineValidationReport {
 /// CDT meshes, region & path attachments, 2-bone/FABRIK IK, Transform, Path, and Physics
 /// constraints, plus bone/slot/IK/deform animation timelines with Bézier curves!
 pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigAsset, String> {
+    import_spine_json_inner(json_str, name.into())
+}
+
+fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigAsset, String> {
     use crate::animation::{
         AttachmentKeyframe, ColorKeyframe, DeformKeyframe, DeformTimeline, EventKeyframe,
         IkMixTimeline, ScalarKeyframe, SlotAttachmentTimeline, SlotColorTimeline,
@@ -1338,7 +1342,6 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
     };
 
     let root = parse_json(json_str)?;
-    let fallback_name = name.into();
     if is_dragonbones_json(&root) {
         return import_dragonbones_value(&root, &fallback_name);
     }

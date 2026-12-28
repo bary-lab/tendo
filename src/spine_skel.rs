@@ -1282,6 +1282,10 @@ fn write_animation(
 
 /// Parse Spine 4.2 binary `.skel` bytes into an executable native `RigAsset`.
 pub fn import_spine_skel(data: &[u8], name: impl Into<String>) -> Result<RigAsset, String> {
+    import_spine_skel_inner(data, name.into())
+}
+
+fn import_spine_skel_inner(data: &[u8], name: String) -> Result<RigAsset, String> {
     let mut r = SkelReader::new(data);
 
     // Header

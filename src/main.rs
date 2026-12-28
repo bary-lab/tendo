@@ -7,9 +7,9 @@ use tendo::animation::{
     AnimationState, TrackEntry, bake_transition_clip, compose_skins, event_cue_sheet_to_json,
     export_hitboxes_json, extract_event_cue_sheet, extract_frame_hitboxes,
     format_event_cue_sheet_csv, heal_loop_seam, mirror_rig_x, optimize_rig, retarget_animation,
-    retime_clip,
+    retime_clip, scale_rig,
 };
-use tendo::atlas::unpack_atlas_file;
+use tendo::atlas::{scale_atlas, unpack_atlas_file};
 use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use tendo::eval::{diff_rigs, evaluate_and_autofix, evaluate_rig, inspect_rig_with_atlas};
@@ -60,6 +60,7 @@ USAGE:
   tendo optimize     <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--source <layers_or_psd>] [--json]
   tendo retime       <in.tendo|json|skel> [--clip <name>] [--speed <f32> | --duration <sec>] [--reverse] [--heal-loop] --out <out.json|skel>
   tendo retarget     <src.tendo|json|skel> --onto <dst.tendo|json|skel> [--clip <name>] [--map <a=b,c=d>] [--scale-translations] --out <out.json|skel> [--json]
+  tendo scale        <in.tendo|json|skel> --factor <0.5> [--atlas <in.atlas>] --out <out.json|skel>
   tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
   tendo hitboxes     <in.tendo|json|skel> [--clip <name>] [--fps 30] [--out hitboxes.json]
   tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]
@@ -83,24 +84,27 @@ fn has_flag(args: &[String], key: &str) -> bool {
     args.iter().any(|a| a == key)
 }
 
+fn flag_f32(args: &[String], key: &str, def: f32) -> f32 {
+    flag_value(args, key).and_then(|s| s.parse().ok()).unwrap_or(def)
+}
+
+fn flag_usize(args: &[String], key: &str, def: usize) -> usize {
+    flag_value(args, key).and_then(|s| s.parse().ok()).unwrap_or(def)
+}
+
+fn write_text_file(path: &str, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("write {path}: {e}"))
+}
+
 fn run_build(args: &[String]) -> Result<(), String> {
     let dsl_path = args
         .first()
         .ok_or("usage: tendo build <rig.tendo> --out <dir>")?;
     let out_dir = flag_value(args, "--out").unwrap_or("./tendo_out");
-    let fps: u16 = flag_value(args, "--fps")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60);
-    let ssaa: u32 = flag_value(args, "--ssaa")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2);
-    let motion_blur: usize = flag_value(args, "--motion-blur")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-    let onion_skin: usize = flag_value(args, "--onion-skin")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
-        .min(3);
+    let fps = flag_usize(args, "--fps", 60) as u16;
+    let ssaa = flag_usize(args, "--ssaa", 2) as u32;
+    let motion_blur = flag_usize(args, "--motion-blur", 1);
+    let onion_skin = flag_usize(args, "--onion-skin", 0).min(3);
     let formats = flag_value(args, "--formats").unwrap_or("spine,sheet,contact,wireframe");
     let sheet_fmt = flag_value(args, "--sheet-format");
     let autofix = has_flag(args, "--autofix");
@@ -432,16 +436,9 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
     let atlas_path = flag_value(args, "--atlas")
         .ok_or("missing --atlas <file.atlas> argument")?;
     let out_dir = flag_value(args, "--out").unwrap_or("./spine_render_out");
-    let fps: u16 = flag_value(args, "--fps")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60);
-    let ssaa: u32 = flag_value(args, "--ssaa")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2);
-    let onion_skin: usize = flag_value(args, "--onion-skin")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
-        .min(3);
+    let fps = flag_usize(args, "--fps", 60) as u16;
+    let ssaa = flag_usize(args, "--ssaa", 2) as u32;
+    let onion_skin = flag_usize(args, "--onion-skin", 0).min(3);
     let formats = flag_value(args, "--formats").unwrap_or("contact,wireframe");
     let sheet_fmt = flag_value(args, "--sheet-format");
     let autofix = has_flag(args, "--autofix");
@@ -521,9 +518,7 @@ fn run_auto_rig(args: &[String]) -> Result<(), String> {
         .ok_or("usage: tendo auto-rig <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]")?;
     let out_dsl = flag_value(args, "--out").unwrap_or("./auto_rig.tendo");
     let name_opt = flag_value(args, "--name");
-    let fps: f32 = flag_value(args, "--fps")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60.0);
+    let fps = flag_f32(args, "--fps", 60.0);
 
     let report = infer_auto_rig_from_path(Path::new(src_path), Some(Path::new(out_dsl)), name_opt, fps)?;
     println!(
@@ -538,13 +533,9 @@ fn run_import_svg(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or("usage: tendo import-svg <character.svg> --out <layers_dir> [--size 512] [--auto-rig]")?;
     let out_dir = flag_value(args, "--out").unwrap_or("./svg_layers");
-    let size: u32 = flag_value(args, "--size")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(512);
+    let size = flag_usize(args, "--size", 512) as u32;
     let do_auto_rig = has_flag(args, "--auto-rig");
-    let fps: f32 = flag_value(args, "--fps")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60.0);
+    let fps = flag_f32(args, "--fps", 60.0);
 
     let cfg = SvgImportConfig {
         max_size: size,
@@ -588,9 +579,7 @@ fn run_lipsync(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or("usage: tendo lipsync <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]")?;
     let out_path = flag_value(args, "--out").unwrap_or("./lipsync.tendo");
-    let fps: f32 = flag_value(args, "--fps")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60.0);
+    let fps = flag_f32(args, "--fps", 60.0);
     let slot = flag_value(args, "--slot").unwrap_or("mouth");
     let jaw = flag_value(args, "--jaw");
     let anim = flag_value(args, "--anim").unwrap_or("lipsync");
@@ -790,12 +779,8 @@ fn run_blend(args: &[String]) -> Result<(), String> {
     let from_anim = flag_value(args, "--from").ok_or("missing --from")?;
     let to_anim = flag_value(args, "--to").ok_or("missing --to")?;
     let out_path = flag_value(args, "--out").ok_or("missing --out")?;
-    let duration: f32 = flag_value(args, "--duration")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0.25);
-    let fps: f32 = flag_value(args, "--fps")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30.0);
+    let duration = flag_f32(args, "--duration", 0.25);
+    let fps = flag_f32(args, "--fps", 30.0);
     let mask_bone = flag_value(args, "--mask-bone");
     let default_name = format!("{from_anim}_to_{to_anim}");
     let out_name = flag_value(args, "--name").unwrap_or(&default_name);
@@ -898,9 +883,7 @@ fn run_optimize(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or("usage: tendo optimize <in> --out <out> [--tolerance 0.001] [--json]")?;
     let out_path = flag_value(args, "--out").ok_or("missing --out")?;
-    let tol: f32 = flag_value(args, "--tolerance")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0.001);
+    let tol = flag_f32(args, "--tolerance", 0.001);
     let as_json = has_flag(args, "--json");
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
     let (opt, report) = optimize_rig(&rig, tol);
@@ -923,9 +906,7 @@ fn run_retime(args: &[String]) -> Result<(), String> {
     let target_dur: Option<f32> = flag_value(args, "--duration").and_then(|s| s.parse().ok());
     let reverse = has_flag(args, "--reverse");
     let heal_loop = has_flag(args, "--heal-loop");
-    let tail: f32 = flag_value(args, "--tail")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0.2);
+    let tail = flag_f32(args, "--tail", 0.2);
 
     let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
     let target_names: Vec<String> = if let Some(cn) = clip_filter {
@@ -972,9 +953,7 @@ fn run_events(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or("usage: tendo events <in> [--clip <name>] [--fps 60] [--format json|csv]")?;
     let clip_filter = flag_value(args, "--clip");
-    let fps: f32 = flag_value(args, "--fps")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60.0);
+    let fps = flag_f32(args, "--fps", 60.0);
     let fmt = flag_value(args, "--format").unwrap_or("json");
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
     let cues = extract_event_cue_sheet(&rig, fps, clip_filter);
@@ -1058,9 +1037,7 @@ fn run_hitboxes(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or("usage: tendo hitboxes <in> [--clip <name>] [--fps 30] [--out hitboxes.json]")?;
     let clip_filter = flag_value(args, "--clip");
-    let fps: f32 = flag_value(args, "--fps")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30.0);
+    let fps = flag_f32(args, "--fps", 30.0);
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
     let names: Vec<String> = if let Some(cn) = clip_filter {
         vec![cn.to_string()]
@@ -1073,10 +1050,39 @@ fn run_hitboxes(args: &[String]) -> Result<(), String> {
     }
     let text = export_hitboxes_json(&tables).to_json_string(true);
     if let Some(out_path) = flag_value(args, "--out") {
-        std::fs::write(out_path, &text).map_err(|e| format!("write {out_path}: {e}"))?;
+        write_text_file(out_path, &text)?;
         println!("hitboxes -> {out_path} ({} clip(s))", tables.len());
     } else {
         println!("{text}");
+    }
+    Ok(())
+}
+
+fn run_scale(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo scale <in> --factor <0.5> [--atlas <in.atlas>] --out <out>")?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let factor: f32 = flag_value(args, "--factor")
+        .ok_or("missing --factor <f32>")?
+        .parse()
+        .map_err(|_| "invalid --factor value".to_string())?;
+    let (rig, maybe_atlas) = load_rig_for_inspection(input_path, args)?;
+    let scaled = scale_rig(&rig, factor)?;
+    let sz = write_rig_output(&scaled, out_path)?;
+    if let Some(atlas) = maybe_atlas.filter(|a| !a.regions.is_empty()) {
+        let mut s_atlas = scale_atlas(&atlas, factor)?;
+        let op = Path::new(out_path);
+        let dir = op.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let stem = op.file_stem().and_then(|s| s.to_str()).unwrap_or("scaled");
+        s_atlas.page_name = format!("{stem}.png");
+        s_atlas.save(dir, &format!("{stem}.atlas"))?;
+        println!(
+            "scale -> {out_path} ({factor}x, {sz} B) + {stem}.atlas ({}x{})",
+            s_atlas.image.width, s_atlas.image.height
+        );
+    } else {
+        println!("scale -> {out_path} ({factor}x, {sz} B)");
     }
     Ok(())
 }
@@ -1244,9 +1250,7 @@ fn export_one_showcase(
 fn run_showcase(args: &[String]) -> Result<(), String> {
     let target = args.first().map(String::as_str).unwrap_or("all");
     let out_dir = Path::new(flag_value(args, "--out").unwrap_or("./showcase_out"));
-    let fps: u16 = flag_value(args, "--fps")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60);
+    let fps = flag_usize(args, "--fps", 60) as u16;
     let full_media = has_flag(args, "--media");
 
     if target == "ronin" || target == "all" {
@@ -1313,12 +1317,8 @@ fn run_showcase(args: &[String]) -> Result<(), String> {
 #[cfg(feature = "vector-synth")]
 fn run_bench(args: &[String]) -> Result<(), String> {
     use std::time::Instant;
-    let frames_n: usize = flag_value(args, "--frames")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(120);
-    let size: u32 = flag_value(args, "--size")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(512);
+    let frames_n = flag_usize(args, "--frames", 120);
+    let size = flag_usize(args, "--size", 512) as u32;
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -1514,6 +1514,7 @@ fn main() -> ExitCode {
         "optimize" => run_optimize(&args[1..]),
         "retime" => run_retime(&args[1..]),
         "retarget" => run_retarget(&args[1..]),
+        "scale" => run_scale(&args[1..]),
         "events" => run_events(&args[1..]),
         "hitboxes" => run_hitboxes(&args[1..]),
         "atlas-unpack" => run_atlas_unpack(&args[1..]),

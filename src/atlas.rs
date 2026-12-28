@@ -124,7 +124,10 @@ impl TextureAtlas {
 
     /// Save `<dir>/<page_name>` PNG and `<dir>/<stem>.atlas`.
     pub fn save(&self, dir: impl AsRef<Path>, atlas_filename: &str) -> Result<(), String> {
-        let dir = dir.as_ref();
+        self.save_path(dir.as_ref(), atlas_filename)
+    }
+
+    fn save_path(&self, dir: &Path, atlas_filename: &str) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create atlas dir: {e}"))?;
         self.image.save_png(dir.join(&self.page_name))?;
         std::fs::write(dir.join(atlas_filename), self.to_spine_atlas_text())
@@ -133,7 +136,10 @@ impl TextureAtlas {
 
     /// Parse a Spine 4.2 `.atlas` text file and load its companion page PNG from `base_dir`.
     pub fn load_spine_atlas(atlas_path: impl AsRef<Path>) -> Result<Self, String> {
-        let path = atlas_path.as_ref();
+        Self::load_spine_atlas_path(atlas_path.as_ref())
+    }
+
+    fn load_spine_atlas_path(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("read .atlas failed: {e}"))?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         Self::parse_spine_atlas(&text, |page_file| RgbaImage::load_png(base_dir.join(page_file)))
@@ -821,6 +827,79 @@ pub fn pack_atlas(
     })
 }
 
+/// Resample a packed [`TextureAtlas`] page by `factor` (e.g. `0.5` for `@0.5x` mobile LOD or
+/// `0.25` for web mini-games) in premultiplied-alpha space and proportionally scale all
+/// `.atlas` `size` / `bounds` / `offsets` / `orig` metadata coordinates.
+pub fn scale_atlas(atlas: &TextureAtlas, factor: f32) -> Result<TextureAtlas, String> {
+    if !factor.is_finite() || factor <= 1e-5 {
+        return Err(format!("atlas scale factor must be finite and > 0, got {factor}"));
+    }
+    let nw = ((atlas.image.width as f32 * factor).round() as u32).max(1);
+    let nh = ((atlas.image.height as f32 * factor).round() as u32).max(1);
+    let image = atlas.image.resize_premul(nw, nh);
+
+    let mut regions = Vec::with_capacity(atlas.regions.len());
+    let mut index = HashMap::with_capacity(atlas.regions.len());
+    for (i, r) in atlas.regions.iter().enumerate() {
+        let mut x = ((r.x as f32 * factor).round() as u32).min(nw.saturating_sub(1));
+        let mut y = ((r.y as f32 * factor).round() as u32).min(nh.saturating_sub(1));
+        let mut width = ((r.width as f32 * factor).round() as u32).max(1);
+        let mut height = ((r.height as f32 * factor).round() as u32).max(1);
+        let (pw, ph) = if r.rotated {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        if x + pw > nw {
+            if pw <= nw {
+                x = nw - pw;
+            } else if r.rotated {
+                height = nw.saturating_sub(x).max(1);
+            } else {
+                width = nw.saturating_sub(x).max(1);
+            }
+        }
+        if y + ph > nh {
+            if ph <= nh {
+                y = nh - ph;
+            } else if r.rotated {
+                width = nh.saturating_sub(y).max(1);
+            } else {
+                height = nh.saturating_sub(y).max(1);
+            }
+        }
+        let orig_width = ((r.orig_width as f32 * factor).round() as u32).max(width);
+        let orig_height = ((r.orig_height as f32 * factor).round() as u32).max(height);
+        let offset_x = ((r.offset_x as f32 * factor).round() as u32)
+            .min(orig_width.saturating_sub(width));
+        let offset_y = ((r.offset_y as f32 * factor).round() as u32)
+            .min(orig_height.saturating_sub(height));
+        index.insert(r.name.clone(), i);
+        regions.push(AtlasRegion {
+            name: r.name.clone(),
+            x,
+            y,
+            width,
+            height,
+            rotated: r.rotated,
+            orig_width,
+            orig_height,
+            offset_x,
+            offset_y,
+            canvas_x: (r.canvas_x as f32 * factor).round() as i32,
+            canvas_y: (r.canvas_y as f32 * factor).round() as i32,
+        });
+    }
+
+    Ok(TextureAtlas {
+        page_name: atlas.page_name.clone(),
+        image,
+        padding: (atlas.padding as f32 * factor).round() as u32,
+        regions,
+        index,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,5 +1071,43 @@ mod tests {
         assert_eq!(got_t.data, trimmed.data);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scale_atlas_resamples_image_and_scales_bounds_and_offsets_accurately() {
+        let mut img = RgbaImage::new(64, 48);
+        for y in 8..40 {
+            for x in 12..52 {
+                img.set_pixel(x, y, [200, 100, 60, 255]);
+            }
+        }
+        let layers = vec![LayerImage {
+            name: "shield".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: img,
+        }];
+        let atlas = pack_atlas("hd.png", &layers, 4, true, false).expect("pack");
+        assert!(scale_atlas(&atlas, 0.0).is_err());
+        assert!(scale_atlas(&atlas, -0.5).is_err());
+
+        let half = scale_atlas(&atlas, 0.5).expect("scale 0.5x");
+        assert_eq!(half.image.width, (atlas.image.width as f32 * 0.5).round() as u32);
+        assert_eq!(half.image.height, (atlas.image.height as f32 * 0.5).round() as u32);
+        let r_orig = atlas.get_region("shield").expect("orig shield");
+        let r_half = half.get_region("shield").expect("half shield");
+        assert_eq!(r_half.width, (r_orig.width as f32 * 0.5).round() as u32);
+        assert_eq!(r_half.height, (r_orig.height as f32 * 0.5).round() as u32);
+        assert_eq!(r_half.orig_width, 32);
+        assert_eq!(r_half.orig_height, 24);
+        assert_eq!(r_half.offset_x, 6);
+        assert_eq!(r_half.offset_y, 4);
+        // Sample center of scaled shield region: must retain clean RGB color without dark fringe
+        let cx = r_half.x + r_half.width / 2;
+        let cy = r_half.y + r_half.height / 2;
+        let px = half.image.get_pixel(cx, cy);
+        assert!((px[0] as i32 - 200).abs() <= 2 && px[3] == 255);
     }
 }

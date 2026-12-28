@@ -253,129 +253,83 @@ pub fn audit_motion_qa(rig: &RigAsset) -> MotionQaReport {
 
     // 3. Dead leaf bones & empty slots
     let mut bone_used = vec![false; n_bones];
-    if n_bones > 0 {
-        bone_used[0] = true;
-    }
+    let mut mark = |bi: usize| {
+        if let Some(u) = bone_used.get_mut(bi) {
+            *u = true;
+        }
+    };
+    mark(0);
     for b in &skel.bones {
-        if let Some(pi) = b.parent
-            && pi < n_bones
-        {
-            bone_used[pi] = true;
+        if let Some(pi) = b.parent {
+            mark(pi);
         }
     }
     for s in &skel.slots {
-        if s.bone_index < n_bones {
-            bone_used[s.bone_index] = true;
-        }
+        mark(s.bone_index);
     }
     for skin in std::iter::once(&skel.default_skin).chain(skel.skins.iter()) {
         for att in skin.attachments.values() {
-            match att {
-                Attachment::Mesh(m) => {
-                    for vw in &m.weights {
-                        for bw in vw {
-                            if bw.bone_index < n_bones {
-                                bone_used[bw.bone_index] = true;
-                            }
-                        }
-                    }
+            let ws: &[Vec<crate::skeleton::BoneWeight>] = match att {
+                Attachment::Mesh(m) => &m.weights,
+                Attachment::BoundingBox(bb) => &bb.weights,
+                Attachment::Clipping(c) => &c.weights,
+                _ => &[],
+            };
+            for vw in ws {
+                for bw in vw {
+                    mark(bw.bone_index);
                 }
-                Attachment::BoundingBox(bb) => {
-                    for vw in &bb.weights {
-                        for bw in vw {
-                            if bw.bone_index < n_bones {
-                                bone_used[bw.bone_index] = true;
-                            }
-                        }
-                    }
-                }
-                Attachment::Clipping(c) => {
-                    for vw in &c.weights {
-                        for bw in vw {
-                            if bw.bone_index < n_bones {
-                                bone_used[bw.bone_index] = true;
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
     }
     for ik in &rig.constraints.ik {
         for &bi in &ik.bones {
-            if bi < n_bones {
-                bone_used[bi] = true;
-            }
+            mark(bi);
         }
-        if ik.target_bone < n_bones {
-            bone_used[ik.target_bone] = true;
-        }
+        mark(ik.target_bone);
     }
     for fb in &rig.constraints.fabrik {
         for &bi in &fb.bones {
-            if bi < n_bones {
-                bone_used[bi] = true;
-            }
+            mark(bi);
         }
-        if fb.target_bone < n_bones {
-            bone_used[fb.target_bone] = true;
-        }
+        mark(fb.target_bone);
     }
     for tc in &rig.constraints.transform {
         for &bi in &tc.bones {
-            if bi < n_bones {
-                bone_used[bi] = true;
-            }
+            mark(bi);
         }
-        if tc.target_bone < n_bones {
-            bone_used[tc.target_bone] = true;
-        }
+        mark(tc.target_bone);
     }
     for pc in &rig.constraints.path {
         for &bi in &pc.bones {
-            if bi < n_bones {
-                bone_used[bi] = true;
-            }
+            mark(bi);
         }
     }
     for ph in &rig.constraints.physics {
-        if ph.bone_index < n_bones {
-            bone_used[ph.bone_index] = true;
-        }
+        mark(ph.bone_index);
     }
     for ch in &rig.physics_chains {
         for &bi in &ch.bones {
-            if bi < n_bones {
-                bone_used[bi] = true;
-            }
+            mark(bi);
         }
     }
     for clip in &rig.animations {
         for tl in &clip.bone_rotate {
-            if tl.bone_index < n_bones {
-                bone_used[tl.bone_index] = true;
-            }
+            mark(tl.bone_index);
         }
         for tl in &clip.bone_translate {
-            if tl.bone_index < n_bones {
-                bone_used[tl.bone_index] = true;
-            }
+            mark(tl.bone_index);
         }
         for tl in &clip.bone_scale {
-            if tl.bone_index < n_bones {
-                bone_used[tl.bone_index] = true;
-            }
+            mark(tl.bone_index);
         }
         for tl in &clip.bone_shear {
-            if tl.bone_index < n_bones {
-                bone_used[tl.bone_index] = true;
-            }
+            mark(tl.bone_index);
         }
     }
-    for (bi, &used) in bone_used.iter().enumerate() {
+    for (bone, &used) in skel.bones.iter().zip(bone_used.iter()) {
         if !used {
-            rep.dead_bones.push(skel.bones[bi].name.clone());
+            rep.dead_bones.push(bone.name.clone());
         }
     }
 

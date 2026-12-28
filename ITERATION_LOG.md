@@ -519,3 +519,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **979 KB** (`1,002,160 B`, `<= 985 KB`), `release` (full): **1,143 KB** (`1,170,048 B`, `<= 1.18 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **127/127 full tests** (100 unit + 18 E2E integration + 9 stress/fuzz) & **100/100 lite tests** (92 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.14 — Multi-LOD Rig & Atlas Scaler (`tendo scale`) + `-16 KB` Mach-O Binary Slimming (130 Full Tests!)
+- **Full-Pipeline Multi-LOD Skeleton & Atlas Scaler (`scale_rig`, `scale_atlas`, `RgbaImage::resize_premul`, `tendo scale`) (`src/animation.rs`, `src/atlas.rs`, `src/image.rs`, `src/main.rs`)**:
+  - Implemented `scale_rig(&RigAsset, factor) -> Result<RigAsset, String>` uniformly scaling skeleton dimensions, bone coordinates/lengths, all default & named skin attachment geometry (`Region`, weighted/unweighted `Mesh` + `BlendShape` deltas, `BoundingBox`, `Clipping`, `Point`, `Path`), `WarpDeformer` cages, `ParamRig` deltas, spatial constraint offsets (`IK` softness, `Transform` XY, `Fixed` `Path` position/spacing, `Physics` x/y/limit & capsule colliders), and `translate`/`deform`/`Fixed`-path animation timelines — while preserving rotations, scales, shears, UVs, and weights bit-for-bit.
+  - Verified mathematical invariants: double-scale identity `scale_rig(scale_rig(rig, 0.5), 2.0) == rig` (`< 1e-4`) and exact `0.5×` pose/hitbox/point homothety across animated frames (rotation delta `< 1e-4`).
+  - Implemented premultiplied-alpha area-box/bilinear `RgbaImage::resize_premul` and `scale_atlas(&TextureAtlas, factor)` (anti-aliased `@0.5x`/`@0.25x` atlas page resampling + exact `.atlas` `size`/`bounds`/`offsets`/`orig` scaling), wired into CLI `tendo scale <in.tendo|json|skel> --factor <0.5> [--atlas <in.atlas>] --out <out.json|skel>`.
+- **Surgical Mach-O `__DATA_CONST` & Monomorphization Slimming (`-16 KB` on `release-lite`!)**:
+  - De-monomorphized `import_spine_json`, `import_spine_skel`, `RgbaImage::save_png/load_png/load_png_folder`, and `TextureAtlas::save/load_spine_atlas`; consolidated repetitive CLI numeric parsing (`flag_f32` / `flag_usize`) in `src/main.rs`; and replaced ~80 redundant panicking slice-indexing sites (`core::panic::Location` structs in `__DATA_CONST`) with zero-panic slice patterns & iterators across `src/image.rs`, `src/eval.rs`, `src/physics.rs`, and `src/renderer.rs` — dropping `__DATA_CONST` from `49,152 B` back down to `32,768 B` (`-16,384 B`)!
+- **Verified Footprint & Tests**:
+  - `release-lite`: **963 KB** (`985,648 B`, `-16 KB` vs `v4.5.13`, beating `<= 965 KB`!), `release` (full): **1,143 KB** (`1,170,032 B`, `<= 1.15 MB`, `-16 B` vs `v4.5.13`!).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **130/130 full tests** (102 unit + 19 E2E integration + 9 stress/fuzz) & **102/102 lite tests** (94 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

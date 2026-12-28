@@ -63,19 +63,23 @@ impl RgbaImage {
     #[inline]
     pub fn get_pixel(&self, x: u32, y: u32) -> [u8; 4] {
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        [
-            self.data[idx],
-            self.data[idx + 1],
-            self.data[idx + 2],
-            self.data[idx + 3],
-        ]
+        if let Some(&[r, g, b, a]) = self.data.get(idx..idx + 4) {
+            [r, g, b, a]
+        } else {
+            [0; 4]
+        }
     }
 
     #[inline]
     pub fn set_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) {
         if x < self.width && y < self.height {
             let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-            self.data[idx..idx + 4].copy_from_slice(&rgba);
+            if let Some([r, g, b, a]) = self.data.get_mut(idx..idx + 4) {
+                *r = rgba[0];
+                *g = rgba[1];
+                *b = rgba[2];
+                *a = rgba[3];
+            }
         }
     }
 
@@ -247,12 +251,16 @@ impl RgbaImage {
     }
 
     pub fn save_png(&self, path: impl AsRef<Path>) -> Result<(), String> {
-        if let Some(parent) = path.as_ref().parent()
+        self.save_png_path(path.as_ref())
+    }
+
+    fn save_png_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
         }
-        fs::write(path.as_ref(), self.encode_png()).map_err(|e| format!("write png failed: {e}"))
+        fs::write(path, self.encode_png()).map_err(|e| format!("write png failed: {e}"))
     }
 
     pub fn decode_png(bytes: &[u8]) -> Result<Self, String> {
@@ -260,8 +268,111 @@ impl RgbaImage {
     }
 
     pub fn load_png(path: impl AsRef<Path>) -> Result<Self, String> {
-        let bytes = fs::read(path.as_ref()).map_err(|e| format!("read png failed: {e}"))?;
+        Self::load_png_path(path.as_ref())
+    }
+
+    fn load_png_path(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path).map_err(|e| format!("read png failed: {e}"))?;
         Self::decode_png(&bytes)
+    }
+
+    /// Resize image in premultiplied-alpha space (area box filter when downscaling, bilinear when upscaling).
+    pub fn resize_premul(&self, new_w: u32, new_h: u32) -> Self {
+        let nw = new_w.max(1);
+        let nh = new_h.max(1);
+        if nw == self.width && nh == self.height {
+            return self.clone();
+        }
+        let mut out = Self::new(nw, nh);
+        let sw = self.width.max(1) as f32;
+        let sh = self.height.max(1) as f32;
+        let scale_x = sw / nw as f32;
+        let scale_y = sh / nh as f32;
+
+        if scale_x >= 1.0 && scale_y >= 1.0 {
+            // Exact area-weighted box filter in premultiplied alpha space for crisp LOD downsampling
+            for dy in 0..nh {
+                let y0 = dy as f32 * scale_y;
+                let y1 = (y0 + scale_y).min(sh);
+                let iy0 = (y0.floor() as u32).min(self.height.saturating_sub(1));
+                let iy1 = (y1.ceil() as u32).min(self.height);
+                for dx in 0..nw {
+                    let x0 = dx as f32 * scale_x;
+                    let x1 = (x0 + scale_x).min(sw);
+                    let ix0 = (x0.floor() as u32).min(self.width.saturating_sub(1));
+                    let ix1 = (x1.ceil() as u32).min(self.width);
+                    let mut acc = [0.0f32; 4];
+                    let mut wsum = 0.0f32;
+                    for sy in iy0..iy1 {
+                        let wy = ((sy as f32 + 1.0).min(y1) - (sy as f32).max(y0)).max(0.0);
+                        for sx in ix0..ix1 {
+                            let wx = ((sx as f32 + 1.0).min(x1) - (sx as f32).max(x0)).max(0.0);
+                            let w = wx * wy;
+                            if w > 0.0 {
+                                let p = premul_f32(self.get_pixel(sx, sy));
+                                acc[0] += p[0] * w;
+                                acc[1] += p[1] * w;
+                                acc[2] += p[2] * w;
+                                acc[3] += p[3] * w;
+                                wsum += w;
+                            }
+                        }
+                    }
+                    if wsum > 1e-6 {
+                        let inv = 1.0 / wsum;
+                        let a = (acc[3] * inv).clamp(0.0, 1.0);
+                        let (r, g, b) = if a > 1e-5 {
+                            (
+                                (acc[0] * inv / a).clamp(0.0, 1.0),
+                                (acc[1] * inv / a).clamp(0.0, 1.0),
+                                (acc[2] * inv / a).clamp(0.0, 1.0),
+                            )
+                        } else {
+                            (0.0, 0.0, 0.0)
+                        };
+                        out.set_pixel(
+                            dx,
+                            dy,
+                            [
+                                (r * 255.0).round() as u8,
+                                (g * 255.0).round() as u8,
+                                (b * 255.0).round() as u8,
+                                (a * 255.0).round() as u8,
+                            ],
+                        );
+                    }
+                }
+            }
+        } else {
+            for dy in 0..nh {
+                let v = (dy as f32 + 0.5) / nh as f32;
+                for dx in 0..nw {
+                    let u = (dx as f32 + 0.5) / nw as f32;
+                    let p = self.sample_bilinear(u, v);
+                    let a = p[3].clamp(0.0, 1.0);
+                    let (r, g, b) = if a > 1e-5 {
+                        (
+                            (p[0] / a).clamp(0.0, 1.0),
+                            (p[1] / a).clamp(0.0, 1.0),
+                            (p[2] / a).clamp(0.0, 1.0),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    out.set_pixel(
+                        dx,
+                        dy,
+                        [
+                            (r * 255.0).round() as u8,
+                            (g * 255.0).round() as u8,
+                            (b * 255.0).round() as u8,
+                            (a * 255.0).round() as u8,
+                        ],
+                    );
+                }
+            }
+        }
+        out
     }
 }
 
@@ -278,7 +389,11 @@ fn premul_f32(rgba: [u8; 4]) -> [f32; 4] {
 
 /// Load a folder of transparent PNGs as `Vec<LayerImage>`, sorted lexicographically by stem.
 pub fn load_png_folder(dir: impl AsRef<Path>) -> Result<Vec<LayerImage>, String> {
-    let mut paths: Vec<std::path::PathBuf> = fs::read_dir(dir.as_ref())
+    load_png_folder_path(dir.as_ref())
+}
+
+fn load_png_folder_path(dir: &Path) -> Result<Vec<LayerImage>, String> {
+    let mut paths: Vec<std::path::PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("read_dir failed: {e}"))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
@@ -500,41 +615,43 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut trns: Vec<u8> = Vec::new();
 
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]) as usize;
-        let ctype = &bytes[pos + 4..pos + 8];
+    while let Some(hdr) = bytes.get(pos..pos + 8) {
+        let [l0, l1, l2, l3, t0, t1, t2, t3] = *hdr else {
+            break;
+        };
+        let len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+        let ctype = [t0, t1, t2, t3];
         let chunk_end = pos
             .checked_add(12)
             .and_then(|v| v.checked_add(len))
             .ok_or("PNG chunk length overflow")?;
+        let Some(payload) = bytes.get(pos + 8..pos + 8 + len) else {
+            return Err("truncated PNG chunk".into());
+        };
         if chunk_end > bytes.len() {
             return Err("truncated PNG chunk".into());
         }
-        let payload = &bytes[pos + 8..pos + 8 + len];
         pos = chunk_end;
 
-        match ctype {
+        match &ctype {
             b"IHDR" => {
-                if payload.len() != 13 {
+                let [w0, w1, w2, w3, h0, h1, h2, h3, bd, ct, _, _, il] = *payload else {
                     return Err("invalid IHDR length".into());
-                }
-                width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                };
+                width = u32::from_be_bytes([w0, w1, w2, w3]);
+                height = u32::from_be_bytes([h0, h1, h2, h3]);
                 if width > 16_384 || height > 16_384 {
                     return Err(format!("PNG dimensions {width}x{height} exceed 16384 safety limit"));
                 }
-                bit_depth = payload[8];
-                color_type = payload[9];
-                interlace = payload[12];
+                bit_depth = bd;
+                color_type = ct;
+                interlace = il;
             }
             b"PLTE" => {
                 for rgb in payload.chunks_exact(3) {
-                    palette.push([rgb[0], rgb[1], rgb[2]]);
+                    if let [r, g, b] = *rgb {
+                        palette.push([r, g, b]);
+                    }
                 }
             }
             b"tRNS" => {
@@ -578,27 +695,28 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<RgbaImage, String> {
     }
 
     let mut recon = vec![0u8; stride * (height as usize)];
-    for y in 0..height as usize {
-        let ftype = inflated[y * (stride + 1)];
-        let src = &inflated[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
-        for i in 0..stride {
-            let x = src[i];
+    for (y, scan) in inflated.chunks_exact(stride + 1).take(height as usize).enumerate() {
+        let Some((&ftype, src)) = scan.split_first() else {
+            continue;
+        };
+        let row_off = y * stride;
+        for (i, &x) in src.iter().enumerate() {
             let a = if i >= bpp {
-                recon[y * stride + i - bpp]
+                recon.get(row_off + i - bpp).copied().unwrap_or(0)
             } else {
                 0
             };
             let b = if y > 0 {
-                recon[(y - 1) * stride + i]
+                recon.get(row_off - stride + i).copied().unwrap_or(0)
             } else {
                 0
             };
             let c = if y > 0 && i >= bpp {
-                recon[(y - 1) * stride + i - bpp]
+                recon.get(row_off - stride + i - bpp).copied().unwrap_or(0)
             } else {
                 0
             };
-            recon[y * stride + i] = match ftype {
+            let v = match ftype {
                 0 => x,
                 1 => x.wrapping_add(a),
                 2 => x.wrapping_add(b),
@@ -606,36 +724,47 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<RgbaImage, String> {
                 4 => x.wrapping_add(paeth(a, b, c)),
                 _ => return Err(format!("invalid PNG filter byte {ftype}")),
             };
+            if let Some(dst) = recon.get_mut(row_off + i) {
+                *dst = v;
+            }
         }
     }
 
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    for p in 0..(width as usize) * (height as usize) {
-        let dst = &mut rgba[p * 4..p * 4 + 4];
-        match color_type {
-            0 => {
-                let g = recon[p];
-                dst.copy_from_slice(&[g, g, g, 255]);
+    match color_type {
+        0 => {
+            for (dst, &g) in rgba.chunks_exact_mut(4).zip(recon.iter()) {
+                if let [r, gr, b, a] = dst {
+                    *r = g; *gr = g; *b = g; *a = 255;
+                }
             }
-            2 => {
-                dst.copy_from_slice(&[recon[p * 3], recon[p * 3 + 1], recon[p * 3 + 2], 255]);
-            }
-            3 => {
-                let idx = recon[p] as usize;
-                let rgb = palette.get(idx).copied().unwrap_or([0, 0, 0]);
-                let a = trns.get(idx).copied().unwrap_or(255);
-                dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
-            }
-            4 => {
-                let g = recon[p * 2];
-                let a = recon[p * 2 + 1];
-                dst.copy_from_slice(&[g, g, g, a]);
-            }
-            6 => {
-                dst.copy_from_slice(&recon[p * 4..p * 4 + 4]);
-            }
-            _ => unreachable!(),
         }
+        2 => {
+            for (dst, src) in rgba.chunks_exact_mut(4).zip(recon.chunks_exact(3)) {
+                if let ([r, g, b, a], &[sr, sg, sb]) = (dst, src) {
+                    *r = sr; *g = sg; *b = sb; *a = 255;
+                }
+            }
+        }
+        3 => {
+            for (dst, &idx_u8) in rgba.chunks_exact_mut(4).zip(recon.iter()) {
+                let idx = idx_u8 as usize;
+                let [pr, pg, pb] = palette.get(idx).copied().unwrap_or([0, 0, 0]);
+                let pa = trns.get(idx).copied().unwrap_or(255);
+                if let [r, g, b, a] = dst {
+                    *r = pr; *g = pg; *b = pb; *a = pa;
+                }
+            }
+        }
+        4 => {
+            for (dst, src) in rgba.chunks_exact_mut(4).zip(recon.chunks_exact(2)) {
+                if let ([r, g, b, a], &[sg, sa]) = (dst, src) {
+                    *r = sg; *g = sg; *b = sg; *a = sa;
+                }
+            }
+        }
+        6 => rgba.copy_from_slice(&recon),
+        _ => {}
     }
     Ok(RgbaImage {
         width,

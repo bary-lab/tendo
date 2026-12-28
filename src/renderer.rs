@@ -535,14 +535,15 @@ impl FbPremul {
         let mut img = RgbaImage::new(out_w as u32, out_h as u32);
 
         if ss == 1 {
-            for (i, &[pr, pg, pb, pa]) in self.px.iter().enumerate() {
-                if pa > 1e-5 {
+            for (&[pr, pg, pb, pa], dst) in self.px.iter().zip(img.data.chunks_exact_mut(4)) {
+                if pa > 1e-5
+                    && let [r, g, b, a] = dst
+                {
                     let inv_a = 1.0 / pa;
-                    let dst = &mut img.data[i * 4..i * 4 + 4];
-                    dst[0] = ((pr * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    dst[1] = ((pg * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    dst[2] = ((pb * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    dst[3] = (pa.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    *r = ((pr * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    *g = ((pg * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    *b = ((pb * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    *a = (pa.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 }
             }
             return img;
@@ -550,25 +551,25 @@ impl FbPremul {
 
         if ss == 2 {
             let stride = self.w;
-            for oy in 0..out_h {
+            for (oy, out_row) in img.data.chunks_exact_mut(out_w * 4).enumerate() {
                 let r0 = (oy * 2) * stride;
                 let r1 = r0 + stride;
-                let out_row = oy * out_w * 4;
-                for ox in 0..out_w {
-                    let sx = ox * 2;
-                    let avg = avg4_simd(
-                        self.px[r0 + sx],
-                        self.px[r0 + sx + 1],
-                        self.px[r1 + sx],
-                        self.px[r1 + sx + 1],
-                    );
-                    if avg[3] > 1e-5 {
-                        let inv_a = 1.0 / avg[3];
-                        let dst = &mut img.data[out_row + ox * 4..out_row + ox * 4 + 4];
-                        dst[0] = ((avg[0] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        dst[1] = ((avg[1] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        dst[2] = ((avg[2] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        dst[3] = (avg[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                if let (Some(row0), Some(row1)) = (self.px.get(r0..r0 + out_w * 2), self.px.get(r1..r1 + out_w * 2)) {
+                    for ((p0, p1), dst) in row0
+                        .chunks_exact(2)
+                        .zip(row1.chunks_exact(2))
+                        .zip(out_row.chunks_exact_mut(4))
+                    {
+                        if let (&[a0, a1], &[b0, b1], [r, g, b, a]) = (p0, p1, dst) {
+                            let avg = avg4_simd(a0, a1, b0, b1);
+                            if avg[3] > 1e-5 {
+                                let inv_a = 1.0 / avg[3];
+                                *r = ((avg[0] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                *g = ((avg[1] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                *b = ((avg[2] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                *a = (avg[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            }
+                        }
                     }
                 }
             }
@@ -1207,27 +1208,30 @@ pub fn blend_motion_blur(frames: &[RgbaImage], weights: &[f32]) -> RgbaImage {
 
     let mut out = RgbaImage::new(w, h);
     let inv255 = 1.0 / 255.0;
-    for i in 0..count {
+    for (i, dst) in out.data.chunks_exact_mut(4).enumerate().take(count) {
         let mut pr = 0.0f32;
         let mut pg = 0.0f32;
         let mut pb = 0.0f32;
         let mut pa = 0.0f32;
         let base = i * 4;
-        for (fi, &wt) in norm_w.iter().enumerate() {
-            let d = &frames[fi].data;
-            let a = d[base + 3] as f32 * inv255;
-            let k = a * inv255 * wt;
-            pr += d[base] as f32 * k;
-            pg += d[base + 1] as f32 * k;
-            pb += d[base + 2] as f32 * k;
-            pa += a * wt;
+        for (frame, &wt) in frames.iter().zip(norm_w.iter()) {
+            if let Some(&[r, g, b, a_u8]) = frame.data.get(base..base + 4) {
+                let a = a_u8 as f32 * inv255;
+                let k = a * inv255 * wt;
+                pr += r as f32 * k;
+                pg += g as f32 * k;
+                pb += b as f32 * k;
+                pa += a * wt;
+            }
         }
-        if pa > 1e-5 {
+        if pa > 1e-5
+            && let [r, g, b, a] = dst
+        {
             let inv_a = 1.0 / pa;
-            out.data[base] = ((pr * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out.data[base + 1] = ((pg * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out.data[base + 2] = ((pb * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out.data[base + 3] = (pa.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            *r = ((pr * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            *g = ((pg * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            *b = ((pb * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            *a = (pa.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }
     }
     out

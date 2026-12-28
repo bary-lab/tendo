@@ -322,7 +322,15 @@ impl PhysicsWorld {
                     PhysicsSolver::Verlet => {
                         let decay = (1.0 - damp).powf(sub_dt * 60.0);
                         let carry = (1.0 - chain.inertia.clamp(0.0, 1.0)) * root_disp;
-                        for (i, &rest_p) in rest_pts.iter().enumerate().take(n + 1).skip(1) {
+                        for (i, ((pos_i, prev_i), &rest_p)) in state
+                            .pos
+                            .iter_mut()
+                            .zip(state.prev_pos.iter_mut())
+                            .zip(rest_pts.iter())
+                            .enumerate()
+                            .take(n + 1)
+                            .skip(1)
+                        {
                             let phase = state.time * chain.wind_freq * TAU - (i as f32) * 0.72;
                             let gust = chain.wind_gust * (phase.sin() + 0.35 * (phase * 2.13).cos());
                             let wind_scale = (i as f32 / n as f32).powf(0.8);
@@ -330,22 +338,31 @@ impl PhysicsWorld {
                                 (chain.wind_x + gust) * wind_scale,
                                 -chain.gravity,
                             ) * inv_mass;
-                            let spring_acc = (rest_p - state.pos[i]) * chain.stiffness;
+                            let spring_acc = (rest_p - *pos_i) * chain.stiffness;
                             let total_acc = ext_acc + spring_acc;
 
                             // Shift both cur & prev by frame carry so no phantom thrust is injected
-                            let cur = state.pos[i] + carry;
-                            let prev = state.prev_pos[i] + carry;
+                            let cur = *pos_i + carry;
+                            let prev = *prev_i + carry;
                             let vel = (cur - prev) * decay;
                             let next = cur + vel + total_acc * (sub_dt * sub_dt);
-                            state.prev_pos[i] = cur;
-                            state.pos[i] = next;
+                            *prev_i = cur;
+                            *pos_i = next;
                         }
                     }
                     PhysicsSolver::Spring => {
                         let damp_rate = damp * 14.0;
                         let carry = (1.0 - chain.inertia.clamp(0.0, 1.0)) * root_disp;
-                        for (i, &rest_p) in rest_pts.iter().enumerate().take(n + 1).skip(1) {
+                        for (i, (((pos_i, prev_i), vel_i), &rest_p)) in state
+                            .pos
+                            .iter_mut()
+                            .zip(state.prev_pos.iter_mut())
+                            .zip(state.vel.iter_mut())
+                            .zip(rest_pts.iter())
+                            .enumerate()
+                            .take(n + 1)
+                            .skip(1)
+                        {
                             let phase = state.time * chain.wind_freq * TAU - (i as f32) * 0.65;
                             let gust = chain.wind_gust * phase.sin();
                             let wind_scale = i as f32 / n as f32;
@@ -353,14 +370,14 @@ impl PhysicsWorld {
                                 (chain.wind_x + gust) * wind_scale,
                                 -chain.gravity,
                             ) * inv_mass;
-                            let cur = state.pos[i] + carry;
+                            let cur = *pos_i + carry;
                             let spring_acc = (rest_p - cur) * chain.stiffness;
-                            let drag_acc = -state.vel[i] * damp_rate;
+                            let drag_acc = -*vel_i * damp_rate;
                             let acc = ext_acc + spring_acc + drag_acc;
 
-                            state.vel[i] += acc * sub_dt;
-                            state.prev_pos[i] = cur;
-                            state.pos[i] = cur + state.vel[i] * sub_dt;
+                            *vel_i += acc * sub_dt;
+                            *prev_i = cur;
+                            *pos_i = cur + *vel_i * sub_dt;
                         }
                     }
                 }
