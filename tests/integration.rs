@@ -3971,3 +3971,148 @@ fn cli_pose_rename_scale_and_diff_regression_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_tight_mesh_optimizes_rig_passes_validate_and_preserves_rendered_pixels_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::RigAsset;
+    use tendo::atlas::pack_atlas;
+    use tendo::constraints::ConstraintRig;
+    use tendo::image::{LayerImage, RgbaImage};
+    use tendo::json::parse_json;
+    use tendo::math::{Color, Vec2};
+    use tendo::renderer::{RenderConfig, render_frame};
+    use tendo::skeleton::{
+        Attachment, BoneData, RegionAttachment, SkeletonData, SkeletonPose, SlotData,
+    };
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4528_tight_mesh");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut diamond = RgbaImage::new(80, 80);
+    for y in 0..80i32 {
+        for x in 0..80i32 {
+            if (x - 40).abs() + (y - 40).abs() <= 34 {
+                diamond.set_pixel(x as u32, y as u32, [255, 190, 40, 255]);
+            }
+        }
+    }
+    let mut circle = RgbaImage::new(80, 80);
+    for y in 0..80i32 {
+        for x in 0..80i32 {
+            let (dx, dy) = (x - 40, y - 40);
+            if dx * dx + dy * dy <= 32 * 32 {
+                circle.set_pixel(x as u32, y as u32, [60, 220, 255, 255]);
+            }
+        }
+    }
+    let atlas = pack_atlas(
+        "hero.png",
+        &[
+            LayerImage { name: "gem".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: diamond },
+            LayerImage { name: "orb".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: circle },
+        ],
+        2,
+        false,
+        true,
+    )
+    .unwrap();
+    atlas.save(&dir, "hero.atlas").unwrap();
+
+    let mut s = SkeletonData::new("hero");
+    s.width = 200.0;
+    s.height = 200.0;
+    let root = s.add_bone(BoneData::new("root", None));
+    let b1 = s.add_bone(BoneData::new("b1", Some(root)).with_pos(-42.0, 0.0));
+    let b2 = s.add_bone(BoneData::new("b2", Some(root)).with_pos(42.0, 0.0));
+    s.add_slot(SlotData::new("gem", b1));
+    s.add_slot(SlotData::new("orb", b2));
+    s.default_skin.insert(
+        "gem",
+        Attachment::Region(RegionAttachment {
+            name: "gem".into(), region_name: "gem".into(),
+            x: 0.0, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0,
+            width: 80.0, height: 80.0, color: Color::WHITE,
+        }),
+    );
+    s.default_skin.insert(
+        "orb",
+        Attachment::Region(RegionAttachment {
+            name: "orb".into(), region_name: "orb".into(),
+            x: 0.0, y: 0.0, rotation: 20.0, scale_x: 1.0, scale_y: 1.0,
+            width: 80.0, height: 80.0, color: Color::WHITE,
+        }),
+    );
+    s.compute_bind_poses();
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    };
+
+    let in_json = dir.join("hero.json");
+    let atlas_p = dir.join("hero.atlas");
+    let out_skel = dir.join("hero_tight.skel");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let o = Command::new(bin)
+        .args([
+            "tight-mesh",
+            in_json.to_str().unwrap(),
+            "--atlas",
+            atlas_p.to_str().unwrap(),
+            "--threshold",
+            "10",
+            "--padding",
+            "2",
+            "--max-verts",
+            "10",
+            "--min-savings",
+            "10",
+            "--out",
+            out_skel.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tendo tight-mesh");
+    assert!(o.status.success(), "tight-mesh failed: {}", String::from_utf8_lossy(&o.stderr));
+
+    let rep = parse_json(&String::from_utf8_lossy(&o.stdout)).expect("parse tight-mesh json");
+    assert_eq!(rep.get("convertedRegions").and_then(|v| v.as_i64()), Some(2));
+    let savings = rep.get("totalOverdrawSavingsPct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    assert!(savings > 20.0, "expected >20% overdraw savings, got {savings}");
+
+    // Passes `tendo validate` cleanly
+    let val = Command::new(bin)
+        .args(["validate", out_skel.to_str().unwrap()])
+        .output()
+        .expect("run validate");
+    assert!(val.status.success(), "validate failed: {}", String::from_utf8_lossy(&val.stderr));
+
+    // Visual pixel parity check (0 clipped visible pixels!)
+    let opt = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "opt").unwrap();
+    let mut p0 = SkeletonPose::from_data(&rig.skeleton);
+    p0.update_world_transforms(&rig.skeleton);
+    let mut p1 = SkeletonPose::from_data(&opt.skeleton);
+    p1.update_world_transforms(&opt.skeleton);
+    let rcfg = RenderConfig {
+        width: 200,
+        height: 200,
+        ssaa: 1,
+        camera_center: Vec2::ZERO,
+        zoom: 1.0,
+        background: [0, 0, 0, 0],
+        ground_shadow: None,
+    };
+    let img0 = render_frame(&rig.skeleton, &p0, &atlas, &rcfg, None, None, None);
+    let img1 = render_frame(&opt.skeleton, &p1, &atlas, &rcfg, None, None, None);
+    for (a, b) in img0.data.chunks_exact(4).zip(img1.data.chunks_exact(4)) {
+        assert!(!(a[3] > 20 && b[3] == 0), "CLI tight-mesh clipped a visible pixel!");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

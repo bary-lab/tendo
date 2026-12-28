@@ -3645,20 +3645,228 @@ pub struct BakePhysicsReport {
     pub stripped_physics: bool,
 }
 
+#[inline(never)]
+fn bake_report_json(
+    clip: &str,
+    baked_bones: &[String],
+    sampled_frames: usize,
+    before: usize,
+    after: usize,
+    extra_key: &str,
+    extra_val: crate::json::JsonValue,
+) -> crate::json::JsonValue {
+    use crate::json::JsonValue;
+    JsonValue::obj(vec![
+        ("clip", JsonValue::String(clip.to_string())),
+        (
+            "bakedBones",
+            JsonValue::Array(baked_bones.iter().cloned().map(JsonValue::String).collect()),
+        ),
+        ("sampledFrames", JsonValue::int(sampled_frames as i64)),
+        ("keyframesBefore", JsonValue::int(before as i64)),
+        ("keyframesAfter", JsonValue::int(after as i64)),
+        (extra_key, extra_val),
+    ])
+}
+
+#[inline(never)]
+fn sample_clip_poses(
+    rig: &RigAsset,
+    clip_idx: usize,
+    fps: f32,
+    warmup_loops: usize,
+    use_physics: bool,
+) -> (Vec<(f32, SkeletonPose)>, usize) {
+    let Some(src_clip) = rig.animations.get(clip_idx) else {
+        return (Vec::new(), 0);
+    };
+    let clip_dur = src_clip.duration.max(1e-4);
+    let clip_looped = src_clip.looped;
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let n_steps = ((clip_dur * fps).round() as usize).max(2);
+    let dt = clip_dur / n_steps as f32;
+    let mut samples = Vec::with_capacity(n_steps + 1);
+    if use_physics {
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, clip_idx));
+        let (poses, _) = rig.bake_sequence(&st, clip_dur, n_steps, warmup_loops, false);
+        for (fi, p) in poses.iter().enumerate() {
+            samples.push((fi as f32 * dt, p.clone()));
+        }
+        if let Some(close_p) = if clip_looped { poses.first() } else { poses.last() } {
+            samples.push((clip_dur, close_p.clone()));
+        }
+    } else {
+        let mut eval_clip = src_clip.clone();
+        eval_clip.looped = false;
+        let skel = &rig.skeleton;
+        for fi in 0..=n_steps {
+            let t = if fi == n_steps { clip_dur } else { fi as f32 * dt };
+            let mut pose = SkeletonPose::from_data(skel);
+            let mut constraints = rig.constraints.clone();
+            eval_clip.apply(
+                skel,
+                &mut pose,
+                Some(&mut constraints),
+                ApplyParams {
+                    time: t,
+                    alpha: 1.0,
+                    blend: MixBlend::Replace,
+                    bone_mask: None,
+                },
+            );
+            pose.update_world_transforms(skel);
+            constraints.apply_all(skel, &mut pose);
+            samples.push((t, pose));
+        }
+    }
+    (samples, n_steps)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn bake_bones_from_samples(
+    skel: &SkeletonData,
+    dst_clip: &mut AnimationClip,
+    bones: &[usize],
+    samples: &[(f32, SkeletonPose)],
+    tol: f32,
+    bake_tr: bool,
+    bake_sc: bool,
+    bake_sh: bool,
+) -> (Vec<String>, usize, usize) {
+    let mut keys_before = 0usize;
+    let mut keys_after = 0usize;
+    let mut baked_names = Vec::with_capacity(bones.len());
+
+    for &bi in bones {
+        let Some(setup_b) = skel.bones.get(bi) else {
+            continue;
+        };
+        baked_names.push(setup_b.name.clone());
+
+        let mut rot_frames = Vec::with_capacity(samples.len());
+        let mut tr_frames = Vec::with_capacity(if bake_tr { samples.len() } else { 0 });
+        let mut sc_frames = Vec::with_capacity(if bake_sc { samples.len() } else { 0 });
+        let mut sh_frames = Vec::with_capacity(if bake_sh { samples.len() } else { 0 });
+        let mut has_tr = false;
+        let mut has_sc = false;
+        let mut has_sh = false;
+        let mut prev_rot = 0.0f32;
+
+        for (fi, (t, pose)) in samples.iter().enumerate() {
+            let Some(bp) = pose.bones.get(bi) else {
+                continue;
+            };
+            let raw = shortest_angle_delta_deg(setup_b.rotation, bp.rotation);
+            let val = if fi == 0 {
+                raw
+            } else {
+                prev_rot + shortest_angle_delta_deg(prev_rot, raw)
+            };
+            prev_rot = val;
+            rot_frames.push(ScalarKeyframe::new(*t, val, Curve::Linear));
+
+            if bake_tr {
+                let dx = bp.x - setup_b.x;
+                let dy = bp.y - setup_b.y;
+                if dx.abs().max(dy.abs()) > 1e-4 {
+                    has_tr = true;
+                }
+                tr_frames.push(Vec2Keyframe::new(*t, dx, dy, Curve::Linear));
+            }
+            if bake_sc {
+                let sx = if setup_b.scale_x.abs() > 1e-5 {
+                    bp.scale_x / setup_b.scale_x
+                } else {
+                    bp.scale_x
+                };
+                let sy = if setup_b.scale_y.abs() > 1e-5 {
+                    bp.scale_y / setup_b.scale_y
+                } else {
+                    bp.scale_y
+                };
+                if (sx - 1.0).abs().max((sy - 1.0).abs()) > 1e-4 {
+                    has_sc = true;
+                }
+                sc_frames.push(Vec2Keyframe::new(*t, sx, sy, Curve::Linear));
+            }
+            if bake_sh {
+                let shx = wrap_angle_deg(bp.shear_x - setup_b.shear_x);
+                let shy = wrap_angle_deg(bp.shear_y - setup_b.shear_y);
+                if shx.abs().max(shy.abs()) > 1e-4 {
+                    has_sh = true;
+                }
+                sh_frames.push(Vec2Keyframe::new(*t, shx, shy, Curve::Linear));
+            }
+        }
+
+        keys_before += rot_frames.len();
+        if tol > 0.0 {
+            decimate_scalar_frames(&mut rot_frames, tol);
+        }
+        keys_after += rot_frames.len();
+        dst_clip.bone_rotate.retain(|tl| tl.bone_index != bi);
+        dst_clip.bone_rotate.push(BoneRotateTimeline {
+            bone_index: bi,
+            frames: rot_frames,
+        });
+
+        if has_tr {
+            keys_before += tr_frames.len();
+            if tol > 0.0 {
+                decimate_vec2_frames(&mut tr_frames, tol);
+            }
+            keys_after += tr_frames.len();
+            dst_clip.bone_translate.retain(|tl| tl.bone_index != bi);
+            dst_clip.bone_translate.push(BoneTranslateTimeline {
+                bone_index: bi,
+                frames: tr_frames,
+            });
+        }
+        if has_sc {
+            keys_before += sc_frames.len();
+            if tol > 0.0 {
+                decimate_vec2_frames(&mut sc_frames, tol * 0.01);
+            }
+            keys_after += sc_frames.len();
+            dst_clip.bone_scale.retain(|tl| tl.bone_index != bi);
+            dst_clip.bone_scale.push(BoneScaleTimeline {
+                bone_index: bi,
+                frames: sc_frames,
+            });
+        }
+        if has_sh {
+            keys_before += sh_frames.len();
+            if tol > 0.0 {
+                decimate_vec2_frames(&mut sh_frames, tol);
+            }
+            keys_after += sh_frames.len();
+            dst_clip.bone_shear.retain(|tl| tl.bone_index != bi);
+            dst_clip.bone_shear.push(BoneShearTimeline {
+                bone_index: bi,
+                frames: sh_frames,
+            });
+        }
+    }
+    (baked_names, keys_before, keys_after)
+}
+
 impl BakePhysicsReport {
     pub fn to_json(&self) -> crate::json::JsonValue {
-        use crate::json::JsonValue;
-        JsonValue::obj(vec![
-            ("clip", JsonValue::String(self.clip_name.clone())),
-            (
-                "bakedBones",
-                JsonValue::Array(self.baked_bones.iter().cloned().map(JsonValue::String).collect()),
-            ),
-            ("sampledFrames", JsonValue::int(self.sampled_frames as i64)),
-            ("keyframesBefore", JsonValue::int(self.keyframes_before_simplify as i64)),
-            ("keyframesAfter", JsonValue::int(self.keyframes_after_simplify as i64)),
-            ("strippedPhysics", JsonValue::Bool(self.stripped_physics)),
-        ])
+        bake_report_json(
+            &self.clip_name,
+            &self.baked_bones,
+            self.sampled_frames,
+            self.keyframes_before_simplify,
+            self.keyframes_after_simplify,
+            "strippedPhysics",
+            crate::json::JsonValue::Bool(self.stripped_physics),
+        )
     }
 
     pub fn format_human(&self) -> String {
@@ -3689,16 +3897,11 @@ pub fn bake_physics_to_keyframes(
     let clip_idx = rig
         .find_animation(clip_name)
         .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
-    let skel = &rig.skeleton;
-    let n_bones = skel.bones.len();
+    let n_bones = rig.skeleton.bones.len();
 
     let mut phys_bones: Vec<usize> = Vec::new();
     for ch in &rig.physics_chains {
-        for &bi in &ch.bones {
-            if bi < n_bones {
-                phys_bones.push(bi);
-            }
-        }
+        phys_bones.extend(ch.bones.iter().copied().filter(|&b| b < n_bones));
     }
     for pc in &rig.constraints.physics {
         if pc.bone_index < n_bones {
@@ -3723,98 +3926,21 @@ pub fn bake_physics_to_keyframes(
         ));
     }
 
-    let clip_dur = rig.animations[clip_idx].duration.max(1e-4);
-    let clip_looped = rig.animations[clip_idx].looped;
-    let fps = if fps.is_finite() && fps > 0.0 {
-        fps
+    let (samples, n_frames) = sample_clip_poses(rig, clip_idx, fps, warmup_loops, true);
+    let (baked_names, keys_before, keys_after) = if let Some(dst_clip) = out.animations.get_mut(clip_idx) {
+        bake_bones_from_samples(
+            &rig.skeleton,
+            dst_clip,
+            &phys_bones,
+            &samples,
+            simplify_tolerance.max(0.0),
+            true,
+            false,
+            false,
+        )
     } else {
-        30.0
+        (Vec::new(), 0, 0)
     };
-    let n_frames = ((clip_dur * fps).round() as usize).max(2);
-    let dt = clip_dur / n_frames as f32;
-
-    let mut st = AnimationState::default();
-    st.set_track(TrackEntry::new(0, clip_idx));
-    let (poses, _) = rig.bake_sequence(&st, clip_dur, n_frames, warmup_loops, false);
-
-    let tol = simplify_tolerance.max(0.0);
-    let mut keys_before = 0usize;
-    let mut keys_after = 0usize;
-    let mut baked_names = Vec::with_capacity(phys_bones.len());
-
-    if let Some(dst_clip) = out.animations.get_mut(clip_idx) {
-        for &bi in &phys_bones {
-            let Some(setup_b) = skel.bones.get(bi) else {
-                continue;
-            };
-            baked_names.push(setup_b.name.clone());
-
-            let mut rot_frames: Vec<ScalarKeyframe> = Vec::with_capacity(n_frames + 1);
-            let mut tr_frames: Vec<Vec2Keyframe> = Vec::with_capacity(n_frames + 1);
-            let mut has_tr = false;
-            let mut prev_rot = 0.0f32;
-
-            for (fi, pose) in poses.iter().enumerate() {
-                let Some(bp) = pose.bones.get(bi) else {
-                    continue;
-                };
-                let t = fi as f32 * dt;
-                let raw = shortest_angle_delta_deg(setup_b.rotation, bp.rotation);
-                let val = if fi == 0 {
-                    raw
-                } else {
-                    prev_rot + shortest_angle_delta_deg(prev_rot, raw)
-                };
-                prev_rot = val;
-                rot_frames.push(ScalarKeyframe::new(t, val, Curve::Linear));
-
-                let dx = bp.x - setup_b.x;
-                let dy = bp.y - setup_b.y;
-                if dx.abs().max(dy.abs()) > 1e-4 {
-                    has_tr = true;
-                }
-                tr_frames.push(Vec2Keyframe::new(t, dx, dy, Curve::Linear));
-            }
-
-            if let Some(close_pose) = if clip_looped { poses.first() } else { poses.last() }
-                && let Some(bp) = close_pose.bones.get(bi)
-            {
-                let raw = shortest_angle_delta_deg(setup_b.rotation, bp.rotation);
-                let val = prev_rot + shortest_angle_delta_deg(prev_rot, raw);
-                rot_frames.push(ScalarKeyframe::new(clip_dur, val, Curve::Linear));
-                tr_frames.push(Vec2Keyframe::new(
-                    clip_dur,
-                    bp.x - setup_b.x,
-                    bp.y - setup_b.y,
-                    Curve::Linear,
-                ));
-            }
-
-            keys_before += rot_frames.len();
-            if tol > 0.0 {
-                decimate_scalar_frames(&mut rot_frames, tol);
-            }
-            keys_after += rot_frames.len();
-            dst_clip.bone_rotate.retain(|tl| tl.bone_index != bi);
-            dst_clip.bone_rotate.push(BoneRotateTimeline {
-                bone_index: bi,
-                frames: rot_frames,
-            });
-
-            if has_tr {
-                keys_before += tr_frames.len();
-                if tol > 0.0 {
-                    decimate_vec2_frames(&mut tr_frames, tol);
-                }
-                keys_after += tr_frames.len();
-                dst_clip.bone_translate.retain(|tl| tl.bone_index != bi);
-                dst_clip.bone_translate.push(BoneTranslateTimeline {
-                    bone_index: bi,
-                    frames: tr_frames,
-                });
-            }
-        }
-    }
 
     if strip_physics {
         out.constraints.physics.clear();
@@ -6422,29 +6548,15 @@ pub struct BakeIkReport {
 
 impl BakeIkReport {
     pub fn to_json(&self) -> crate::json::JsonValue {
-        use crate::json::JsonValue;
-        JsonValue::obj(vec![
-            ("clip", JsonValue::String(self.clip_name.clone())),
-            (
-                "bakedBones",
-                JsonValue::Array(
-                    self.baked_bones
-                        .iter()
-                        .map(|n| JsonValue::String(n.clone()))
-                        .collect(),
-                ),
-            ),
-            ("sampledFrames", JsonValue::int(self.sampled_frames as i64)),
-            (
-                "keyframesBefore",
-                JsonValue::int(self.keyframes_before_simplify as i64),
-            ),
-            (
-                "keyframesAfter",
-                JsonValue::int(self.keyframes_after_simplify as i64),
-            ),
-            ("strippedIk", JsonValue::Bool(self.stripped_ik)),
-        ])
+        bake_report_json(
+            &self.clip_name,
+            &self.baked_bones,
+            self.sampled_frames,
+            self.keyframes_before_simplify,
+            self.keyframes_after_simplify,
+            "strippedIk",
+            crate::json::JsonValue::Bool(self.stripped_ik),
+        )
     }
 
     pub fn format_human(&self) -> String {
@@ -6474,23 +6586,14 @@ pub fn bake_ik_to_fk(
     let clip_idx = rig
         .find_animation(clip_name)
         .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
-    let skel = &rig.skeleton;
-    let n_bones = skel.bones.len();
+    let n_bones = rig.skeleton.bones.len();
 
     let mut ik_bones: Vec<usize> = Vec::new();
     for c in &rig.constraints.ik {
-        for &bi in &c.bones {
-            if bi < n_bones {
-                ik_bones.push(bi);
-            }
-        }
+        ik_bones.extend(c.bones.iter().copied().filter(|&b| b < n_bones));
     }
     for c in &rig.constraints.fabrik {
-        for &bi in &c.bones {
-            if bi < n_bones {
-                ik_bones.push(bi);
-            }
-        }
+        ik_bones.extend(c.bones.iter().copied().filter(|&b| b < n_bones));
     }
     crate::math::compact_sort(&mut ik_bones);
     ik_bones.dedup();
@@ -6517,117 +6620,21 @@ pub fn bake_ik_to_fk(
         ));
     }
 
-    let Some(src_clip) = rig.animations.get(clip_idx) else {
-        return Err(format!("animation '{clip_name}' not found"));
-    };
-    let clip_dur = src_clip.duration.max(1e-4);
-    let fps = if fps.is_finite() && fps > 0.0 {
-        fps
+    let (samples, _) = sample_clip_poses(rig, clip_idx, fps, 0, false);
+    let (baked_names, keys_before, keys_after) = if let Some(dst_clip) = out.animations.get_mut(clip_idx) {
+        bake_bones_from_samples(
+            &rig.skeleton,
+            dst_clip,
+            &ik_bones,
+            &samples,
+            simplify_tolerance.max(0.0),
+            false,
+            true,
+            false,
+        )
     } else {
-        30.0
+        (Vec::new(), 0, 0)
     };
-    let n_steps = ((clip_dur * fps).round() as usize).max(2);
-    let dt = clip_dur / n_steps as f32;
-
-    // Sample non-looped [0..=n_steps] directly so exact t=0 and t=clip_dur endpoints are preserved!
-    let mut eval_clip = src_clip.clone();
-    eval_clip.looped = false;
-    let mut poses = Vec::with_capacity(n_steps + 1);
-    for fi in 0..=n_steps {
-        let t = if fi == n_steps {
-            clip_dur
-        } else {
-            fi as f32 * dt
-        };
-        let mut pose = SkeletonPose::from_data(skel);
-        let mut constraints = rig.constraints.clone();
-        eval_clip.apply(
-            skel,
-            &mut pose,
-            Some(&mut constraints),
-            ApplyParams {
-                time: t,
-                alpha: 1.0,
-                blend: MixBlend::Replace,
-                bone_mask: None,
-            },
-        );
-        pose.update_world_transforms(skel);
-        constraints.apply_all(skel, &mut pose);
-        poses.push((t, pose));
-    }
-
-    let tol = simplify_tolerance.max(0.0);
-    let mut keys_before = 0usize;
-    let mut keys_after = 0usize;
-    let mut baked_names = Vec::with_capacity(ik_bones.len());
-
-    if let Some(dst_clip) = out.animations.get_mut(clip_idx) {
-        for &bi in &ik_bones {
-            let Some(setup_b) = skel.bones.get(bi) else {
-                continue;
-            };
-            baked_names.push(setup_b.name.clone());
-
-            let mut rot_frames: Vec<ScalarKeyframe> = Vec::with_capacity(poses.len());
-            let mut sc_frames: Vec<Vec2Keyframe> = Vec::with_capacity(poses.len());
-            let mut has_scale = false;
-            let mut prev_rot = 0.0f32;
-
-            for (fi, (t, pose)) in poses.iter().enumerate() {
-                let Some(bp) = pose.bones.get(bi) else {
-                    continue;
-                };
-                let raw = shortest_angle_delta_deg(setup_b.rotation, bp.rotation);
-                let val = if fi == 0 {
-                    raw
-                } else {
-                    prev_rot + shortest_angle_delta_deg(prev_rot, raw)
-                };
-                prev_rot = val;
-                rot_frames.push(ScalarKeyframe::new(*t, val, Curve::Linear));
-
-                let sx = if setup_b.scale_x.abs() > 1e-5 {
-                    bp.scale_x / setup_b.scale_x
-                } else {
-                    bp.scale_x
-                };
-                let sy = if setup_b.scale_y.abs() > 1e-5 {
-                    bp.scale_y / setup_b.scale_y
-                } else {
-                    bp.scale_y
-                };
-                if (sx - 1.0).abs().max((sy - 1.0).abs()) > 1e-4 {
-                    has_scale = true;
-                }
-                sc_frames.push(Vec2Keyframe::new(*t, sx, sy, Curve::Linear));
-            }
-
-            keys_before += rot_frames.len();
-            if tol > 0.0 {
-                decimate_scalar_frames(&mut rot_frames, tol);
-            }
-            keys_after += rot_frames.len();
-            dst_clip.bone_rotate.retain(|tl| tl.bone_index != bi);
-            dst_clip.bone_rotate.push(BoneRotateTimeline {
-                bone_index: bi,
-                frames: rot_frames,
-            });
-
-            if has_scale {
-                keys_before += sc_frames.len();
-                if tol > 0.0 {
-                    decimate_vec2_frames(&mut sc_frames, tol * 0.01);
-                }
-                keys_after += sc_frames.len();
-                dst_clip.bone_scale.retain(|tl| tl.bone_index != bi);
-                dst_clip.bone_scale.push(BoneScaleTimeline {
-                    bone_index: bi,
-                    frames: sc_frames,
-                });
-            }
-        }
-    }
 
     if strip_ik {
         out.constraints.ik.clear();
@@ -6642,7 +6649,7 @@ pub fn bake_ik_to_fk(
         BakeIkReport {
             clip_name: clip_name.to_string(),
             baked_bones: baked_names,
-            sampled_frames: poses.len(),
+            sampled_frames: samples.len(),
             keyframes_before_simplify: keys_before,
             keyframes_after_simplify: keys_after,
             stripped_ik: strip_ik,
@@ -6663,32 +6670,15 @@ pub struct BakeAllReport {
 
 impl BakeAllReport {
     pub fn to_json(&self) -> crate::json::JsonValue {
-        use crate::json::JsonValue;
-        JsonValue::obj(vec![
-            ("clip", JsonValue::String(self.clip_name.clone())),
-            (
-                "bakedBones",
-                JsonValue::Array(
-                    self.baked_bones
-                        .iter()
-                        .map(|n| JsonValue::String(n.clone()))
-                        .collect(),
-                ),
-            ),
-            ("sampledFrames", JsonValue::int(self.sampled_frames as i64)),
-            (
-                "keyframesBefore",
-                JsonValue::int(self.keyframes_before_simplify as i64),
-            ),
-            (
-                "keyframesAfter",
-                JsonValue::int(self.keyframes_after_simplify as i64),
-            ),
-            (
-                "strippedConstraints",
-                JsonValue::int(self.stripped_constraints as i64),
-            ),
-        ])
+        bake_report_json(
+            &self.clip_name,
+            &self.baked_bones,
+            self.sampled_frames,
+            self.keyframes_before_simplify,
+            self.keyframes_after_simplify,
+            "strippedConstraints",
+            crate::json::JsonValue::int(self.stripped_constraints as i64),
+        )
     }
 
     pub fn format_human(&self) -> String {
@@ -6720,8 +6710,7 @@ pub fn bake_all_constraints(
     let clip_idx = rig
         .find_animation(clip_name)
         .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
-    let skel = &rig.skeleton;
-    let n_bones = skel.bones.len();
+    let n_bones = rig.skeleton.bones.len();
 
     let total_constraints = rig.constraints.ik.len()
         + rig.constraints.fabrik.len()
@@ -6755,174 +6744,26 @@ pub fn bake_all_constraints(
     ctrl_bones.dedup();
 
     let mut out = rig.clone();
-    let Some(src_clip) = rig.animations.get(clip_idx) else {
-        return Err(format!("animation '{clip_name}' not found"));
-    };
-    let clip_dur = src_clip.duration.max(1e-4);
-    let clip_looped = src_clip.looped;
-    let fps = if fps.is_finite() && fps > 0.0 {
-        fps
-    } else {
-        30.0
-    };
-    let n_steps = ((clip_dur * fps).round() as usize).max(2);
-    let dt = clip_dur / n_steps as f32;
-
     let has_phys = !rig.physics_chains.is_empty() || !rig.constraints.physics.is_empty();
-    let mut samples: Vec<(f32, SkeletonPose)> = Vec::with_capacity(n_steps + 1);
-    if !ctrl_bones.is_empty() {
-        if has_phys {
-            let mut st = AnimationState::default();
-            st.set_track(TrackEntry::new(0, clip_idx));
-            let (poses, _) = rig.bake_sequence(&st, clip_dur, n_steps, warmup_loops, false);
-            for (fi, p) in poses.iter().enumerate() {
-                samples.push((fi as f32 * dt, p.clone()));
-            }
-            if let Some(close_p) = if clip_looped { poses.first() } else { poses.last() } {
-                samples.push((clip_dur, close_p.clone()));
-            }
-        } else {
-            let mut eval_clip = src_clip.clone();
-            eval_clip.looped = false;
-            for fi in 0..=n_steps {
-                let t = if fi == n_steps {
-                    clip_dur
-                } else {
-                    fi as f32 * dt
-                };
-                let mut pose = SkeletonPose::from_data(skel);
-                let mut constraints = rig.constraints.clone();
-                eval_clip.apply(
-                    skel,
-                    &mut pose,
-                    Some(&mut constraints),
-                    ApplyParams {
-                        time: t,
-                        alpha: 1.0,
-                        blend: MixBlend::Replace,
-                        bone_mask: None,
-                    },
-                );
-                pose.update_world_transforms(skel);
-                constraints.apply_all(skel, &mut pose);
-                samples.push((t, pose));
-            }
-        }
-    }
-
-    let tol = simplify_tolerance.max(0.0);
-    let mut keys_before = 0usize;
-    let mut keys_after = 0usize;
-    let mut baked_names = Vec::with_capacity(ctrl_bones.len());
-
-    if let Some(dst_clip) = out.animations.get_mut(clip_idx) {
-        for &bi in &ctrl_bones {
-            let Some(setup_b) = skel.bones.get(bi) else {
-                continue;
-            };
-            baked_names.push(setup_b.name.clone());
-
-            let mut rot_frames = Vec::with_capacity(samples.len());
-            let mut tr_frames = Vec::with_capacity(samples.len());
-            let mut sc_frames = Vec::with_capacity(samples.len());
-            let mut sh_frames = Vec::with_capacity(samples.len());
-            let mut has_tr = false;
-            let mut has_sc = false;
-            let mut has_sh = false;
-            let mut prev_rot = 0.0f32;
-
-            for (fi, (t, pose)) in samples.iter().enumerate() {
-                let Some(bp) = pose.bones.get(bi) else {
-                    continue;
-                };
-                let raw = shortest_angle_delta_deg(setup_b.rotation, bp.rotation);
-                let val = if fi == 0 {
-                    raw
-                } else {
-                    prev_rot + shortest_angle_delta_deg(prev_rot, raw)
-                };
-                prev_rot = val;
-                rot_frames.push(ScalarKeyframe::new(*t, val, Curve::Linear));
-
-                let dx = bp.x - setup_b.x;
-                let dy = bp.y - setup_b.y;
-                if dx.abs().max(dy.abs()) > 1e-4 {
-                    has_tr = true;
-                }
-                tr_frames.push(Vec2Keyframe::new(*t, dx, dy, Curve::Linear));
-
-                let sx = if setup_b.scale_x.abs() > 1e-5 {
-                    bp.scale_x / setup_b.scale_x
-                } else {
-                    bp.scale_x
-                };
-                let sy = if setup_b.scale_y.abs() > 1e-5 {
-                    bp.scale_y / setup_b.scale_y
-                } else {
-                    bp.scale_y
-                };
-                if (sx - 1.0).abs().max((sy - 1.0).abs()) > 1e-4 {
-                    has_sc = true;
-                }
-                sc_frames.push(Vec2Keyframe::new(*t, sx, sy, Curve::Linear));
-
-                let shx = wrap_angle_deg(bp.shear_x - setup_b.shear_x);
-                let shy = wrap_angle_deg(bp.shear_y - setup_b.shear_y);
-                if shx.abs().max(shy.abs()) > 1e-4 {
-                    has_sh = true;
-                }
-                sh_frames.push(Vec2Keyframe::new(*t, shx, shy, Curve::Linear));
-            }
-
-            keys_before += rot_frames.len();
-            if tol > 0.0 {
-                decimate_scalar_frames(&mut rot_frames, tol);
-            }
-            keys_after += rot_frames.len();
-            dst_clip.bone_rotate.retain(|tl| tl.bone_index != bi);
-            dst_clip.bone_rotate.push(BoneRotateTimeline {
-                bone_index: bi,
-                frames: rot_frames,
-            });
-
-            if has_tr {
-                keys_before += tr_frames.len();
-                if tol > 0.0 {
-                    decimate_vec2_frames(&mut tr_frames, tol);
-                }
-                keys_after += tr_frames.len();
-                dst_clip.bone_translate.retain(|tl| tl.bone_index != bi);
-                dst_clip.bone_translate.push(BoneTranslateTimeline {
-                    bone_index: bi,
-                    frames: tr_frames,
-                });
-            }
-            if has_sc {
-                keys_before += sc_frames.len();
-                if tol > 0.0 {
-                    decimate_vec2_frames(&mut sc_frames, tol * 0.01);
-                }
-                keys_after += sc_frames.len();
-                dst_clip.bone_scale.retain(|tl| tl.bone_index != bi);
-                dst_clip.bone_scale.push(BoneScaleTimeline {
-                    bone_index: bi,
-                    frames: sc_frames,
-                });
-            }
-            if has_sh {
-                keys_before += sh_frames.len();
-                if tol > 0.0 {
-                    decimate_vec2_frames(&mut sh_frames, tol);
-                }
-                keys_after += sh_frames.len();
-                dst_clip.bone_shear.retain(|tl| tl.bone_index != bi);
-                dst_clip.bone_shear.push(BoneShearTimeline {
-                    bone_index: bi,
-                    frames: sh_frames,
-                });
-            }
-        }
-    }
+    let samples = if ctrl_bones.is_empty() {
+        Vec::new()
+    } else {
+        sample_clip_poses(rig, clip_idx, fps, warmup_loops, has_phys).0
+    };
+    let (baked_names, keys_before, keys_after) = if let Some(dst_clip) = out.animations.get_mut(clip_idx) {
+        bake_bones_from_samples(
+            &rig.skeleton,
+            dst_clip,
+            &ctrl_bones,
+            &samples,
+            simplify_tolerance.max(0.0),
+            true,
+            true,
+            true,
+        )
+    } else {
+        (Vec::new(), 0, 0)
+    };
 
     let mut stripped = 0usize;
     if strip_constraints {

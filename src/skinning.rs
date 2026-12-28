@@ -1517,6 +1517,161 @@ pub fn trace_alpha_hull_mesh(
     })
 }
 
+/// Configuration for rig-wide `RegionAttachment` → tight overdraw-cutting `MeshAttachment` optimization.
+#[derive(Debug, Clone, Copy)]
+pub struct TightMeshConfig {
+    pub alpha_threshold: u8,
+    pub padding_px: f32,
+    pub max_verts: usize,
+    /// Minimum overdraw area savings percentage (`0..100`) required to upgrade a region to a mesh.
+    pub min_savings_pct: f32,
+}
+
+impl Default for TightMeshConfig {
+    fn default() -> Self {
+        Self {
+            alpha_threshold: 10,
+            padding_px: 2.0,
+            max_verts: 10,
+            min_savings_pct: 10.0,
+        }
+    }
+}
+
+/// Summary telemetry emitted by [`optimize_rig_tight_meshes`] / `tendo tight-mesh`.
+#[derive(Debug, Clone, Default)]
+pub struct TightMeshReport {
+    pub scanned_regions: usize,
+    pub converted_regions: usize,
+    pub skipped_regions: usize,
+    pub total_overdraw_savings_pct: f32,
+    pub added_triangles: usize,
+}
+
+impl TightMeshReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        JsonValue::obj(vec![
+            ("scannedRegions", JsonValue::int(self.scanned_regions as i64)),
+            ("convertedRegions", JsonValue::int(self.converted_regions as i64)),
+            ("skippedRegions", JsonValue::int(self.skipped_regions as i64)),
+            (
+                "totalOverdrawSavingsPct",
+                JsonValue::num(self.total_overdraw_savings_pct),
+            ),
+            ("addedTriangles", JsonValue::int(self.added_triangles as i64)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "scanned={} converted={} skipped={} overdraw_savings={:.1}% (+{} tris)",
+            self.scanned_regions,
+            self.converted_regions,
+            self.skipped_regions,
+            self.total_overdraw_savings_pct,
+            self.added_triangles
+        )
+    }
+}
+
+/// Scan every `RegionAttachment` across `rig`'s default and named skins, extract its exact
+/// unrotated sub-image from `atlas`, trace a strictly conservative alpha-hull mesh, and upgrade
+/// regions whose GPU overdraw savings meet `cfg.min_savings_pct` in-place to standard Spine 4.2
+/// `MeshAttachment`s (preserving exact TRS, color, UV alignment, and 0 clipped pixels!).
+pub fn optimize_rig_tight_meshes(
+    rig: &RigAsset,
+    atlas: &crate::atlas::TextureAtlas,
+    cfg: &TightMeshConfig,
+) -> (RigAsset, TightMeshReport) {
+    let mut out = rig.clone();
+    let mut rep = TightMeshReport::default();
+    let mut total_rect_area = 0.0f32;
+    let mut total_final_area = 0.0f32;
+
+    for skin in std::iter::once(&mut out.skeleton.default_skin).chain(out.skeleton.skins.iter_mut())
+    {
+        for att in skin.attachments.values_mut() {
+            let Attachment::Region(r) = att else {
+                continue;
+            };
+            rep.scanned_regions += 1;
+            let quad_area = (r.width * r.height * r.scale_x.abs() * r.scale_y.abs()).max(1.0);
+            total_rect_area += quad_area;
+
+            let Some(atlas_reg) = atlas.get_region(&r.region_name) else {
+                rep.skipped_regions += 1;
+                total_final_area += quad_area;
+                continue;
+            };
+            let sub_img = atlas.extract_region_image(atlas_reg, false);
+            let Ok(traced) = trace_alpha_hull_mesh(
+                &sub_img,
+                cfg.alpha_threshold,
+                cfg.padding_px,
+                cfg.max_verts,
+            ) else {
+                rep.skipped_regions += 1;
+                total_final_area += quad_area;
+                continue;
+            };
+
+            if traced.overdraw_savings_pct < cfg.min_savings_pct {
+                rep.skipped_regions += 1;
+                total_final_area += quad_area;
+                continue;
+            }
+
+            let local_m = Affine2D::from_trs_shear(
+                r.x,
+                r.y,
+                r.rotation,
+                r.scale_x,
+                r.scale_y,
+                0.0,
+                0.0,
+            );
+            let mut vertices = Vec::with_capacity(traced.uvs.len());
+            for &uv in &traced.uvs {
+                let lp = Vec2::new((uv.x - 0.5) * r.width, (0.5 - uv.y) * r.height);
+                vertices.push(local_m.transform_point(lp));
+            }
+            let mut triangles = traced.triangles;
+            if local_m.determinant() < 0.0 {
+                for tri in &mut triangles {
+                    tri.swap(1, 2);
+                }
+            }
+
+            let area_ratio = (traced.hull_area / traced.rect_area.max(1.0)).clamp(0.0, 1.0);
+            total_final_area += quad_area * area_ratio;
+            rep.converted_regions += 1;
+            rep.added_triangles += triangles.len().saturating_sub(2);
+
+            *att = Attachment::Mesh(MeshAttachment {
+                name: r.name.clone(),
+                region_name: r.region_name.clone(),
+                width: r.width,
+                height: r.height,
+                vertices,
+                uvs: traced.uvs,
+                triangles,
+                hull_len: traced.vertices.len(),
+                weights: Vec::new(),
+                skinning: SkinningMode::Lbs,
+                blendshapes: Vec::new(),
+                color: r.color,
+            });
+        }
+    }
+
+    if total_rect_area > 1e-4 {
+        rep.total_overdraw_savings_pct =
+            (100.0 * (1.0 - total_final_area / total_rect_area)).clamp(0.0, 100.0);
+    }
+    (out, rep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2017,6 +2172,302 @@ mod tests {
                 let sp = Vec2::new((x as f32 + 0.5) - 20.0, 20.0 - (y as f32 + 0.5));
                 assert!(point_in_mesh_triangles(sp, &traced.vertices, &traced.triangles));
             }
+        }
+    }
+
+    #[test]
+    fn optimize_rig_tight_meshes_converts_diamond_and_circle_regions_saves_over_20pct_with_zero_pixel_loss() {
+        use crate::atlas::pack_atlas;
+        use crate::constraints::ConstraintRig;
+        use crate::image::LayerImage;
+        use crate::renderer::{RenderConfig, render_frame};
+        use crate::skeleton::SlotData;
+
+        let mut diamond = RgbaImage::new(80, 80);
+        for y in 0..80i32 {
+            for x in 0..80i32 {
+                if (x - 40).abs() + (y - 40).abs() <= 34 {
+                    diamond.set_pixel(x as u32, y as u32, [250, 180, 50, 255]);
+                }
+            }
+        }
+        let mut circle = RgbaImage::new(80, 80);
+        for y in 0..80i32 {
+            for x in 0..80i32 {
+                let (dx, dy) = (x - 40, y - 40);
+                if dx * dx + dy * dy <= 34 * 34 {
+                    circle.set_pixel(x as u32, y as u32, [70, 200, 255, 255]);
+                }
+            }
+        }
+        let atlas = pack_atlas(
+            "tight.png",
+            &[
+                LayerImage { name: "gem".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: diamond },
+                LayerImage { name: "orb".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: circle },
+            ],
+            2,
+            false,
+            true,
+        )
+        .unwrap();
+
+        let mut s = SkeletonData::new("tight_hero");
+        s.width = 200.0;
+        s.height = 200.0;
+        let root = s.add_bone(BoneData::new("root", None));
+        let b1 = s.add_bone(BoneData::new("b1", Some(root)).with_pos(-40.0, 0.0));
+        let b2 = s.add_bone(BoneData::new("b2", Some(root)).with_pos(40.0, 0.0).with_rotation(25.0));
+        s.add_slot(SlotData::new("gem", b1));
+        s.add_slot(SlotData::new("orb", b2));
+        s.default_skin.insert(
+            "gem",
+            Attachment::Region(RegionAttachment {
+                name: "gem".into(),
+                region_name: "gem".into(),
+                x: 0.0, y: 0.0, rotation: 15.0, scale_x: 1.0, scale_y: 1.0,
+                width: 80.0, height: 80.0, color: Color::WHITE,
+            }),
+        );
+        s.default_skin.insert(
+            "orb",
+            Attachment::Region(RegionAttachment {
+                name: "orb".into(),
+                region_name: "orb".into(),
+                x: 5.0, y: -3.0, rotation: -10.0, scale_x: 1.0, scale_y: 1.0,
+                width: 80.0, height: 80.0, color: Color::WHITE,
+            }),
+        );
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let (opt, rep) = optimize_rig_tight_meshes(&rig, &atlas, &TightMeshConfig::default());
+        assert_eq!(rep.scanned_regions, 2);
+        assert_eq!(rep.converted_regions, 2);
+        assert_eq!(rep.skipped_regions, 0);
+        assert!(
+            rep.total_overdraw_savings_pct > 20.0,
+            "expected > 20% rig overdraw savings, got {:.2}%",
+            rep.total_overdraw_savings_pct
+        );
+
+        // Render BEFORE and AFTER and verify 0 visible pixels lost!
+        let mut p0 = SkeletonPose::from_data(&rig.skeleton);
+        p0.update_world_transforms(&rig.skeleton);
+        let mut p1 = SkeletonPose::from_data(&opt.skeleton);
+        p1.update_world_transforms(&opt.skeleton);
+        let rcfg = RenderConfig {
+            width: 200,
+            height: 200,
+            ssaa: 1,
+            camera_center: Vec2::ZERO,
+            zoom: 1.0,
+            background: [0, 0, 0, 0],
+            ground_shadow: None,
+        };
+        let img0 = render_frame(&rig.skeleton, &p0, &atlas, &rcfg, None, None, None);
+        let img1 = render_frame(&opt.skeleton, &p1, &atlas, &rcfg, None, None, None);
+        let mut clipped_pixels = 0usize;
+        let mut max_rgb_diff = 0i32;
+        for (a, b) in img0.data.chunks_exact(4).zip(img1.data.chunks_exact(4)) {
+            if a[3] > 20 && b[3] == 0 {
+                clipped_pixels += 1;
+            }
+            for ch in 0..4 {
+                max_rgb_diff = max_rgb_diff.max((a[ch] as i32 - b[ch] as i32).abs());
+            }
+        }
+        assert_eq!(clipped_pixels, 0, "tight mesh clipped visible pixels!");
+        assert!(max_rgb_diff <= 2, "unexpected rendered pixel diff={max_rgb_diff}");
+    }
+
+    #[test]
+    fn optimize_rig_tight_meshes_respects_min_savings_skips_solid_quad_and_updates_named_skins() {
+        use crate::atlas::pack_atlas;
+        use crate::constraints::ConstraintRig;
+        use crate::image::LayerImage;
+        use crate::skeleton::{Skin, SlotData};
+
+        let mut solid = RgbaImage::new(40, 40);
+        solid.fill([120, 120, 120, 255]);
+        let mut diamond = RgbaImage::new(60, 60);
+        for y in 0..60i32 {
+            for x in 0..60i32 {
+                if (x - 30).abs() + (y - 30).abs() <= 24 {
+                    diamond.set_pixel(x as u32, y as u32, [255, 80, 120, 255]);
+                }
+            }
+        }
+        let atlas = pack_atlas(
+            "sk.png",
+            &[
+                LayerImage { name: "box".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: solid },
+                LayerImage { name: "gem".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: diamond },
+            ],
+            2,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let mut s = SkeletonData::new("skins_test");
+        let r = s.add_bone(BoneData::new("root", None));
+        s.add_slot(SlotData::new("main", r));
+        s.add_slot(SlotData::new("missing_slot", r));
+        s.default_skin.insert(
+            "main",
+            Attachment::Region(RegionAttachment {
+                name: "box".into(), region_name: "box".into(),
+                x: 0.0, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0,
+                width: 40.0, height: 40.0, color: Color::WHITE,
+            }),
+        );
+        s.default_skin.insert(
+            "missing_slot",
+            Attachment::Region(RegionAttachment {
+                name: "ghost".into(), region_name: "not_in_atlas".into(),
+                x: 0.0, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0,
+                width: 40.0, height: 40.0, color: Color::WHITE,
+            }),
+        );
+        let mut alt = Skin::new("alt");
+        alt.insert(
+            "main",
+            Attachment::Region(RegionAttachment {
+                name: "gem".into(), region_name: "gem".into(),
+                x: 0.0, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0,
+                width: 60.0, height: 60.0, color: Color::WHITE,
+            }),
+        );
+        s.add_skin(alt);
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let (opt, rep) = optimize_rig_tight_meshes(&rig, &atlas, &TightMeshConfig::default());
+        assert_eq!(rep.scanned_regions, 3);
+        assert_eq!(rep.converted_regions, 1);
+        assert_eq!(rep.skipped_regions, 2);
+        assert!(matches!(opt.skeleton.default_skin.get("main", "box"), Some(Attachment::Region(_))));
+        assert!(matches!(opt.skeleton.skins[0].get("main", "gem"), Some(Attachment::Mesh(_))));
+    }
+
+    #[test]
+    fn optimize_rig_tight_meshes_preserves_ccw_winding_on_reflected_regions() {
+        use crate::atlas::pack_atlas;
+        use crate::constraints::ConstraintRig;
+        use crate::image::LayerImage;
+        use crate::skeleton::SlotData;
+
+        let mut diamond = RgbaImage::new(60, 60);
+        for y in 0..60i32 {
+            for x in 0..60i32 {
+                if (x - 30).abs() + (y - 30).abs() <= 24 {
+                    diamond.set_pixel(x as u32, y as u32, [100, 255, 140, 255]);
+                }
+            }
+        }
+        let atlas = pack_atlas(
+            "ref.png",
+            &[LayerImage { name: "gem".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: diamond }],
+            2,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let mut s = SkeletonData::new("reflected");
+        let r = s.add_bone(BoneData::new("root", None));
+        s.add_slot(SlotData::new("gem", r));
+        s.default_skin.insert(
+            "gem",
+            Attachment::Region(RegionAttachment {
+                name: "gem".into(), region_name: "gem".into(),
+                x: 10.0, y: -5.0, rotation: 30.0, scale_x: -1.2, scale_y: 0.9,
+                width: 60.0, height: 60.0, color: Color::WHITE,
+            }),
+        );
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let (opt, rep) = optimize_rig_tight_meshes(&rig, &atlas, &TightMeshConfig::default());
+        assert_eq!(rep.converted_regions, 1);
+        let Some(Attachment::Mesh(m)) = opt.skeleton.default_skin.get("gem", "gem") else {
+            panic!("expected mesh");
+        };
+        for &[a, b, c] in &m.triangles {
+            let area2 = (m.vertices[b as usize] - m.vertices[a as usize])
+                .cross(m.vertices[c as usize] - m.vertices[a as usize]);
+            assert!(area2 > 1e-3, "reflected region produced CW/degenerate tri: {area2}");
+        }
+    }
+
+    #[test]
+    fn optimize_rig_tight_meshes_roundtrips_through_spine_json_and_skel() {
+        use crate::atlas::pack_atlas;
+        use crate::constraints::ConstraintRig;
+        use crate::image::LayerImage;
+        use crate::skeleton::SlotData;
+        use crate::spine_io::{export_spine_json_value, import_spine_json};
+        use crate::spine_skel::{export_spine_skel, import_spine_skel};
+
+        let mut diamond = RgbaImage::new(60, 60);
+        for y in 0..60i32 {
+            for x in 0..60i32 {
+                if (x - 30).abs() + (y - 30).abs() <= 24 {
+                    diamond.set_pixel(x as u32, y as u32, [200, 140, 255, 255]);
+                }
+            }
+        }
+        let atlas = pack_atlas(
+            "rt.png",
+            &[LayerImage { name: "gem".into(), offset_x: 0, offset_y: 0, opacity: 1.0, visible: true, image: diamond }],
+            2,
+            false,
+            false,
+        )
+        .unwrap();
+        let mut s = SkeletonData::new("rt_tight");
+        let r = s.add_bone(BoneData::new("root", None));
+        s.add_slot(SlotData::new("gem", r));
+        s.default_skin.insert(
+            "gem",
+            Attachment::Region(RegionAttachment {
+                name: "gem".into(), region_name: "gem".into(),
+                x: 0.0, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0,
+                width: 60.0, height: 60.0, color: Color::WHITE,
+            }),
+        );
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let (opt, _) = optimize_rig_tight_meshes(&rig, &atlas, &TightMeshConfig::default());
+        let rt_j = import_spine_json(&export_spine_json_value(&opt).to_json_string(false), "j").unwrap();
+        let rt_s = import_spine_skel(&export_spine_skel(&opt), "s").unwrap();
+        for rt in [&rt_j, &rt_s] {
+            let Some(Attachment::Mesh(m)) = rt.skeleton.default_skin.get("gem", "gem") else {
+                panic!("roundtrip lost tight mesh");
+            };
+            assert!(m.vertices.len() >= 4 && m.triangles.len() >= 2);
         }
     }
 }

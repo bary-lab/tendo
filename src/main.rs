@@ -44,7 +44,8 @@ use tendo::renderer::{
     render_sequence_parallel,
 };
 use tendo::skinning::{
-    CapsuleWeightConfig, auto_weight_rig_slot, parse_subdivide_spec, trace_alpha_hull_mesh,
+    CapsuleWeightConfig, TightMeshConfig, auto_weight_rig_slot, optimize_rig_tight_meshes,
+    parse_subdivide_spec, trace_alpha_hull_mesh,
 };
 use tendo::spine_io::{
     export_spine_38_json, export_spine_bundle_versioned, export_spine_json_value,
@@ -56,48 +57,48 @@ use tendo::svg_io::{SvgImportConfig, export_svg_layers_to_dir, import_svg_file};
 fn print_help() {
     println!(
         "tendo v{} — Pure-Rust AI-Native Headless 2D Skeletal Mesh & Animation Engine
+(<in> accepts .tendo|.json|.skel; <out> accepts .json|.skel; most rig cmds support --spine-version 3.8|4.2 --json)
 
 USAGE:
-  tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>] [--skin <A,B>]
-                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--onion-skin 0..3] [--autocrop] [--sheet-format texturepacker|aseprite|all] [--formats spine,skel,sheet,godot,unity,css,html,apng,gif,mp4,contact,wireframe] [--autofix]
-  tendo auto-rig     <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]
-  tendo import-svg   <character.svg> --out <layers_dir> [--size 512] [--auto-rig] [--rig-out <rig.tendo>] [--fps 60]
-  tendo lipsync      <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
-  tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--skin <A,B>] [--fps 60]
-                     [--onion-skin 0..3] [--autocrop] [--sheet-format texturepacker|aseprite|all] [--formats contact,wireframe,sheet,godot,unity,css,html,apng,gif,mp4] [--autofix]
-  tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
-  tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
-  tendo validate     <file_or_dir> [--max-draw-calls <N>] [--strict] [--json]
-  tendo diff         <old.tendo|json|skel> <new.tendo|json|skel> [--json]
-  tendo mirror       <in.tendo|json|skel> --out <out.json|skel> [--source <layers_or_psd>]
-  tendo blend        <in.tendo|json|skel> --from <clipA> --to <clipB> [--duration 0.25] [--fps 30] [--mask-bone <bone>] --out <out.json|skel>
-  tendo skin-bake    <in.tendo|json|skel> --skins <A,B,...> [--name combined] [--prune] --out <out.json|skel>
-  tendo optimize     <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--source <layers_or_psd>] [--json]
-  tendo retime       <in.tendo|json|skel> [--clip <name>] [--speed <f32> | --duration <sec>] [--reverse] [--heal-loop] --out <out.json|skel>
-  tendo retarget     <src.tendo|json|skel> --onto <dst.tendo|json|skel> [--clip <name>] [--map <a=b,c=d>] [--scale-translations] --out <out.json|skel> [--json]
-  tendo scale        <in.tendo|json|skel> --factor <0.5> [--atlas <in.atlas>] --out <out.json|skel>
-  tendo bake-physics <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out.json|skel> [--json]
-  tendo bake-ik      <in.tendo|json|skel> [--clip <name>] [--fps 30] [--tolerance 0.05] [--strip-ik] --out <out.json|skel> [--json]
-  tendo bake-all     <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] --out <out.json|skel> [--json]
-  tendo merge-clips  <base> --from <extra1> [--from <extra2>...] [--overwrite] [--keep <a,b>] [--drop <c>] --out <out.json|skel> [--json]
-  tendo auto-weight  <in.tendo|json|skel> --slot <slot> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] --out <out.json|skel> [--json]
-  tendo auto-anim    <in.tendo|json|skel> --kind idle|walk|run|jump|attack|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out.json|skel> [--json]
-  tendo prune        <in.tendo|json|skel> [--keep-dead-bones] [--keep-empty-slots] [--keep-unused-events] --out <out.json|skel> [--json]
-  tendo slice        <in.tendo|json|skel> --clip <name> --start <sec> --end <sec> --name <new_clip> [--only] --out <out.json|skel>
-  tendo concat       <in.tendo|json|skel> --clips <a,b,c> [--crossfade 0.0] --name <combo> [--only] --out <out.json|skel>
-  tendo pose         <in.tendo|json|skel> --clip <name> --time <sec> [--name <pose>] [--out <out.json|skel>] [--png <portrait.png> --autocrop]
-  tendo sheet        <in.tendo|json|skel> [--clips a,b,c] [--fps 24] [--size 256] [--autocrop] [--bleed <px>] [--premultiply] [--format all|aseprite|texturepacker|godot|unity] --out <dir>
-  tendo rename       <in.tendo|json|skel> [--bones a=b] [--slots a=b] [--clips a=b] [--skins a=b] --out <out.json|skel>
-  tendo batch        <input_dir> --out <out_dir> [--prune] [--optimize <tol>] [--scale <f>] [--format json|skel] [--json]
+  tendo build        <in> --out <dir> [--source <dir|psd>] [--anim <n>] [--skin <A,B>] [--fps 60] [--ssaa 2] [--motion-blur 1] [--onion-skin 0..3] [--autocrop] [--sheet-format texturepacker|aseprite|all] [--formats spine,skel,sheet,godot,unity,css,html,apng,gif,mp4,contact,wireframe] [--autofix]
+  tendo auto-rig     <dir|psd> --out <rig.tendo> [--name <n>] [--fps 60]
+  tendo import-svg   <in.svg> --out <dir> [--size 512] [--auto-rig] [--rig-out <rig.tendo>] [--fps 60]
+  tendo lipsync      <in.wav> --out <out.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
+  tendo render-spine <in.json|skel> --atlas <a.atlas> --out <dir> [--anim <n>] [--skin <A,B>] [--fps 60] [--onion-skin 0..3] [--autocrop] [--sheet-format ...] [--formats ...] [--autofix]
+  tendo eval         <rig.tendo> [--source <dir|psd>] [--autofix] [--json]
+  tendo inspect      <in> [--atlas <a.atlas>] [--source <dir|psd>] [--json]
+  tendo validate     <file|dir> [--max-draw-calls <N>] [--strict] [--json]
+  tendo diff         <old> <new> [--json]
+  tendo mirror       <in> --out <out> [--source <dir|psd>]
+  tendo blend        <in> --from <A> --to <B> [--duration 0.25] [--fps 30] [--mask-bone <b>] --out <out>
+  tendo skin-bake    <in> --skins <A,B,...> [--name combined] [--prune] --out <out>
+  tendo optimize     <in> --out <out> [--tolerance 0.001] [--json]
+  tendo retime       <in> [--clip <n>] [--speed <f>|--duration <s>] [--reverse] [--heal-loop] --out <out>
+  tendo retarget     <src> --onto <dst> [--clip <n>] [--map <a=b,...>] [--scale-translations] --out <out>
+  tendo scale        <in> --factor <0.5> [--atlas <a.atlas>] --out <out>
+  tendo bake-physics <in> [--clip <n>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out>
+  tendo bake-ik      <in> [--clip <n>] [--fps 30] [--tolerance 0.05] [--strip-ik] --out <out>
+  tendo bake-all     <in> [--clip <n>] [--fps 30] [--warmup 2] [--tolerance 0.05] --out <out>
+  tendo merge-clips  <base> --from <extra>... [--overwrite] [--keep <a,b>] [--drop <c>] --out <out>
+  tendo auto-weight  <in> --slot <s> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] --out <out>
+  tendo auto-anim    <in> --kind idle|walk|run|jump|attack|sway [--name <c>] [--duration 1.2] [--amplitude 1.0] [--chain <b>] --out <out>
+  tendo prune        <in> [--keep-dead-bones] [--keep-empty-slots] [--keep-unused-events] --out <out>
+  tendo slice        <in> --clip <n> --start <s> --end <s> --name <new> [--only] --out <out>
+  tendo concat       <in> --clips <a,b,c> [--crossfade 0.0] --name <combo> [--only] --out <out>
+  tendo pose         <in> --clip <n> --time <s> [--name <p>] [--out <out>] [--png <p.png> --autocrop]
+  tendo sheet        <in> [--clips a,b] [--fps 24] [--size 256] [--autocrop] [--bleed <px>] [--premultiply] [--format all|aseprite|texturepacker|godot|unity] --out <dir>
+  tendo rename       <in> [--bones a=b] [--slots a=b] [--clips a=b] [--skins a=b] --out <out>
+  tendo batch        <in_dir> --out <out_dir> [--prune] [--optimize <tol>] [--scale <f>] [--format json|skel] [--json]
   tendo atlas-fix    <in.png> --out <out.png> [--bleed 2] [--premultiply]
   tendo trace-mesh   <in.png> [--threshold 10] [--padding 2] [--max-verts 10] [--out mesh.json] [--json]
-  tendo budget       <file_or_dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]
-  tendo codegen      <in.tendo|json|skel> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]
-  tendo convert      <in.tendo|json|skel> --out <out.json|skel> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
-  tendo rig-svg      <in.tendo|json|skel> [--clip <name>] [--time 0.0] --out <rig.svg>
-  tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
-  tendo hitboxes     <in.tendo|json|skel> [--clip <name>] [--fps 30] [--out hitboxes.json]
-  tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]
+  tendo tight-mesh   <in> --atlas <a.atlas> [--threshold 10] [--padding 2] [--max-verts 10] [--min-savings 10] --out <out>
+  tendo budget       <file|dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]
+  tendo codegen      <in> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]
+  tendo convert      <in> --out <out> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
+  tendo rig-svg      <in> [--clip <n>] [--time 0.0] --out <rig.svg>
+  tendo events       <in> [--clip <n>] [--fps 60] [--format json|csv]
+  tendo hitboxes     <in> [--clip <n>] [--fps 30] [--out hitboxes.json]
+  tendo atlas-unpack <a.atlas> --out <dir> [--restore-offsets]
   tendo psd-unpack   <in.psd> --out <dir>
   tendo psd-pack     <png_dir> --out <out.psd>
   tendo showcase     <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
@@ -168,8 +169,66 @@ fn parse_spine_v38(args: &[String]) -> Result<bool, String> {
 }
 
 #[inline(never)]
+fn flag_opt_f32(args: &[String], key: &str) -> Option<f32> {
+    flag_value(args, key).and_then(|s| s.parse().ok())
+}
+
+#[inline(never)]
+fn parse_opt_kv(args: &[String], flag: &str) -> Result<Vec<(String, String)>, String> {
+    match flag_value(args, flag) {
+        Some(raw) => parse_kv_pairs(raw, flag),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[inline(never)]
+fn json_one_or_array(mut vals: Vec<tendo::json::JsonValue>) -> tendo::json::JsonValue {
+    if vals.len() == 1 {
+        vals.remove(0)
+    } else {
+        tendo::json::JsonValue::Array(vals)
+    }
+}
+
+#[inline(never)]
 fn write_text_file(path: &str, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("write {path}: {e}"))
+}
+
+#[inline(never)]
+fn finish_rig_cmd(
+    cmd: &str,
+    rig: &tendo::animation::RigAsset,
+    out_path: &str,
+    v38: bool,
+    as_json: bool,
+    json: tendo::json::JsonValue,
+    human: &str,
+) -> Result<(), String> {
+    let sz = write_rig_output_ver(rig, out_path, v38)?;
+    if as_json {
+        println!("{}", json.to_json_string(true));
+    } else {
+        println!("{cmd} -> {out_path} ({human}, {sz} B)");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn select_clip_names(
+    rig: &tendo::animation::RigAsset,
+    clip_filter: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let names: Vec<String> = if let Some(cn) = clip_filter {
+        vec![cn.to_string()]
+    } else {
+        rig.animations.iter().map(|a| a.name.clone()).collect()
+    };
+    if names.is_empty() {
+        Err("rig contains no animations".into())
+    } else {
+        Ok(names)
+    }
 }
 
 #[inline(never)]
@@ -961,34 +1020,34 @@ fn run_optimize(args: &[String]) -> Result<(), String> {
     let v38 = parse_spine_v38(args)?;
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
     let (opt, report) = optimize_rig(&rig, tol);
-    let sz = write_rig_output_ver(&opt, out_path, v38)?;
-    if as_json {
-        println!("{}", report.to_json().to_json_string(true));
-    } else {
-        println!("optimize -> {out_path} ({}, {sz} B)", report.format_human());
-    }
-    Ok(())
+    finish_rig_cmd(
+        "optimize",
+        &opt,
+        out_path,
+        v38,
+        as_json,
+        report.to_json(),
+        &report.format_human(),
+    )
 }
 
 fn run_retime(args: &[String]) -> Result<(), String> {
     let input_path = req_input(args, "retime")?;
     let out_path = flag_req(args, "--out")?;
     let clip_filter = flag_value(args, "--clip");
-    let speed: Option<f32> = flag_value(args, "--speed").and_then(|s| s.parse().ok());
-    let target_dur: Option<f32> = flag_value(args, "--duration").and_then(|s| s.parse().ok());
+    let speed = flag_opt_f32(args, "--speed");
+    let target_dur = flag_opt_f32(args, "--duration");
     let reverse = has_flag(args, "--reverse");
     let heal_loop = has_flag(args, "--heal-loop");
     let tail = flag_f32(args, "--tail", 0.2);
 
     let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
-    let target_names: Vec<String> = if let Some(cn) = clip_filter {
+    let target_names = select_clip_names(&rig, clip_filter)?;
+    for cn in &target_names {
         if rig.find_animation(cn).is_none() {
             return Err(format!("animation '{cn}' not found"));
         }
-        vec![cn.to_string()]
-    } else {
-        rig.animations.iter().map(|a| a.name.clone()).collect()
-    };
+    }
 
     for cname in &target_names {
         if let Some(idx) = rig.find_animation(cname) {
@@ -1035,7 +1094,7 @@ fn run_events(args: &[String]) -> Result<(), String> {
         return Err(format!("unknown --format '{fmt}' (expected json|csv)"));
     };
     if let Some(out_path) = flag_value(args, "--out") {
-        std::fs::write(out_path, &text).map_err(|e| format!("write {out_path}: {e}"))?;
+        write_text_file(out_path, &text)?;
     } else {
         print!("{text}");
         if !text.ends_with('\n') {
@@ -1052,43 +1111,20 @@ fn run_retarget(args: &[String]) -> Result<(), String> {
     let clip_filter = flag_value(args, "--clip");
     let scale_trans = has_flag(args, "--scale-translations");
     let as_json = has_flag(args, "--json");
-    let bone_remap = match flag_value(args, "--map") {
-        Some(m) => parse_kv_pairs(m, "--map")?,
-        None => Vec::new(),
-    };
+    let bone_remap = parse_opt_kv(args, "--map")?;
 
     let (src_rig, _) = load_rig_for_inspection(src_path, args)?;
     let (mut dst_rig, _) = load_rig_for_inspection(dst_path, args)?;
-    let clip_names: Vec<String> = if let Some(cn) = clip_filter {
-        vec![cn.to_string()]
-    } else {
-        src_rig.animations.iter().map(|a| a.name.clone()).collect()
-    };
-    if clip_names.is_empty() {
-        return Err("source rig contains no animations to retarget".into());
-    }
+    let clip_names = select_clip_names(&src_rig, clip_filter)?;
     let mut reports = Vec::with_capacity(clip_names.len());
     for cn in &clip_names {
         let (next, rep) = retarget_animation(&src_rig, &dst_rig, cn, &bone_remap, scale_trans)?;
         dst_rig = next;
         reports.push(rep);
     }
-    let sz = write_rig_output(&dst_rig, out_path)?;
-    if as_json {
-        let val = if reports.len() == 1 {
-            reports[0].to_json()
-        } else {
-            tendo::json::JsonValue::Array(reports.iter().map(|r| r.to_json()).collect())
-        };
-        println!("{}", val.to_json_string(true));
-    } else {
-        println!(
-            "retarget -> {out_path} ({} clip(s), {}, {sz} B)",
-            reports.len(),
-            reports[0].format_human()
-        );
-    }
-    Ok(())
+    let val = json_one_or_array(reports.iter().map(|r| r.to_json()).collect());
+    let human = format!("{} clip(s), {}", reports.len(), reports[0].format_human());
+    finish_rig_cmd("retarget", &dst_rig, out_path, false, as_json, val, &human)
 }
 
 fn run_hitboxes(args: &[String]) -> Result<(), String> {
@@ -1096,11 +1132,7 @@ fn run_hitboxes(args: &[String]) -> Result<(), String> {
     let clip_filter = flag_value(args, "--clip");
     let fps = flag_f32(args, "--fps", 30.0);
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
-    let names: Vec<String> = if let Some(cn) = clip_filter {
-        vec![cn.to_string()]
-    } else {
-        rig.animations.iter().map(|a| a.name.clone()).collect()
-    };
+    let names = select_clip_names(&rig, clip_filter).unwrap_or_default();
     let mut tables = Vec::with_capacity(names.len());
     for cn in &names {
         tables.push(extract_frame_hitboxes(&rig, cn, fps)?);
@@ -1139,49 +1171,56 @@ fn run_scale(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_bake_physics(args: &[String]) -> Result<(), String> {
-    let input_path = req_input(args, "bake-physics")?;
+#[derive(Copy, Clone)]
+enum BakeCmdKind {
+    Physics,
+    Ik,
+    All,
+}
+
+fn run_bake_cmd(args: &[String], cmd: &str, kind: BakeCmdKind) -> Result<(), String> {
+    let input_path = req_input(args, cmd)?;
     let out_path = flag_req(args, "--out")?;
     let clip_filter = flag_value(args, "--clip");
     let fps = flag_f32(args, "--fps", 30.0);
     let warmup = flag_usize(args, "--warmup", 2);
     let tol = flag_f32(args, "--tolerance", 0.05);
-    let strip = has_flag(args, "--strip-physics");
+    let strip = match kind {
+        BakeCmdKind::Physics => has_flag(args, "--strip-physics"),
+        BakeCmdKind::Ik => has_flag(args, "--strip-ik"),
+        BakeCmdKind::All => !has_flag(args, "--keep-constraints"),
+    };
     let as_json = has_flag(args, "--json");
     let v38 = parse_spine_v38(args)?;
 
     let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
-    let names: Vec<String> = if let Some(cn) = clip_filter {
-        vec![cn.to_string()]
-    } else {
-        rig.animations.iter().map(|a| a.name.clone()).collect()
-    };
-    if names.is_empty() {
-        return Err("rig contains no animations to bake".into());
-    }
-    let mut reports = Vec::with_capacity(names.len());
+    let names = select_clip_names(&rig, clip_filter)?;
+    let mut jsons = Vec::with_capacity(names.len());
+    let mut first_human = String::new();
     for (i, cn) in names.iter().enumerate() {
         let do_strip = strip && i + 1 == names.len();
-        let (next, rep) = bake_physics_to_keyframes(&rig, cn, fps, warmup, tol, do_strip)?;
-        rig = next;
-        reports.push(rep);
-    }
-    let sz = write_rig_output_ver(&rig, out_path, v38)?;
-    if as_json {
-        let val = if reports.len() == 1 {
-            reports[0].to_json()
-        } else {
-            tendo::json::JsonValue::Array(reports.iter().map(|r| r.to_json()).collect())
+        let (next, j, h) = match kind {
+            BakeCmdKind::Physics => {
+                let (n, r) = bake_physics_to_keyframes(&rig, cn, fps, warmup, tol, do_strip)?;
+                (n, r.to_json(), r.format_human())
+            }
+            BakeCmdKind::Ik => {
+                let (n, r) = bake_ik_to_fk(&rig, cn, fps, tol, do_strip)?;
+                (n, r.to_json(), r.format_human())
+            }
+            BakeCmdKind::All => {
+                let (n, r) = bake_all_constraints(&rig, cn, fps, warmup, tol, do_strip)?;
+                (n, r.to_json(), r.format_human())
+            }
         };
-        println!("{}", val.to_json_string(true));
-    } else {
-        println!(
-            "bake-physics -> {out_path} ({} clip(s), {}, {sz} B)",
-            reports.len(),
-            reports[0].format_human()
-        );
+        if i == 0 {
+            first_human = h;
+        }
+        rig = next;
+        jsons.push(j);
     }
-    Ok(())
+    let val = json_one_or_array(jsons);
+    finish_rig_cmd(cmd, &rig, out_path, v38, as_json, val, &first_human)
 }
 
 fn run_merge_clips(args: &[String]) -> Result<(), String> {
@@ -1212,13 +1251,15 @@ fn run_merge_clips(args: &[String]) -> Result<(), String> {
         merged = filter_clips(&merged, &keep, &drop)?;
         report.total_clips = merged.animations.len();
     }
-    let sz = write_rig_output_ver(&merged, out_path, v38)?;
-    if as_json {
-        println!("{}", report.to_json().to_json_string(true));
-    } else {
-        println!("merge-clips -> {out_path} ({}, {sz} B)", report.format_human());
-    }
-    Ok(())
+    finish_rig_cmd(
+        "merge-clips",
+        &merged,
+        out_path,
+        v38,
+        as_json,
+        report.to_json(),
+        &report.format_human(),
+    )
 }
 
 fn run_auto_weight(args: &[String]) -> Result<(), String> {
@@ -1247,13 +1288,15 @@ fn run_auto_weight(args: &[String]) -> Result<(), String> {
             subdivide,
         },
     )?;
-    let sz = write_rig_output_ver(&rig, out_path, v38)?;
-    if as_json {
-        println!("{}", report.to_json().to_json_string(true));
-    } else {
-        println!("auto-weight -> {out_path} ({}, {sz} B)", report.format_human());
-    }
-    Ok(())
+    finish_rig_cmd(
+        "auto-weight",
+        &rig,
+        out_path,
+        v38,
+        as_json,
+        report.to_json(),
+        &report.format_human(),
+    )
 }
 
 fn run_auto_anim(args: &[String]) -> Result<(), String> {
@@ -1281,13 +1324,15 @@ fn run_auto_anim(args: &[String]) -> Result<(), String> {
     cfg.amplitude = amplitude;
     cfg.chain_root = chain_root;
     let report = add_procedural_clip(&mut rig, &cfg)?;
-    let sz = write_rig_output_ver(&rig, out_path, v38)?;
-    if as_json {
-        println!("{}", report.to_json().to_json_string(true));
-    } else {
-        println!("auto-anim -> {out_path} ({}, {sz} B)", report.format_human());
-    }
-    Ok(())
+    finish_rig_cmd(
+        "auto-anim",
+        &rig,
+        out_path,
+        v38,
+        as_json,
+        report.to_json(),
+        &report.format_human(),
+    )
 }
 
 fn run_prune(args: &[String]) -> Result<(), String> {
@@ -1303,13 +1348,15 @@ fn run_prune(args: &[String]) -> Result<(), String> {
 
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
     let (pruned, report) = prune_rig_assets(&rig, opts);
-    let sz = write_rig_output_ver(&pruned, out_path, v38)?;
-    if as_json {
-        println!("{}", report.to_json().to_json_string(true));
-    } else {
-        println!("prune -> {out_path} ({}, {sz} B)", report.format_human());
-    }
-    Ok(())
+    finish_rig_cmd(
+        "prune",
+        &pruned,
+        out_path,
+        v38,
+        as_json,
+        report.to_json(),
+        &report.format_human(),
+    )
 }
 
 fn run_slice(args: &[String]) -> Result<(), String> {
@@ -1477,123 +1524,51 @@ fn run_rename(args: &[String]) -> Result<(), String> {
     let as_json = has_flag(args, "--json");
 
     let spec = RenameSpec {
-        bones: match flag_value(args, "--bones") {
-            Some(s) => parse_kv_pairs(s, "--bones")?,
-            None => Vec::new(),
-        },
-        slots: match flag_value(args, "--slots") {
-            Some(s) => parse_kv_pairs(s, "--slots")?,
-            None => Vec::new(),
-        },
-        clips: match flag_value(args, "--clips") {
-            Some(s) => parse_kv_pairs(s, "--clips")?,
-            None => Vec::new(),
-        },
-        skins: match flag_value(args, "--skins") {
-            Some(s) => parse_kv_pairs(s, "--skins")?,
-            None => Vec::new(),
-        },
+        bones: parse_opt_kv(args, "--bones")?,
+        slots: parse_opt_kv(args, "--slots")?,
+        clips: parse_opt_kv(args, "--clips")?,
+        skins: parse_opt_kv(args, "--skins")?,
     };
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
     let (renamed, rep) = rename_rig_symbols(&rig, &spec)?;
-    let sz = write_rig_output_ver(&renamed, out_path, v38)?;
-    if as_json {
-        println!("{}", rep.to_json().to_json_string(true));
-    } else {
-        println!("rename -> {out_path} ({}, {sz} B)", rep.format_human());
-    }
-    Ok(())
+    finish_rig_cmd(
+        "rename",
+        &renamed,
+        out_path,
+        v38,
+        as_json,
+        rep.to_json(),
+        &rep.format_human(),
+    )
 }
 
 #[inline(never)]
-fn run_bake_ik(args: &[String]) -> Result<(), String> {
-    let input_path = req_input(args, "bake-ik")?;
+fn run_tight_mesh(args: &[String]) -> Result<(), String> {
+    let input_path = req_input(args, "tight-mesh")?;
     let out_path = flag_req(args, "--out")?;
-    let clip_filter = flag_value(args, "--clip");
-    let fps = flag_f32(args, "--fps", 30.0);
-    let tol = flag_f32(args, "--tolerance", 0.05);
-    let strip = has_flag(args, "--strip-ik");
+    let cfg = TightMeshConfig {
+        alpha_threshold: flag_usize(args, "--threshold", 10).min(255) as u8,
+        padding_px: flag_f32(args, "--padding", 2.0),
+        max_verts: flag_usize(args, "--max-verts", 10),
+        min_savings_pct: flag_f32(args, "--min-savings", 10.0),
+    };
     let as_json = has_flag(args, "--json");
     let v38 = parse_spine_v38(args)?;
 
-    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
-    let names: Vec<String> = if let Some(cn) = clip_filter {
-        vec![cn.to_string()]
-    } else {
-        rig.animations.iter().map(|a| a.name.clone()).collect()
-    };
-    if names.is_empty() {
-        return Err("rig contains no animations to bake IK".into());
-    }
-    let mut reports = Vec::with_capacity(names.len());
-    for (i, cn) in names.iter().enumerate() {
-        let do_strip = strip && i + 1 == names.len();
-        let (next, rep) = bake_ik_to_fk(&rig, cn, fps, tol, do_strip)?;
-        rig = next;
-        reports.push(rep);
-    }
-    let sz = write_rig_output_ver(&rig, out_path, v38)?;
-    if as_json {
-        let val = if reports.len() == 1 {
-            reports[0].to_json()
-        } else {
-            tendo::json::JsonValue::Array(reports.iter().map(|r| r.to_json()).collect())
-        };
-        println!("{}", val.to_json_string(true));
-    } else if let Some(first) = reports.first() {
-        println!(
-            "bake-ik -> {out_path} ({} clip(s), {}, {sz} B)",
-            reports.len(),
-            first.format_human()
-        );
-    }
-    Ok(())
-}
-
-#[inline(never)]
-fn run_bake_all(args: &[String]) -> Result<(), String> {
-    let input_path = req_input(args, "bake-all")?;
-    let out_path = flag_req(args, "--out")?;
-    let clip_filter = flag_value(args, "--clip");
-    let fps = flag_f32(args, "--fps", 30.0);
-    let warmup = flag_usize(args, "--warmup", 2);
-    let tol = flag_f32(args, "--tolerance", 0.05);
-    let strip = !has_flag(args, "--keep-constraints");
-    let as_json = has_flag(args, "--json");
-    let v38 = parse_spine_v38(args)?;
-
-    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
-    let names: Vec<String> = if let Some(cn) = clip_filter {
-        vec![cn.to_string()]
-    } else {
-        rig.animations.iter().map(|a| a.name.clone()).collect()
-    };
-    if names.is_empty() {
-        return Err("rig contains no animations to bake".into());
-    }
-    let mut reports = Vec::with_capacity(names.len());
-    for (i, cn) in names.iter().enumerate() {
-        let do_strip = strip && i + 1 == names.len();
-        let (next, rep) = bake_all_constraints(&rig, cn, fps, warmup, tol, do_strip)?;
-        rig = next;
-        reports.push(rep);
-    }
-    let sz = write_rig_output_ver(&rig, out_path, v38)?;
-    if as_json {
-        let val = if reports.len() == 1 {
-            reports[0].to_json()
-        } else {
-            tendo::json::JsonValue::Array(reports.iter().map(|r| r.to_json()).collect())
-        };
-        println!("{}", val.to_json_string(true));
-    } else if let Some(first) = reports.first() {
-        println!(
-            "bake-all -> {out_path} ({} clip(s), {}, {sz} B)",
-            reports.len(),
-            first.format_human()
-        );
-    }
-    Ok(())
+    let (rig, maybe_atlas) = load_rig_for_inspection(input_path, args)?;
+    let atlas = maybe_atlas.ok_or(
+        "tendo tight-mesh requires a sibling or --atlas <file.atlas> (or --source <dir|psd>)",
+    )?;
+    let (opt, report) = optimize_rig_tight_meshes(&rig, &atlas, &cfg);
+    finish_rig_cmd(
+        "tight-mesh",
+        &opt,
+        out_path,
+        v38,
+        as_json,
+        report.to_json(),
+        &report.format_human(),
+    )
 }
 
 #[inline(never)]
@@ -1662,8 +1637,8 @@ fn run_batch(args: &[String]) -> Result<(), String> {
     let in_dir = req_input(args, "batch")?;
     let out_dir = flag_req(args, "--out")?;
     let do_prune = has_flag(args, "--prune");
-    let opt_tol: Option<f32> = flag_value(args, "--optimize").and_then(|s| s.parse().ok());
-    let scale_f: Option<f32> = flag_value(args, "--scale").and_then(|s| s.parse().ok());
+    let opt_tol = flag_opt_f32(args, "--optimize");
+    let scale_f = flag_opt_f32(args, "--scale");
     let fmt = flag_value(args, "--format").unwrap_or("skel");
     if !fmt.eq_ignore_ascii_case("skel") && !fmt.eq_ignore_ascii_case("json") {
         return Err(format!("unsupported --format '{fmt}' (expected json|skel)"));
@@ -1797,8 +1772,8 @@ fn run_batch(args: &[String]) -> Result<(), String> {
 fn run_budget(args: &[String]) -> Result<(), String> {
     use tendo::json::JsonValue;
     let target = req_input(args, "budget")?;
-    let max_vram_kb: Option<f32> = flag_value(args, "--max-vram-kb").and_then(|s| s.parse().ok());
-    let max_ram_kb: Option<f32> = flag_value(args, "--max-ram-kb").and_then(|s| s.parse().ok());
+    let max_vram_kb = flag_opt_f32(args, "--max-vram-kb");
+    let max_ram_kb = flag_opt_f32(args, "--max-ram-kb");
     let as_json = has_flag(args, "--json");
 
     let mut files = Vec::new();
@@ -1906,7 +1881,7 @@ fn run_convert(args: &[String]) -> Result<(), String> {
     let input_path = req_input(args, "convert")?;
     let out_path = flag_req(args, "--out")?;
     let v38 = parse_spine_v38(args)?;
-    let opt_tol: Option<f32> = flag_value(args, "--optimize").and_then(|s| s.parse().ok());
+    let opt_tol = flag_opt_f32(args, "--optimize");
     let as_json = has_flag(args, "--json");
 
     let in_fmt = detect_input_format(input_path);
@@ -2528,9 +2503,9 @@ fn main() -> ExitCode {
         "retime" => run_retime(&args[1..]),
         "retarget" => run_retarget(&args[1..]),
         "scale" => run_scale(&args[1..]),
-        "bake-physics" => run_bake_physics(&args[1..]),
-        "bake-ik" => run_bake_ik(&args[1..]),
-        "bake-all" => run_bake_all(&args[1..]),
+        "bake-physics" => run_bake_cmd(&args[1..], "bake-physics", BakeCmdKind::Physics),
+        "bake-ik" => run_bake_cmd(&args[1..], "bake-ik", BakeCmdKind::Ik),
+        "bake-all" => run_bake_cmd(&args[1..], "bake-all", BakeCmdKind::All),
         "merge-clips" => run_merge_clips(&args[1..]),
         "auto-weight" => run_auto_weight(&args[1..]),
         "auto-anim" => run_auto_anim(&args[1..]),
@@ -2543,6 +2518,7 @@ fn main() -> ExitCode {
         "batch" => run_batch(&args[1..]),
         "atlas-fix" => run_atlas_fix(&args[1..]),
         "trace-mesh" => run_trace_mesh(&args[1..]),
+        "tight-mesh" => run_tight_mesh(&args[1..]),
         "budget" => run_budget(&args[1..]),
         "codegen" => run_codegen(&args[1..]),
         "convert" => run_convert(&args[1..]),
