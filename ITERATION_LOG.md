@@ -417,3 +417,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **865 KB** (`885,856 B`, `<= 895 KB`), `release` (full): **1,045 KB** (`1,070,272 B`, `<= 1.14 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **100/100 full tests** (81 unit + 10 E2E integration + 9 stress/fuzz) & **81/81 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.6 — Animator Onion-Skin Ghosting (`--onion-skin`) & Automated Horizontal Rig Mirroring (`tendo mirror`)
+- **Animator Onion-Skin Motion-Arc Ghosting (`src/renderer.rs`, `src/export.rs`, `src/main.rs`)**:
+  - Added `render_onion_skin_frame`, `apply_onion_skin_sequence`, and `export_contact_sheet_ex(..., onion_skin, looped)` compositing translucent cyan-tinted previous frames (`-1..-N`) and magenta-tinted next frames (`+1..+N`) behind the crisp current frame.
+  - Wired CLI `--onion-skin <0..3>` across `tendo build` & `tendo render-spine` (`contact`, `seq`, `apng`, `gif`) AND added an interactive **Onion Skin** toggle (`ov-onion`) inside the zero-CDN single-file HTML5 inspector.
+- **Automated Horizontal Rig & Animation Mirroring (`src/animation.rs`, `src/main.rs`)**:
+  - Implemented `mirror_rig_x(&RigAsset) -> RigAsset` (`RigAsset::mirrored_x`) using exact similarity conjugation (`W_b' = R_x * W_b * R_y`), cleanly mirroring root/child bones (keeping positive bone scales and valid tips), all default & named skins (Regions, weighted & unweighted Meshes with swapped CCW triangle winding `[a,c,b]`, BoundingBoxes, Clipping masks, Points, Paths), WarpDeformer cages, ParamRig keyforms, IK/Transform/Path/Physics constraints & colliders, and animation rotate/translate/shear/deform timelines.
+  - Wired CLI `tendo mirror <in.tendo|json|skel> --out <out.json|skel> [--source <layers_or_psd>]`; verified exact double-mirror involution (`< 1e-4` & `tendo diff --json` `identical: true`) and accurate single-mirror rendered pixel X centroid reflection (`cx0 + cx1 ≈ width`).
+- **Verified Footprint & Tests**:
+  - `release-lite`: **881 KB** (`902,448 B`, `<= 910 KB`), `release` (full): **1,061 KB** (`1,086,848 B`, `<= 1.16 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **103/103 full tests** (83 unit + 11 E2E integration + 9 stress/fuzz) & **83/83 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

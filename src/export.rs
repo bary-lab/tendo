@@ -1260,6 +1260,7 @@ button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}
       <button id="ov-warp">Warp</button>
       <button id="ov-hitbox">Hitbox</button>
       <button id="ov-points">Points</button>
+      <button id="ov-onion">Onion</button>
     </div>
     <div class="grp" id="fps-grp"><span class="lbl">FPS</span></div>
     <div class="grp" id="bg-grp">
@@ -1287,7 +1288,8 @@ const metaInfo=document.getElementById("meta-info"),evtToast=document.getElement
 const img=new Image();
 let animN=META.animCount||META.frames.length,skinOff=0;
 let playing=true,curFrame=0,lastEvtFrame=-1,paramFrame=null,curFps=META.fps||60,zoom=1,accum=0,lastTs=0,toastTimer=0;
-let showBones=false,showMesh=false,showWarp=false,showHitbox=false,showPoints=false;
+let showBones=false,showMesh=false,showWarp=false,showHitbox=false,showPoints=false,showOnion=false;
+const ghostCv=document.createElement("canvas"),ghostCtx=ghostCv.getContext("2d");
 scrub.max=Math.max(0,animN-1);
 metaInfo.textContent=META.frameWidth+"x"+META.frameHeight+" | "+animN+" anim frames | Atlas "+META.sheetWidth+"x"+META.sheetHeight;
 const fpsPresets=[...new Set([12,24,30,60,{default_fps}])].sort((a,b)=>a-b);
@@ -1318,7 +1320,7 @@ if(META.skins&&META.skins.length){{
     scrub.max=Math.max(0,animN-1);curFrame=curFrame%animN;paramFrame=null;draw();
   }};
 }}
-if(META.overlays&&META.overlays.length){{
+if((META.overlays&&META.overlays.length)||animN>1){{
   const og=document.getElementById("ov-grp");
   og.style.display="flex";
   const bindOv=(id,get,set)=>{{
@@ -1330,6 +1332,7 @@ if(META.overlays&&META.overlays.length){{
   bindOv("ov-warp",()=>showWarp,v=>showWarp=v);
   bindOv("ov-hitbox",()=>showHitbox,v=>showHitbox=v);
   bindOv("ov-points",()=>showPoints,v=>showPoints=v);
+  bindOv("ov-onion",()=>showOnion,v=>showOnion=v);
 }}
 const evtsByFrame=new Map();
 if(META.events&&META.events.length){{
@@ -1420,6 +1423,20 @@ function applyZoom(z){{
 }}
 document.querySelectorAll("#zoom-grp button").forEach(b=>{{b.onclick=()=>applyZoom(parseFloat(b.dataset.zoom));}});
 stage.addEventListener("wheel",e=>{{e.preventDefault();applyZoom(zoom+(e.deltaY<0?0.25:-0.25));}},{{passive:false}});
+function drawOnionGhost(fi,tint,alpha){{
+  const gf=META.frames[Math.max(0,Math.min(META.frames.length-1,fi))];
+  if(!gf)return;
+  if(ghostCv.width!==gf.w||ghostCv.height!==gf.h){{ghostCv.width=gf.w;ghostCv.height=gf.h;}}
+  ghostCtx.globalCompositeOperation="source-over";
+  ghostCtx.clearRect(0,0,gf.w,gf.h);
+  ghostCtx.drawImage(img,gf.x,gf.y,gf.w,gf.h,0,0,gf.w,gf.h);
+  ghostCtx.globalCompositeOperation="source-in";
+  ghostCtx.fillStyle=tint;
+  ghostCtx.fillRect(0,0,gf.w,gf.h);
+  ctx.save();ctx.globalAlpha=alpha;
+  ctx.drawImage(ghostCv,0,0,gf.w,gf.h,0,0,cv.width,cv.height);
+  ctx.restore();
+}}
 function draw(){{
   if(!img.complete||!META.frames.length)return;
   const idx=paramFrame!==null?paramFrame:(skinOff+curFrame);
@@ -1427,6 +1444,12 @@ function draw(){{
   const f=META.frames[safeIdx];
   ctx.clearRect(0,0,cv.width,cv.height);
   ctx.imageSmoothingEnabled=zoom<2;
+  if(showOnion&&paramFrame===null&&animN>1){{
+    drawOnionGhost(skinOff+(curFrame-2+animN*2)%animN,"#26e4ff",0.15);
+    drawOnionGhost(skinOff+(curFrame-1+animN)%animN,"#26e4ff",0.30);
+    drawOnionGhost(skinOff+(curFrame+2)%animN,"#ff48c4",0.13);
+    drawOnionGhost(skinOff+(curFrame+1)%animN,"#ff48c4",0.26);
+  }}
   ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);
   drawOverlay(safeIdx);
   if(paramFrame===null)fireEventsForFrame(curFrame);
@@ -2034,6 +2057,7 @@ mod html_tests {
         assert!(html.contains("ov-warp"));
         assert!(html.contains("ov-hitbox"));
         assert!(html.contains("ov-points"));
+        assert!(html.contains("ov-onion"));
         assert!(html.contains("setLineDash"));
         assert!(html.contains("face_cage"));
         assert!(html.contains("skin-select"));

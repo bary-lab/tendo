@@ -815,3 +815,110 @@ fn cli_unity_meta_and_css_keyframes_export_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_mirror_roundtrip_and_onion_skin_contact_html5_end_to_end() {
+    use std::process::Command;
+
+    let dir = temp_test_dir("mirror_onion_e2e");
+    let layers_dir = dir.join("layers");
+    fs::create_dir_all(&layers_dir).unwrap();
+    let mut img = RgbaImage::new(64, 64);
+    // Asymmetric right-shifted block so horizontal mirroring shifts centroid visibly!
+    for y in 20..44 {
+        for x in 38..56 {
+            img.set_pixel(x, y, [240, 80, 60, 255]);
+        }
+    }
+    img.save_png(layers_dir.join("arm.png")).unwrap();
+    let dsl_path = dir.join("swinger.tendo");
+    fs::write(
+        &dsl_path,
+        format!(
+            "rig swinger size=64x64 fps=24 source={}\nbone root at 0,0 len=10\nbone arm parent=root at 14,0 len=18 rot=15\nslot arm bone=arm bind=arm spacing=12\npoint tip bone=arm at=(18,0) rot=20\nanim wave duration=0.5 loop=true\n  key arm.rotate 0.0=-15 0.25=25 0.5=-15\n",
+            portable_path(&layers_dir)
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let mir_json = dir.join("swinger_mir.json");
+    let twice_skel = dir.join("swinger_twice.skel");
+
+    // 1. CLI mirror: .tendo -> mirrored .json -> double-mirrored .skel
+    let m1 = Command::new(bin)
+        .args(["mirror", dsl_path.to_str().unwrap(), "--out", mir_json.to_str().unwrap()])
+        .output()
+        .expect("run mirror 1");
+    assert!(m1.status.success(), "mirror 1 failed: {}", String::from_utf8_lossy(&m1.stderr));
+    let m2 = Command::new(bin)
+        .args(["mirror", mir_json.to_str().unwrap(), "--out", twice_skel.to_str().unwrap()])
+        .output()
+        .expect("run mirror 2");
+    assert!(m2.status.success(), "mirror 2 failed: {}", String::from_utf8_lossy(&m2.stderr));
+
+    // Confirm double-mirror is semantically identical to original via `tendo diff --json`!
+    let orig_json = dir.join("swinger_orig.json");
+    let (orig_rig, orig_atlas) = compile_dsl(
+        &parse_dsl(&fs::read_to_string(&dsl_path).unwrap()).unwrap(),
+        &load_layers_from_source(&layers_dir).unwrap(),
+    )
+    .unwrap();
+    fs::write(&orig_json, tendo::spine_io::export_spine_json_value(&orig_rig).to_json_string(true)).unwrap();
+
+    let diff_out = Command::new(bin)
+        .args(["diff", orig_json.to_str().unwrap(), twice_skel.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run diff");
+    assert!(diff_out.status.success());
+    let dv = parse_json(&String::from_utf8_lossy(&diff_out.stdout)).expect("parse diff");
+    assert_eq!(dv.get("identical").and_then(|v| v.as_bool()), Some(true), "double mirror diff={dv:?}");
+
+    // Confirm single-mirrored rig renders on the mirrored side of X!
+    let mir_rig = tendo::spine_io::import_spine_json(&fs::read_to_string(&mir_json).unwrap(), "mir").unwrap();
+    let cfg = RenderConfig { width: 64, height: 64, ssaa: 1, ..Default::default() };
+    let cx = |r: &tendo::animation::RigAsset| -> f32 {
+        let mut p = tendo::skeleton::SkeletonPose::from_data(&r.skeleton);
+        p.update_world_transforms(&r.skeleton);
+        let f = tendo::renderer::render_frame(&r.skeleton, &p, &orig_atlas, &cfg, None, None, None);
+        let (mut sx, mut cnt) = (0.0f32, 0.0f32);
+        for y in 0..64 {
+            for x in 0..64 {
+                if f.get_pixel(x, y)[3] > 128 {
+                    sx += x as f32 + 0.5;
+                    cnt += 1.0;
+                }
+            }
+        }
+        sx / cnt.max(1.0)
+    };
+    let cx0 = cx(&orig_rig);
+    let cx1 = cx(&mir_rig);
+    assert!(((cx0 + cx1) - 64.0).abs() < 1.5, "cx0={cx0:.2}, cx1={cx1:.2}");
+
+    // 2. Build with `--onion-skin 2 --formats contact,html`
+    let out_dir = dir.join("onion_out");
+    let b_out = Command::new(bin)
+        .args([
+            "build",
+            dsl_path.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--fps",
+            "12",
+            "--ssaa",
+            "1",
+            "--onion-skin",
+            "2",
+            "--formats",
+            "contact,html",
+        ])
+        .output()
+        .expect("run build --onion-skin 2");
+    assert!(b_out.status.success(), "onion build failed: {}", String::from_utf8_lossy(&b_out.stderr));
+    assert!(out_dir.join("swinger_wave_contact.png").exists());
+    let html = fs::read_to_string(out_dir.join("swinger_wave_preview.html")).unwrap();
+    assert!(html.contains("ov-onion") && !html.contains("http://") && !html.contains("https://"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use tendo::animation::{AnimationState, TrackEntry};
+use tendo::animation::{AnimationState, TrackEntry, mirror_rig_x};
 use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
 use tendo::eval::{diff_rigs, evaluate_and_autofix, evaluate_rig, inspect_rig_with_atlas};
@@ -26,11 +26,11 @@ use tendo::lipsync::{
 #[cfg(feature = "mcp")]
 use tendo::mcp::McpServer;
 use tendo::renderer::{
-    DebugOverlayConfig, RenderConfig, compose_contact_sheet, render_motion_blur_sequence_parallel,
-    render_sequence_parallel,
+    DebugOverlayConfig, RenderConfig, apply_onion_skin_sequence, compose_contact_sheet,
+    export_contact_sheet_ex, render_motion_blur_sequence_parallel, render_sequence_parallel,
 };
-use tendo::spine_io::export_spine_bundle;
-use tendo::spine_skel::{export_spine_skel_bundle, import_spine_skel};
+use tendo::spine_io::{export_spine_bundle, export_spine_json_value};
+use tendo::spine_skel::{export_spine_skel, export_spine_skel_bundle, import_spine_skel};
 use tendo::svg_io::{SvgImportConfig, export_svg_layers_to_dir, import_svg_file};
 
 fn print_help() {
@@ -39,15 +39,16 @@ fn print_help() {
 
 USAGE:
   tendo build        <rig.tendo> --out <dir> [--source <layers_or_psd>] [--anim <name>]
-                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--autocrop] [--formats spine,skel,sheet,godot,unity,css,html,apng,gif,mp4,contact,wireframe] [--autofix]
+                     [--fps 60] [--ssaa 2] [--motion-blur 1] [--onion-skin 0..3] [--autocrop] [--formats spine,skel,sheet,godot,unity,css,html,apng,gif,mp4,contact,wireframe] [--autofix]
   tendo auto-rig     <layers_dir_or_psd> --out <rig.tendo> [--name <rig_name>] [--fps 60]
   tendo import-svg   <character.svg> --out <layers_dir> [--size 512] [--auto-rig] [--rig-out <rig.tendo>] [--fps 60]
   tendo lipsync      <audio.wav> --out <lipsync.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
   tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
-                     [--autocrop] [--formats contact,wireframe,sheet,godot,unity,css,html,apng,gif,mp4] [--autofix]
+                     [--onion-skin 0..3] [--autocrop] [--formats contact,wireframe,sheet,godot,unity,css,html,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
   tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
   tendo diff         <old.tendo|json|skel> <new.tendo|json|skel> [--json]
+  tendo mirror       <in.tendo|json|skel> --out <out.json|skel> [--source <layers_or_psd>]
   tendo psd-unpack   <in.psd> --out <dir>
   tendo psd-pack     <png_dir> --out <out.psd>
   tendo showcase     <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
@@ -82,6 +83,10 @@ fn run_build(args: &[String]) -> Result<(), String> {
     let motion_blur: usize = flag_value(args, "--motion-blur")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
+    let onion_skin: usize = flag_value(args, "--onion-skin")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+        .min(3);
     let formats = flag_value(args, "--formats").unwrap_or("spine,sheet,contact,wireframe");
     let autofix = has_flag(args, "--autofix");
     let autocrop = has_flag(args, "--autocrop");
@@ -153,7 +158,14 @@ fn run_build(args: &[String]) -> Result<(), String> {
                     None,
                     None,
                 );
-                let sheet = compose_contact_sheet(&frames, 4, &title, 8.0 / clip.duration);
+                let sheet = export_contact_sheet_ex(
+                    &frames,
+                    4,
+                    &title,
+                    8.0 / clip.duration,
+                    onion_skin,
+                    clip.looped,
+                );
                 let p = out_p.join(format!("{}_{}_contact.png", rig.skeleton.name, clip.name));
                 sheet.save_png(&p)?;
                 println!("  exported Contact Sheet -> {}", p.display());
@@ -280,21 +292,27 @@ fn run_build(args: &[String]) -> Result<(), String> {
                     sz as f64 / 1024.0
                 );
             }
+            let onion_frames = if onion_skin > 0 && (want("seq") || want("apng") || want("gif")) {
+                Some(apply_onion_skin_sequence(&frames, onion_skin, clip.looped))
+            } else {
+                None
+            };
+            let media_frames = onion_frames.as_deref().unwrap_or(&frames);
             if want("seq") {
                 let dir = out_p.join(format!("{}_{}_frames", rig.skeleton.name, clip.name));
-                export_png_sequence(&frames, &dir)?;
+                export_png_sequence(media_frames, &dir)?;
                 println!("  exported PNG sequence ({n_frames}F) -> {}", dir.display());
             }
             #[cfg(feature = "apng")]
             if want("apng") {
                 let p = out_p.join(format!("{}_{}.apng", rig.skeleton.name, clip.name));
-                export_apng_file(&frames, fps, &p)?;
+                export_apng_file(media_frames, fps, &p)?;
                 println!("  exported APNG -> {}", p.display());
             }
             #[cfg(feature = "gif")]
             if want("gif") {
                 let p = out_p.join(format!("{}_{}.gif", rig.skeleton.name, clip.name));
-                export_gif_file(&frames, fps, &p)?;
+                export_gif_file(media_frames, fps, &p)?;
                 println!("  exported GIF -> {}", p.display());
             }
             #[cfg(feature = "mp4")]
@@ -321,6 +339,10 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
     let ssaa: u32 = flag_value(args, "--ssaa")
         .and_then(|s| s.parse().ok())
         .unwrap_or(2);
+    let onion_skin: usize = flag_value(args, "--onion-skin")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+        .min(3);
     let formats = flag_value(args, "--formats").unwrap_or("contact,wireframe");
     let autofix = has_flag(args, "--autofix");
     let autocrop = has_flag(args, "--autocrop");
@@ -384,7 +406,14 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
                 None,
                 None,
             );
-            let sheet = compose_contact_sheet(&frames, 4, &title, 8.0 / clip.duration);
+            let sheet = export_contact_sheet_ex(
+                &frames,
+                4,
+                &title,
+                8.0 / clip.duration,
+                onion_skin,
+                clip.looped,
+            );
             sheet.save_png(out_p.join(format!("{stem}_{}_contact.png", clip.name)))?;
         }
         if want("wireframe") {
@@ -477,13 +506,23 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
                 &hpath,
             )?;
         }
+        let onion_frames = if onion_skin > 0 && (want("seq") || want("apng") || want("gif")) {
+            Some(apply_onion_skin_sequence(&frames, onion_skin, clip.looped))
+        } else {
+            None
+        };
+        let media_frames = onion_frames.as_deref().unwrap_or(&frames);
+        if want("seq") {
+            let dir = out_p.join(format!("{stem}_{}_frames", clip.name));
+            export_png_sequence(media_frames, &dir)?;
+        }
         #[cfg(feature = "apng")]
         if want("apng") {
-            export_apng_file(&frames, fps, out_p.join(format!("{stem}_{}.apng", clip.name)))?;
+            export_apng_file(media_frames, fps, out_p.join(format!("{stem}_{}.apng", clip.name)))?;
         }
         #[cfg(feature = "gif")]
         if want("gif") {
-            export_gif_file(&frames, fps, out_p.join(format!("{stem}_{}.gif", clip.name)))?;
+            export_gif_file(media_frames, fps, out_p.join(format!("{stem}_{}.gif", clip.name)))?;
         }
         #[cfg(feature = "mp4")]
         if want("mp4") {
@@ -726,6 +765,44 @@ fn run_diff(args: &[String]) -> Result<(), String> {
         println!("{}", d.to_json().to_json_string(true));
     } else {
         print!("{}", d.format_human());
+    }
+    Ok(())
+}
+
+fn run_mirror(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo mirror <in.tendo|json|skel> --out <out.json|skel> [--source <dir|psd|svg>]")?;
+    let out_path = flag_value(args, "--out")
+        .ok_or("missing --out <out.json|skel> argument for `tendo mirror`")?;
+    let (rig, _) = load_rig_for_inspection(input_path, args)?;
+    let mirrored = mirror_rig_x(&rig);
+    let out_p = Path::new(out_path);
+    if let Some(parent) = out_p.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir mirror out: {e}"))?;
+    }
+    if out_path.ends_with(".skel") {
+        let bytes = export_spine_skel(&mirrored);
+        std::fs::write(out_p, &bytes).map_err(|e| format!("write {out_path}: {e}"))?;
+        println!(
+            "mirror -> {} ({} bones, {} anims, {:.1} KB .skel)",
+            out_path,
+            mirrored.skeleton.bones.len(),
+            mirrored.animations.len(),
+            bytes.len() as f64 / 1024.0
+        );
+    } else {
+        let json = export_spine_json_value(&mirrored).to_json_string(true);
+        std::fs::write(out_p, json.as_bytes()).map_err(|e| format!("write {out_path}: {e}"))?;
+        println!(
+            "mirror -> {} ({} bones, {} anims, {:.1} KB .json)",
+            out_path,
+            mirrored.skeleton.bones.len(),
+            mirrored.animations.len(),
+            json.len() as f64 / 1024.0
+        );
     }
     Ok(())
 }
@@ -1146,6 +1223,7 @@ fn main() -> ExitCode {
         "eval" => run_eval(&args[1..]),
         "inspect" => run_inspect(&args[1..]),
         "diff" => run_diff(&args[1..]),
+        "mirror" => run_mirror(&args[1..]),
         #[cfg(feature = "psd")]
         "psd-unpack" => run_psd_unpack(&args[1..]),
         #[cfg(feature = "psd")]

@@ -1262,6 +1262,306 @@ impl RigAsset {
             .collect();
         (out_poses, trails)
     }
+
+    /// Return a horizontally mirrored copy (`x -> -x`) of this entire rig and all its animations.
+    pub fn mirrored_x(&self) -> Self {
+        mirror_rig_x(self)
+    }
+}
+
+/// Mirror a skin's attachments horizontally under the exact bone-frame conjugation
+/// `W_b' = R_x * W_b * R_y` (where world points map `(-x, y)` and bone-local points map `(x, -y)`).
+fn mirror_skin_x(skin: &mut crate::skeleton::Skin) {
+    use crate::skeleton::Attachment;
+    for att in skin.attachments.values_mut() {
+        match att {
+            Attachment::Region(r) => {
+                r.y = -r.y;
+                r.rotation = wrap_angle_deg(-r.rotation);
+                r.scale_y = -r.scale_y;
+            }
+            Attachment::Mesh(m) => {
+                if m.is_weighted() {
+                    for v in &mut m.vertices {
+                        v.x = -v.x;
+                    }
+                    for vw in &mut m.weights {
+                        for bw in vw {
+                            bw.bind_local.y = -bw.bind_local.y;
+                        }
+                    }
+                    for bs in &mut m.blendshapes {
+                        for d in &mut bs.deltas {
+                            d.x = -d.x;
+                        }
+                    }
+                } else {
+                    for v in &mut m.vertices {
+                        v.y = -v.y;
+                    }
+                    for bs in &mut m.blendshapes {
+                        for d in &mut bs.deltas {
+                            d.y = -d.y;
+                        }
+                    }
+                }
+                for tri in &mut m.triangles {
+                    tri.swap(1, 2);
+                }
+            }
+            Attachment::BoundingBox(bb) => {
+                if bb.is_weighted() {
+                    for v in &mut bb.vertices {
+                        v.x = -v.x;
+                    }
+                    for vw in &mut bb.weights {
+                        for bw in vw {
+                            bw.bind_local.y = -bw.bind_local.y;
+                        }
+                    }
+                } else {
+                    for v in &mut bb.vertices {
+                        v.y = -v.y;
+                    }
+                }
+            }
+            Attachment::Clipping(c) => {
+                if !c.weights.is_empty() {
+                    for v in &mut c.vertices {
+                        v.x = -v.x;
+                    }
+                    for vw in &mut c.weights {
+                        for bw in vw {
+                            bw.bind_local.y = -bw.bind_local.y;
+                        }
+                    }
+                    for bs in &mut c.blendshapes {
+                        for d in &mut bs.deltas {
+                            d.x = -d.x;
+                        }
+                    }
+                } else {
+                    for v in &mut c.vertices {
+                        v.y = -v.y;
+                    }
+                    for bs in &mut c.blendshapes {
+                        for d in &mut bs.deltas {
+                            d.y = -d.y;
+                        }
+                    }
+                }
+            }
+            Attachment::Point(pt) => {
+                pt.y = -pt.y;
+                pt.rotation = wrap_angle_deg(-pt.rotation);
+            }
+            Attachment::Path(p) => {
+                for v in &mut p.vertices {
+                    v.y = -v.y;
+                }
+            }
+        }
+    }
+}
+
+/// Check whether `(slot_name, att_name)` refers to a weighted attachment in `skel`.
+fn is_attachment_weighted(skel: &SkeletonData, slot_name: &str, att_name: &str) -> bool {
+    use crate::skeleton::Attachment;
+    let check = |att: &Attachment| match att {
+        Attachment::Mesh(m) => m.is_weighted(),
+        Attachment::BoundingBox(bb) => bb.is_weighted(),
+        Attachment::Clipping(c) => !c.weights.is_empty(),
+        _ => false,
+    };
+    if let Some(att) = skel.default_skin.get(slot_name, att_name) {
+        return check(att);
+    }
+    for skin in &skel.skins {
+        if let Some(att) = skin.get(slot_name, att_name) {
+            return check(att);
+        }
+    }
+    false
+}
+
+/// Automatically mirror an entire `RigAsset` (skeleton hierarchy, all skins/meshes/regions/
+/// hitboxes/clipping/points/paths, WarpDeformer cages, ParamRig keyforms, IK/Transform/Path/
+/// Physics constraints, and all animation timelines) horizontally across `X = 0`.
+///
+/// Mathematically exact involution: `mirror_rig_x(&mirror_rig_x(&rig))` reproduces the
+/// original rig with `< 1e-4` error across every bone, vertex, hitbox, socket point, and frame,
+/// while preserving positive bone scales and CCW triangle winding!
+pub fn mirror_rig_x(rig: &RigAsset) -> RigAsset {
+    use crate::skeleton::InheritMode;
+
+    let mut out = rig.clone();
+
+    // 1. Mirror bones via exact similarity conjugation `W_b' = R_x * W_b * R_y`
+    for b in &mut out.skeleton.bones {
+        if b.parent.is_none() {
+            b.x = -b.x;
+            b.rotation = wrap_angle_deg(180.0 - b.rotation);
+        } else {
+            b.y = -b.y;
+            b.rotation = if b.inherit == InheritMode::OnlyTranslation {
+                wrap_angle_deg(180.0 - b.rotation)
+            } else {
+                wrap_angle_deg(-b.rotation)
+            };
+        }
+        b.shear_x = -b.shear_x;
+        b.shear_y = -b.shear_y;
+    }
+
+    // 2. Mirror default skin and all named skins
+    mirror_skin_x(&mut out.skeleton.default_skin);
+    for skin in &mut out.skeleton.skins {
+        mirror_skin_x(skin);
+    }
+
+    // 3. Mirror WarpDeformer lattice cages & rest offsets
+    for wd in &mut out.skeleton.warp_deformers {
+        let old_min_x = wd.min.x;
+        let old_max_x = wd.max.x;
+        wd.min.x = -old_max_x;
+        wd.max.x = -old_min_x;
+        let cols = wd.cols;
+        let rows = wd.rows;
+        if wd.rest_offsets.len() == cols * rows {
+            let prev = wd.rest_offsets.clone();
+            for r in 0..rows {
+                for c in 0..cols {
+                    let src = prev[r * cols + (cols - 1 - c)];
+                    wd.rest_offsets[r * cols + c] = Vec2::new(-src.x, src.y);
+                }
+            }
+        }
+    }
+
+    // 4. Mirror Live2D ParamRig keyform deltas
+    for grid in &mut out.skeleton.param_rig.grids {
+        for cell in &mut grid.cells {
+            for bd in &mut cell.bone_deltas {
+                let is_root = rig
+                    .skeleton
+                    .find_bone(&bd.bone_name)
+                    .is_some_and(|bi| rig.skeleton.bones[bi].parent.is_none());
+                if is_root {
+                    bd.dx = -bd.dx;
+                } else {
+                    bd.dy = -bd.dy;
+                }
+                bd.drot = -bd.drot;
+            }
+            for fd in &mut cell.ffd_deltas {
+                let weighted = is_attachment_weighted(&rig.skeleton, &fd.slot_name, &fd.attachment_name);
+                for off in &mut fd.offsets {
+                    if weighted {
+                        off.x = -off.x;
+                    } else {
+                        off.y = -off.y;
+                    }
+                }
+                if let Some(sh) = &mut fd.uniform_shift {
+                    if weighted {
+                        sh.x = -sh.x;
+                    } else {
+                        sh.y = -sh.y;
+                    }
+                }
+            }
+            for wd_delta in &mut cell.warp_deltas {
+                let cols = rig
+                    .skeleton
+                    .find_warp_deformer(&wd_delta.deformer_name)
+                    .map(|wi| rig.skeleton.warp_deformers[wi].cols)
+                    .unwrap_or(0);
+                for (col, _row, d) in &mut wd_delta.point_deltas {
+                    if cols > 0 && *col < cols {
+                        *col = cols - 1 - *col;
+                    }
+                    d.x = -d.x;
+                }
+                if let Some(skew) = &mut wd_delta.perspective_skew {
+                    skew.x = -skew.x;
+                }
+            }
+        }
+    }
+
+    // 5. Recompute bind-pose matrices & inverse bind dual quaternions
+    out.skeleton.compute_bind_poses();
+
+    // 6. Mirror constraints & secondary physics
+    for ik in &mut out.constraints.ik {
+        ik.bend_positive = !ik.bend_positive;
+    }
+    for tc in &mut out.constraints.transform {
+        tc.offset_rotation = -tc.offset_rotation;
+        tc.offset_shear_y = -tc.offset_shear_y;
+        if tc.local {
+            tc.offset_y = -tc.offset_y;
+        } else {
+            tc.offset_x = -tc.offset_x;
+        }
+    }
+    for pc in &mut out.constraints.path {
+        pc.offset_rotation = -pc.offset_rotation;
+    }
+    for ph in &mut out.constraints.physics {
+        ph.wind = -ph.wind;
+    }
+    for ch in &mut out.physics_chains {
+        ch.wind_x = -ch.wind_x;
+        for col in &mut ch.colliders {
+            col.local_a.y = -col.local_a.y;
+            col.local_b.y = -col.local_b.y;
+        }
+    }
+
+    // 7. Mirror all animation timelines (rotation, translation, shear, FFD deform)
+    for clip in &mut out.animations {
+        for tl in &mut clip.bone_rotate {
+            for kf in &mut tl.frames {
+                kf.value = -kf.value;
+            }
+        }
+        for tl in &mut clip.bone_translate {
+            let is_root = out
+                .skeleton
+                .bones
+                .get(tl.bone_index)
+                .is_some_and(|b| b.parent.is_none());
+            for kf in &mut tl.frames {
+                if is_root {
+                    kf.x = -kf.x;
+                } else {
+                    kf.y = -kf.y;
+                }
+            }
+        }
+        for tl in &mut clip.bone_shear {
+            for kf in &mut tl.frames {
+                kf.x = -kf.x;
+                kf.y = -kf.y;
+            }
+        }
+        for tl in &mut clip.deforms {
+            let weighted =
+                is_attachment_weighted(&rig.skeleton, &tl.slot_name, &tl.attachment_name);
+            for kf in &mut tl.frames {
+                for d in &mut kf.offsets {
+                    if weighted {
+                        d.x = -d.x;
+                    } else {
+                        d.y = -d.y;
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -1470,5 +1770,234 @@ mod tests {
         pose.set_to_setup_pose(&skel);
         clip.apply(&skel, &mut pose, None, ApplyParams { time: 0.9, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
         assert_eq!(pose.draw_order, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn mirror_rig_x_is_exact_involution_and_mirrors_rendered_centroid() {
+        use crate::atlas::pack_atlas;
+        use crate::deformer::WarpDeformer;
+        use crate::image::{LayerImage, RgbaImage};
+        use crate::math::Color;
+        use crate::renderer::{RenderConfig, render_frame};
+        use crate::skeleton::{
+            Attachment, BoundingBoxAttachment, MeshAttachment, PointAttachment, RegionAttachment,
+            SkinningMode, SlotData,
+        };
+
+        let mut skel = SkeletonData::new("mirror_hero");
+        skel.width = 96.0;
+        skel.height = 96.0;
+        let root = skel.add_bone(
+            BoneData::new("root", None)
+                .with_pos(12.0, -4.0)
+                .with_rotation(15.0)
+                .with_length(20.0),
+        );
+        let arm = skel.add_bone(
+            BoneData::new("arm", Some(root))
+                .with_pos(20.0, 6.0)
+                .with_rotation(35.0)
+                .with_length(18.0),
+        );
+        skel.add_slot(SlotData::new("body", root));
+        skel.add_slot(SlotData::new("sword", arm));
+        skel.add_slot(SlotData::new("hit", arm));
+        skel.add_slot(SlotData::new("muzzle", arm));
+
+        skel.default_skin.insert(
+            "body",
+            Attachment::Region(RegionAttachment {
+                name: "body".into(),
+                region_name: "body".into(),
+                x: 10.0,
+                y: 4.0,
+                rotation: 20.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 20.0,
+                height: 20.0,
+                color: Color::WHITE,
+            }),
+        );
+        skel.default_skin.insert(
+            "sword",
+            Attachment::Mesh(MeshAttachment {
+                name: "sword".into(),
+                region_name: "body".into(),
+                width: 16.0,
+                height: 16.0,
+                vertices: vec![
+                    Vec2::new(0.0, -4.0),
+                    Vec2::new(16.0, -4.0),
+                    Vec2::new(16.0, 4.0),
+                    Vec2::new(0.0, 4.0),
+                ],
+                uvs: vec![
+                    Vec2::new(0.0, 1.0),
+                    Vec2::new(1.0, 1.0),
+                    Vec2::new(1.0, 0.0),
+                    Vec2::new(0.0, 0.0),
+                ],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                hull_len: 4,
+                weights: Vec::new(),
+                skinning: SkinningMode::Lbs,
+                blendshapes: Vec::new(),
+                color: Color::WHITE,
+            }),
+        );
+        skel.default_skin.insert(
+            "hit",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "hit".into(),
+                vertices: vec![
+                    Vec2::new(0.0, -5.0),
+                    Vec2::new(14.0, -5.0),
+                    Vec2::new(14.0, 5.0),
+                    Vec2::new(0.0, 5.0),
+                ],
+                weights: Vec::new(),
+            }),
+        );
+        skel.default_skin.insert(
+            "muzzle",
+            Attachment::Point(PointAttachment::new("muzzle", 18.0, 2.0, 12.0)),
+        );
+        let mut wd = WarpDeformer::new(
+            "cage",
+            3,
+            3,
+            Vec2::new(-10.0, -20.0),
+            Vec2::new(40.0, 20.0),
+            vec!["sword".into()],
+        );
+        wd.rest_offsets[2] = Vec2::new(3.0, 1.5);
+        skel.warp_deformers.push(wd);
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("swing", 1.0, true);
+        clip.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+                ScalarKeyframe::new(0.5, 45.0, Curve::Linear),
+                ScalarKeyframe::new(1.0, 0.0, Curve::Linear),
+            ],
+        );
+        clip.add_translate(
+            root,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::Linear),
+                Vec2Keyframe::new(0.5, 10.0, 5.0, Curve::Linear),
+                Vec2Keyframe::new(1.0, 0.0, 0.0, Curve::Linear),
+            ],
+        );
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let mirrored = mirror_rig_x(&rig);
+        let roundtrip = mirror_rig_x(&mirrored);
+
+        // 1. Exact involution across animated poses, hitboxes, and socket points at t=0.5
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, 0));
+        let (p_orig, _) = rig.bake_sequence(&st, 1.0, 5, 0, false);
+        let (p_mir, _) = mirrored.bake_sequence(&st, 1.0, 5, 0, false);
+        let (p_rt, _) = roundtrip.bake_sequence(&st, 1.0, 5, 0, false);
+
+        for f in 0..5 {
+            for bi in 0..rig.skeleton.bones.len() {
+                let o_o = p_orig[f].bones[bi].world_origin();
+                let o_m = p_mir[f].bones[bi].world_origin();
+                let o_r = p_rt[f].bones[bi].world_origin();
+                assert!(
+                    (o_m.x + o_o.x).abs() < 1e-4 && (o_m.y - o_o.y).abs() < 1e-4,
+                    "bone {bi} frame {f} origin mirror mismatch: orig={o_o:?} mir={o_m:?}"
+                );
+                assert!(
+                    o_r.distance(o_o) < 1e-4,
+                    "bone {bi} frame {f} double-mirror mismatch: orig={o_o:?} rt={o_r:?}"
+                );
+                let len = rig.skeleton.bones[bi].length;
+                let t_o = p_orig[f].bones[bi].world_tip(len);
+                let t_m = p_mir[f].bones[bi].world_tip(len);
+                assert!(
+                    (t_m.x + t_o.x).abs() < 1e-4 && (t_m.y - t_o.y).abs() < 1e-4,
+                    "bone {bi} frame {f} tip mirror mismatch: orig={t_o:?} mir={t_m:?}"
+                );
+            }
+
+            let pts_o = rig.skeleton.compute_world_points(&p_orig[f]);
+            let pts_m = mirrored.skeleton.compute_world_points(&p_mir[f]);
+            let pts_r = roundtrip.skeleton.compute_world_points(&p_rt[f]);
+            assert!((pts_m[0].position.x + pts_o[0].position.x).abs() < 1e-4);
+            assert!((pts_m[0].position.y - pts_o[0].position.y).abs() < 1e-4);
+            assert!(pts_r[0].position.distance(pts_o[0].position) < 1e-4);
+            assert!(shortest_angle_delta_deg(pts_r[0].rotation, pts_o[0].rotation).abs() < 1e-3);
+
+            let hb_o = rig.skeleton.compute_world_hitboxes(&p_orig[f]);
+            let hb_m = mirrored.skeleton.compute_world_hitboxes(&p_mir[f]);
+            let hb_r = roundtrip.skeleton.compute_world_hitboxes(&p_rt[f]);
+            for (vo, (vm, vr)) in hb_o[0]
+                .vertices
+                .iter()
+                .zip(hb_m[0].vertices.iter().zip(hb_r[0].vertices.iter()))
+            {
+                assert!((vm.x + vo.x).abs() < 1e-4 && (vm.y - vo.y).abs() < 1e-4);
+                assert!(vr.distance(*vo) < 1e-4);
+            }
+        }
+
+        // 2. Rendered pixel X centroid reflects accurately across canvas center (`cx0 + cx1 ≈ width`)
+        let mut tex = RgbaImage::new(24, 24);
+        tex.fill([220, 120, 60, 255]);
+        let atlas = pack_atlas(
+            "m.png",
+            &[LayerImage {
+                name: "body".into(),
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                visible: true,
+                image: tex,
+            }],
+            2,
+            false,
+            false,
+        )
+        .unwrap();
+        let cfg = RenderConfig {
+            width: 96,
+            height: 96,
+            ssaa: 1,
+            ..Default::default()
+        };
+        let img_o = render_frame(&rig.skeleton, &p_orig[2], &atlas, &cfg, None, None, None);
+        let img_m = render_frame(&mirrored.skeleton, &p_mir[2], &atlas, &cfg, None, None, None);
+        let centroid_x = |img: &RgbaImage| {
+            let mut sx = 0.0f64;
+            let mut sw = 0.0f64;
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let a = img.get_pixel(x, y)[3] as f64;
+                    if a > 0.0 {
+                        sx += (x as f64 + 0.5) * a;
+                        sw += a;
+                    }
+                }
+            }
+            sx / sw.max(1.0)
+        };
+        let cx0 = centroid_x(&img_o);
+        let cx1 = centroid_x(&img_m);
+        assert!(
+            ((cx0 + cx1) - 96.0).abs() < 1.5,
+            "mirrored centroid sum should be ~96.0: cx0={cx0:.2}, cx1={cx1:.2}"
+        );
     }
 }

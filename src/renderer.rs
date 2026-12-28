@@ -1537,6 +1537,137 @@ pub fn compose_contact_sheet(
     sheet
 }
 
+/// Composite a color-tinted translucent onion-skin ghost (`src`) onto `dst` (straight alpha over).
+fn blit_tinted_ghost(dst: &mut RgbaImage, src: &RgbaImage, tint_rgb: [f32; 3], opacity: f32) {
+    let w = dst.width.min(src.width) as usize;
+    let h = dst.height.min(src.height) as usize;
+    let op = opacity.clamp(0.0, 1.0);
+    if w == 0 || h == 0 || op <= 1e-4 {
+        return;
+    }
+    let dst_stride = dst.width as usize * 4;
+    let src_stride = src.width as usize * 4;
+    for y in 0..h {
+        let drow = &mut dst.data[y * dst_stride..y * dst_stride + w * 4];
+        let srow = &src.data[y * src_stride..y * src_stride + w * 4];
+        for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+            let sa_u8 = sp[3];
+            if sa_u8 == 0 {
+                continue;
+            }
+            let sa = (sa_u8 as f32 / 255.0) * op;
+            let lum = (0.299 * sp[0] as f32 + 0.587 * sp[1] as f32 + 0.114 * sp[2] as f32) / 255.0;
+            let shade = 0.35 + 0.65 * lum;
+            let sr = (tint_rgb[0] * shade).clamp(0.0, 1.0);
+            let sg = (tint_rgb[1] * shade).clamp(0.0, 1.0);
+            let sb = (tint_rgb[2] * shade).clamp(0.0, 1.0);
+
+            let da = dp[3] as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            if out_a <= 1e-6 {
+                continue;
+            }
+            let inv = 1.0 / out_a;
+            let dr = dp[0] as f32 / 255.0;
+            let dg = dp[1] as f32 / 255.0;
+            let db = dp[2] as f32 / 255.0;
+            dp[0] = (((sr * sa + dr * da * (1.0 - sa)) * inv) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            dp[1] = (((sg * sa + dg * da * (1.0 - sa)) * inv) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            dp[2] = (((sb * sa + db * da * (1.0 - sa)) * inv) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            dp[3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Composite an animator Onion-Skin frame at index `idx`:
+/// cyan-tinted previous frames (`idx - 1 .. idx - radius`) and magenta-tinted next frames
+/// (`idx + 1 .. idx + radius`) layered cleanly behind the crisp current frame.
+pub fn render_onion_skin_frame(
+    frames: &[RgbaImage],
+    idx: usize,
+    radius: usize,
+    looped: bool,
+) -> RgbaImage {
+    if frames.is_empty() {
+        return RgbaImage::new(1, 1);
+    }
+    let n = frames.len();
+    let cur_idx = idx.min(n - 1);
+    let cur = &frames[cur_idx];
+    let r = radius.min(3);
+    if r == 0 || n <= 1 {
+        return cur.clone();
+    }
+
+    let mut out = RgbaImage::new(cur.width, cur.height);
+    // Past ghosts (cyan), farthest first so closer frames read stronger
+    for step in (1..=r).rev() {
+        let prev_idx = if looped {
+            Some((cur_idx + n - (step % n)) % n)
+        } else if cur_idx >= step {
+            Some(cur_idx - step)
+        } else {
+            None
+        };
+        if let Some(pi) = prev_idx
+            && pi != cur_idx
+        {
+            let opacity = (0.42 / step as f32).clamp(0.10, 0.42);
+            blit_tinted_ghost(&mut out, &frames[pi], [0.12, 0.88, 1.0], opacity);
+        }
+    }
+    // Future ghosts (magenta), farthest first
+    for step in (1..=r).rev() {
+        let next_idx = if looped {
+            Some((cur_idx + step) % n)
+        } else if cur_idx + step < n {
+            Some(cur_idx + step)
+        } else {
+            None
+        };
+        if let Some(ni) = next_idx
+            && ni != cur_idx
+        {
+            let opacity = (0.38 / step as f32).clamp(0.10, 0.38);
+            blit_tinted_ghost(&mut out, &frames[ni], [1.0, 0.24, 0.78], opacity);
+        }
+    }
+    out.blit_over(cur, 0, 0);
+    out
+}
+
+/// Apply animator Onion-Skin ghosting (`radius` in `0..=3`) across an entire frame sequence.
+pub fn apply_onion_skin_sequence(
+    frames: &[RgbaImage],
+    radius: usize,
+    looped: bool,
+) -> Vec<RgbaImage> {
+    if radius == 0 || frames.len() <= 1 {
+        return frames.to_vec();
+    }
+    (0..frames.len())
+        .map(|i| render_onion_skin_frame(frames, i, radius, looped))
+        .collect()
+}
+
+/// Compose a studio Contact Sheet with optional Onion-Skin motion-arc ghosting (`onion_skin` in `0..=3`).
+pub fn export_contact_sheet_ex(
+    frames: &[RgbaImage],
+    cols: usize,
+    title: &str,
+    fps: f32,
+    onion_skin: usize,
+    looped: bool,
+) -> RgbaImage {
+    let r = onion_skin.min(3);
+    if r == 0 || frames.len() <= 1 {
+        return compose_contact_sheet(frames, cols, title, fps);
+    }
+    let ghosted = apply_onion_skin_sequence(frames, r, looped);
+    let label = format!("{title} [ONION {r}]");
+    compose_contact_sheet(&ghosted, cols, &label, fps)
+}
+
 /// Crisp tiny 5x7 uppercase/numeric bitmap text renderer (zero font dependencies!).
 pub fn draw_text_5x7(img: &mut RgbaImage, x0: u32, y0: u32, text: &str, scale: u32, col: [u8; 4]) {
     let s = scale.max(1);
@@ -1998,5 +2129,43 @@ mod tests {
         let mut d = [0.5, 0.3, 0.1, 1.0];
         blend_additive_simd(&mut d, [0.6, 0.5, 0.2, 0.5]);
         assert!((d[0] - 1.0).abs() < 1e-5 && (d[1] - 0.8).abs() < 1e-5 && (d[2] - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn onion_skin_composites_cyan_prev_and_magenta_next_ghosts_behind_current() {
+        // 3 frames: a white 8x8 square moving left -> center -> right
+        let make_frame = |x0: u32| {
+            let mut img = RgbaImage::new(48, 24);
+            for y in 8..16 {
+                for x in x0..(x0 + 8) {
+                    img.set_pixel(x, y, [245, 245, 245, 255]);
+                }
+            }
+            img
+        };
+        let frames = vec![make_frame(4), make_frame(20), make_frame(36)];
+        let mid = render_onion_skin_frame(&frames, 1, 1, false);
+
+        // Previous ghost at x=8 -> cyan-dominant (B & G >> R), translucent
+        let prev_px = mid.get_pixel(8, 12);
+        assert!(
+            prev_px[3] > 60 && prev_px[3] < 160 && prev_px[2] > prev_px[0] + 80 && prev_px[1] > prev_px[0] + 60,
+            "prev ghost must be translucent cyan, got {prev_px:?}"
+        );
+        // Current frame at x=24 -> crisp opaque white on top
+        let cur_px = mid.get_pixel(24, 12);
+        assert_eq!(cur_px, [245, 245, 245, 255]);
+        // Next ghost at x=40 -> magenta-dominant (R & B >> G), translucent
+        let next_px = mid.get_pixel(40, 12);
+        assert!(
+            next_px[3] > 60 && next_px[3] < 160 && next_px[0] > next_px[1] + 80 && next_px[2] > next_px[1] + 50,
+            "next ghost must be translucent magenta, got {next_px:?}"
+        );
+
+        // Contact sheet ex with onion_skin=2 preserves exact sheet dimensions
+        let seq = apply_onion_skin_sequence(&frames, 2, true);
+        assert_eq!(seq.len(), 3);
+        let sheet = export_contact_sheet_ex(&frames, 3, "ARC", 24.0, 2, true);
+        assert!(sheet.width > 140 && sheet.height > 60);
     }
 }
