@@ -35,6 +35,7 @@ use tendo::renderer::{
     DebugOverlayConfig, RenderConfig, apply_onion_skin_sequence, compose_contact_sheet,
     export_contact_sheet_ex, render_motion_blur_sequence_parallel, render_sequence_parallel,
 };
+use tendo::skinning::{CapsuleWeightConfig, auto_weight_rig_slot, parse_subdivide_spec};
 use tendo::spine_io::{
     export_spine_38_json, export_spine_bundle_versioned, export_spine_json_value,
 };
@@ -66,6 +67,7 @@ USAGE:
   tendo scale        <in.tendo|json|skel> --factor <0.5> [--atlas <in.atlas>] --out <out.json|skel>
   tendo bake-physics <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out.json|skel> [--json]
   tendo merge-clips  <base> --from <extra1> [--from <extra2>...] [--overwrite] [--keep <a,b>] [--drop <c>] --out <out.json|skel> [--json]
+  tendo auto-weight  <in.tendo|json|skel> --slot <slot> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] --out <out.json|skel> [--json]
   tendo rig-svg      <in.tendo|json|skel> [--clip <name>] [--time 0.0] --out <rig.svg>
   tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
   tendo hitboxes     <in.tendo|json|skel> [--clip <name>] [--fps 30] [--out hitboxes.json]
@@ -1209,6 +1211,47 @@ fn run_merge_clips(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_auto_weight(args: &[String]) -> Result<(), String> {
+    let input_path = args.first().ok_or(
+        "usage: tendo auto-weight <in> --slot <slot> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] --out <out> [--json]",
+    )?;
+    let slot_name = flag_value(args, "--slot").ok_or("missing --slot <slot_name>")?;
+    let bones_raw = flag_value(args, "--bones").ok_or("missing --bones <b1,b2,...>")?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let subdivide = flag_value(args, "--subdivide")
+        .map(parse_subdivide_spec)
+        .transpose()?;
+    let falloff = flag_f32(args, "--falloff", 2.5);
+    let max_influences = flag_usize(args, "--max-influences", 4);
+    let as_json = has_flag(args, "--json");
+    let v38 = parse_spine_v38(args)?;
+
+    let bone_names: Vec<&str> = bones_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let report = auto_weight_rig_slot(
+        &mut rig,
+        slot_name,
+        &bone_names,
+        &CapsuleWeightConfig {
+            falloff,
+            epsilon: 1.0,
+            max_influences,
+            subdivide,
+        },
+    )?;
+    let sz = write_rig_output_ver(&rig, out_path, v38)?;
+    if as_json {
+        println!("{}", report.to_json().to_json_string(true));
+    } else {
+        println!("auto-weight -> {out_path} ({}, {sz} B)", report.format_human());
+    }
+    Ok(())
+}
+
 fn run_rig_svg(args: &[String]) -> Result<(), String> {
     let input_path = args
         .first()
@@ -1791,6 +1834,7 @@ fn main() -> ExitCode {
         "scale" => run_scale(&args[1..]),
         "bake-physics" => run_bake_physics(&args[1..]),
         "merge-clips" => run_merge_clips(&args[1..]),
+        "auto-weight" => run_auto_weight(&args[1..]),
         "rig-svg" => run_rig_svg(&args[1..]),
         "events" => run_events(&args[1..]),
         "hitboxes" => run_hitboxes(&args[1..]),

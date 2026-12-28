@@ -4,9 +4,12 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::math::{DualQuat2D, Vec2, point_segment_distance};
+use crate::animation::RigAsset;
+use crate::json::JsonValue;
+use crate::math::{Affine2D, DualQuat2D, Vec2, orient2d, point_segment_distance};
 use crate::skeleton::{
-    BoneWeight, ClippingAttachment, MeshAttachment, SkeletonData, SkeletonPose, SkinningMode,
+    Attachment, BoneWeight, ClippingAttachment, MeshAttachment, RegionAttachment, SkeletonData,
+    SkeletonPose, SkinningMode,
 };
 
 /// Configuration for automatic geodesic + heat-diffusion bone weight binding.
@@ -617,6 +620,499 @@ pub fn deform_mesh_vertices(
     out
 }
 
+/// Configuration for smooth bone-segment capsule inverse-distance auto-skinning
+/// (`w_i ∝ (d_i + epsilon)^(-falloff)`).
+#[derive(Debug, Clone)]
+pub struct CapsuleWeightConfig {
+    /// Inverse-distance falloff exponent `p` (default `2.5`).
+    pub falloff: f32,
+    /// Distance regularization constant in pixels preventing zero-division (default `1.0`).
+    pub epsilon: f32,
+    /// Maximum bone influences retained per vertex (default `4`).
+    pub max_influences: usize,
+    /// Optional grid subdivision `(cols, rows)` applied when converting a `Region` or quad mesh.
+    pub subdivide: Option<(usize, usize)>,
+}
+
+impl Default for CapsuleWeightConfig {
+    fn default() -> Self {
+        Self {
+            falloff: 2.5,
+            epsilon: 1.0,
+            max_influences: 4,
+            subdivide: None,
+        }
+    }
+}
+
+/// Summary telemetry returned by [`auto_weight_mesh`] and [`auto_weight_rig_slot`].
+#[derive(Debug, Clone)]
+pub struct AutoWeightReport {
+    pub slot: String,
+    pub attachment: String,
+    pub converted_from_region: bool,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub hull_len: usize,
+    pub bone_count: usize,
+    pub max_influences: usize,
+    pub avg_influences: f32,
+}
+
+impl AutoWeightReport {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("slot", JsonValue::String(self.slot.clone())),
+            ("attachment", JsonValue::String(self.attachment.clone())),
+            (
+                "convertedFromRegion",
+                JsonValue::Bool(self.converted_from_region),
+            ),
+            ("vertices", JsonValue::int(self.vertex_count as i64)),
+            ("triangles", JsonValue::int(self.triangle_count as i64)),
+            ("hullLen", JsonValue::int(self.hull_len as i64)),
+            ("bones", JsonValue::int(self.bone_count as i64)),
+            ("maxInfluences", JsonValue::int(self.max_influences as i64)),
+            ("avgInfluences", JsonValue::num(self.avg_influences)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "slot={} verts={} tris={} hull={} bones={} avg_inf={:.2}",
+            self.slot,
+            self.vertex_count,
+            self.triangle_count,
+            self.hull_len,
+            self.bone_count,
+            self.avg_influences
+        )
+    }
+}
+
+/// Parse a grid subdivision spec such as `"4x8"`, `"4X8"`, or `"4,8"` into `(cols, rows)`.
+pub fn parse_subdivide_spec(spec: &str) -> Result<(usize, usize), String> {
+    let trimmed = spec.trim();
+    let (a, b) = trimmed
+        .split_once(['x', 'X', ','])
+        .ok_or_else(|| format!("invalid subdivide spec '{spec}' (expected COLSxROWS, e.g. 4x8)"))?;
+    let cols: usize = a
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid subdivide cols in '{spec}'"))?;
+    let rows: usize = b
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid subdivide rows in '{spec}'"))?;
+    if cols == 0 || rows == 0 || cols > 128 || rows > 128 {
+        return Err(format!(
+            "subdivide dimensions must be within 1..=128 (got {cols}x{rows})"
+        ));
+    }
+    Ok((cols, rows))
+}
+
+/// Build perimeter-first regular grid `(vertices, uvs, triangles, hull_len)` from a corner sampler
+/// `sample(u, v) -> (pos, uv)` where `u, v in [0, 1]`. Guarantees all triangles are strictly CCW
+/// (`orient2d > 0`) and the first `hull_len = 2 * (cols + rows)` vertices trace the outer boundary.
+fn build_subdivided_grid<F>(
+    cols: usize,
+    rows: usize,
+    mut sample: F,
+) -> (Vec<Vec2>, Vec<Vec2>, Vec<[u32; 3]>, usize)
+where
+    F: FnMut(f32, f32) -> (Vec2, Vec2),
+{
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let total = (cols + 1) * (rows + 1);
+    let hull_len = 2 * (cols + rows);
+    let mut vertices = Vec::with_capacity(total);
+    let mut uvs = Vec::with_capacity(total);
+    let mut grid_idx = vec![0u32; total];
+    let stride = cols + 1;
+
+    let mut push_cell = |c: usize, r: usize| {
+        let idx = vertices.len() as u32;
+        let u = c as f32 / cols as f32;
+        let v = r as f32 / rows as f32;
+        let (pt, uv) = sample(u, v);
+        vertices.push(pt);
+        uvs.push(Vec2::new(uv.x.clamp(0.0, 1.0), uv.y.clamp(0.0, 1.0)));
+        if let Some(slot) = grid_idx.get_mut(r * stride + c) {
+            *slot = idx;
+        }
+    };
+
+    // Perimeter first (top -> right -> bottom -> left) to match Spine 4.2 hull layout
+    for c in 0..=cols {
+        push_cell(c, 0);
+    }
+    for r in 1..=rows {
+        push_cell(cols, r);
+    }
+    for c in (0..cols).rev() {
+        push_cell(c, rows);
+    }
+    for r in (1..rows).rev() {
+        push_cell(0, r);
+    }
+    // Interior vertices
+    for r in 1..rows {
+        for c in 1..cols {
+            push_cell(c, r);
+        }
+    }
+
+    // Check first cell winding to ensure strictly positive CCW orientation
+    let flip = match (
+        grid_idx.first().and_then(|&i| vertices.get(i as usize)),
+        grid_idx.get(stride).and_then(|&i| vertices.get(i as usize)),
+        grid_idx.get(stride + 1).and_then(|&i| vertices.get(i as usize)),
+    ) {
+        (Some(&tl), Some(&bl), Some(&br)) => orient2d(tl, bl, br) < 0.0,
+        _ => false,
+    };
+
+    let mut triangles = Vec::with_capacity(cols * rows * 2);
+    for r in 0..rows {
+        for c in 0..cols {
+            let tl = grid_idx.get(r * stride + c).copied().unwrap_or(0);
+            let tr = grid_idx.get(r * stride + c + 1).copied().unwrap_or(0);
+            let bl = grid_idx.get((r + 1) * stride + c).copied().unwrap_or(0);
+            let br = grid_idx.get((r + 1) * stride + c + 1).copied().unwrap_or(0);
+            if flip {
+                triangles.push([tl, br, bl]);
+                triangles.push([tl, tr, br]);
+            } else {
+                triangles.push([tl, bl, br]);
+                triangles.push([tl, br, tr]);
+            }
+        }
+    }
+
+    (vertices, uvs, triangles, hull_len)
+}
+
+/// Subdivide a static [`RegionAttachment`] into a regular `cols × rows` triangulated deformable
+/// [`MeshAttachment`] in slot-bone local space with exact `[0, 1]` UV mapping, perimeter-first
+/// `hull_len = 2 * (cols + rows)`, and strictly CCW triangle winding.
+pub fn subdivide_region_to_mesh(
+    region: &RegionAttachment,
+    cols: usize,
+    rows: usize,
+) -> MeshAttachment {
+    let local = Affine2D::from_trs_shear(
+        region.x,
+        region.y,
+        region.rotation,
+        region.scale_x,
+        region.scale_y,
+        0.0,
+        0.0,
+    );
+    let hw = region.width * 0.5;
+    let hh = region.height * 0.5;
+    let (vertices, uvs, triangles, hull_len) = build_subdivided_grid(cols, rows, |u, v| {
+        let p = local.transform_point(Vec2::new(-hw + u * region.width, hh - v * region.height));
+        (p, Vec2::new(u, v))
+    });
+    MeshAttachment {
+        name: region.name.clone(),
+        region_name: region.region_name.clone(),
+        width: region.width,
+        height: region.height,
+        vertices,
+        uvs,
+        triangles,
+        hull_len,
+        weights: Vec::new(),
+        skinning: SkinningMode::Dqs,
+        blendshapes: Vec::new(),
+        color: region.color,
+    }
+}
+
+/// Subdivide a 4-vertex quad [`MeshAttachment`] via bilinear interpolation of its 4 UV corners
+/// `(TL, TR, BR, BL)` into a regular `cols × rows` triangulated mesh.
+pub fn subdivide_quad_mesh(mesh: &MeshAttachment, cols: usize, rows: usize) -> MeshAttachment {
+    if mesh.vertices.len() != 4 || mesh.uvs.len() != 4 {
+        return mesh.clone();
+    }
+    let targets = [
+        Vec2::new(0.0, 0.0), // TL
+        Vec2::new(1.0, 0.0), // TR
+        Vec2::new(1.0, 1.0), // BR
+        Vec2::new(0.0, 1.0), // BL
+    ];
+    let mut corners_p = [Vec2::ZERO; 4];
+    let mut corners_uv = [Vec2::ZERO; 4];
+    for ((target_uv, cp), cuv) in targets
+        .iter()
+        .zip(corners_p.iter_mut())
+        .zip(corners_uv.iter_mut())
+    {
+        let mut best_d = f32::INFINITY;
+        for (&pt, &uv) in mesh.vertices.iter().zip(mesh.uvs.iter()) {
+            let d = uv.distance_sq(*target_uv);
+            if d < best_d {
+                best_d = d;
+                *cp = pt;
+                *cuv = uv;
+            }
+        }
+    }
+    let [p_tl, p_tr, p_br, p_bl] = corners_p;
+    let [uv_tl, uv_tr, uv_br, uv_bl] = corners_uv;
+
+    let (vertices, uvs, triangles, hull_len) = build_subdivided_grid(cols, rows, |u, v| {
+        let top_p = p_tl.lerp(p_tr, u);
+        let bot_p = p_bl.lerp(p_br, u);
+        let top_uv = uv_tl.lerp(uv_tr, u);
+        let bot_uv = uv_bl.lerp(uv_br, u);
+        (top_p.lerp(bot_p, v), top_uv.lerp(bot_uv, v))
+    });
+
+    MeshAttachment {
+        name: mesh.name.clone(),
+        region_name: mesh.region_name.clone(),
+        width: mesh.width,
+        height: mesh.height,
+        vertices,
+        uvs,
+        triangles,
+        hull_len,
+        weights: Vec::new(),
+        skinning: mesh.skinning,
+        blendshapes: Vec::new(),
+        color: mesh.color,
+    }
+}
+
+/// Automatically compute smooth world-space bone-segment capsule weights
+/// (`w_i ∝ (d_i + eps)^(-falloff)`, top-K truncated and strictly normalized to `sum(w) == 1.0`)
+/// and write Spine 4.2 `BoneWeight` local bind coordinates onto `mesh`.
+///
+/// If `mesh` is currently unweighted (`!mesh.is_weighted()`), its vertices are first transformed
+/// from `slot_bone` local space into bind world space via `skel.bind_world[slot_bone]`.
+pub fn auto_weight_mesh(
+    skel: &SkeletonData,
+    slot_bone: usize,
+    mesh: &mut MeshAttachment,
+    bone_indices: &[usize],
+    cfg: &CapsuleWeightConfig,
+) -> Result<AutoWeightReport, String> {
+    auto_weight_mesh_inner(skel, slot_bone, mesh, bone_indices, cfg, mesh.is_weighted())
+}
+
+fn auto_weight_mesh_inner(
+    skel: &SkeletonData,
+    slot_bone: usize,
+    mesh: &mut MeshAttachment,
+    bone_indices: &[usize],
+    cfg: &CapsuleWeightConfig,
+    vertices_in_world: bool,
+) -> Result<AutoWeightReport, String> {
+    if bone_indices.is_empty() {
+        return Err("auto_weight_mesh requires at least one candidate bone".into());
+    }
+    if mesh.vertices.is_empty() {
+        return Err(format!("mesh '{}' has 0 vertices", mesh.name));
+    }
+    for &bi in bone_indices {
+        if bi >= skel.bones.len() {
+            return Err(format!("bone index {bi} out of bounds"));
+        }
+    }
+
+    if !vertices_in_world {
+        let slot_world = skel
+            .bind_world
+            .get(slot_bone)
+            .copied()
+            .unwrap_or(Affine2D::IDENTITY);
+        for v in &mut mesh.vertices {
+            *v = slot_world.transform_point(*v);
+        }
+    }
+
+    let segments: Vec<(usize, Vec2, Vec2)> = bone_indices
+        .iter()
+        .filter_map(|&bi| {
+            let bw = *skel.bind_world.get(bi)?;
+            let bdata = skel.bones.get(bi)?;
+            let start = bw.translation();
+            let end = if bdata.length > 1e-3 {
+                bw.transform_point(Vec2::new(bdata.length, 0.0))
+            } else {
+                start
+            };
+            Some((bi, start, end))
+        })
+        .collect();
+
+    let falloff = cfg.falloff.max(0.1);
+    let eps = cfg.epsilon.max(1e-3);
+    let max_k = cfg.max_influences.clamp(1, 16);
+
+    mesh.weights.clear();
+    mesh.weights.reserve(mesh.vertices.len());
+    let mut total_infs = 0usize;
+    let mut max_seen_infs = 0usize;
+    let mut pairs: Vec<(usize, f32)> = Vec::with_capacity(segments.len());
+
+    for &p in &mesh.vertices {
+        pairs.clear();
+        for &(bi, a, b) in &segments {
+            let d = point_segment_distance(p, a, b);
+            let raw = 1.0 / (d + eps).powf(falloff);
+            pairs.push((bi, raw));
+        }
+        crate::math::compact_sort_stable_by(&mut pairs, |a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(max_k);
+        let peak = pairs.first().map(|x| x.1).unwrap_or(0.0);
+        if peak > 0.0 && pairs.len() > 1 {
+            let cutoff = peak * 1e-5;
+            pairs.retain(|&(_, w)| w >= cutoff);
+            if pairs.is_empty()
+                && let Some(&first_bi) = bone_indices.first()
+            {
+                pairs.push((first_bi, 1.0));
+            }
+        }
+        let sum: f32 = pairs.iter().map(|&(_, w)| w).sum();
+        let inv_sum = if sum > 1e-12 { 1.0 / sum } else { 1.0 };
+
+        let mut infs = Vec::with_capacity(pairs.len());
+        for &(bi, w) in &pairs {
+            let inv_bw = skel
+                .inv_bind_world
+                .get(bi)
+                .copied()
+                .unwrap_or(Affine2D::IDENTITY);
+            infs.push(BoneWeight {
+                bone_index: bi,
+                bind_local: inv_bw.transform_point(p),
+                weight: w * inv_sum,
+            });
+        }
+        total_infs += infs.len();
+        max_seen_infs = max_seen_infs.max(infs.len());
+        mesh.weights.push(infs);
+    }
+
+    Ok(AutoWeightReport {
+        slot: String::new(),
+        attachment: mesh.name.clone(),
+        converted_from_region: false,
+        vertex_count: mesh.vertices.len(),
+        triangle_count: mesh.triangles.len(),
+        hull_len: mesh.hull_len,
+        bone_count: segments.len(),
+        max_influences: max_seen_infs,
+        avg_influences: total_infs as f32 / mesh.vertices.len().max(1) as f32,
+    })
+}
+
+/// One-shot production pipeline on a [`RigAsset`] slot: if the slot holds a static [`RegionAttachment`],
+/// automatically subdivides it into a `cols × rows` (default `4 × 8`) triangulated mesh; if it holds a
+/// 4-corner quad mesh and `cfg.subdivide` is specified, subdivides it as well; then computes smooth
+/// capsule bone weights across `bone_names` and writes Spine 4.2 weighted vertices back into `rig`.
+pub fn auto_weight_rig_slot(
+    rig: &mut RigAsset,
+    slot_name: &str,
+    bone_names: &[&str],
+    cfg: &CapsuleWeightConfig,
+) -> Result<AutoWeightReport, String> {
+    rig.skeleton.compute_bind_poses();
+    let slot_data = rig
+        .skeleton
+        .slots
+        .iter()
+        .find(|s| s.name == slot_name)
+        .ok_or_else(|| format!("slot '{slot_name}' not found in skeleton"))?;
+    let slot_bone = slot_data.bone_index;
+    let slot_default_att = slot_data.attachment.clone();
+
+    let mut bone_indices = Vec::new();
+    for &bname in bone_names {
+        let trimmed = bname.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bi = rig
+            .skeleton
+            .find_bone(trimmed)
+            .ok_or_else(|| format!("bone '{trimmed}' not found in skeleton"))?;
+        if !bone_indices.contains(&bi) {
+            bone_indices.push(bi);
+        }
+    }
+    if bone_indices.is_empty() {
+        return Err("auto_weight requires at least one valid bone name".into());
+    }
+
+    let att_key = slot_default_att
+        .filter(|an| rig.skeleton.default_skin.get(slot_name, an).is_some())
+        .or_else(|| {
+            rig.skeleton
+                .default_skin
+                .attachments
+                .keys()
+                .find(|(sn, _)| sn == slot_name)
+                .map(|(_, an)| an.clone())
+        })
+        .ok_or_else(|| format!("slot '{slot_name}' has no attachment in default skin"))?;
+
+    let existing = rig
+        .skeleton
+        .default_skin
+        .get(slot_name, &att_key)
+        .cloned()
+        .ok_or_else(|| format!("attachment '{slot_name}/{att_key}' not found"))?;
+
+    let (mut mesh, converted_from_region, verts_in_world) = match existing {
+        Attachment::Region(r) => {
+            let (cols, rows) = cfg.subdivide.unwrap_or((4, 8));
+            (subdivide_region_to_mesh(&r, cols, rows), true, false)
+        }
+        Attachment::Mesh(m) => {
+            let was_weighted = m.is_weighted();
+            let sub = if let Some((cols, rows)) = cfg.subdivide
+                && m.vertices.len() == 4
+            {
+                subdivide_quad_mesh(&m, cols, rows)
+            } else {
+                m
+            };
+            (sub, false, was_weighted)
+        }
+        _ => {
+            return Err(format!(
+                "slot '{slot_name}' attachment '{att_key}' is neither Region nor Mesh"
+            ));
+        }
+    };
+
+    let mut report = auto_weight_mesh_inner(
+        &rig.skeleton,
+        slot_bone,
+        &mut mesh,
+        &bone_indices,
+        cfg,
+        verts_in_world,
+    )?;
+    report.slot = slot_name.to_string();
+    report.attachment = att_key.clone();
+    report.converted_from_region = converted_from_region;
+
+    rig.skeleton
+        .default_skin
+        .attachments
+        .insert((slot_name.to_string(), att_key), Attachment::Mesh(mesh));
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,5 +1250,240 @@ mod tests {
             delta0.distance(Vec2::new(-4.0, 0.0)) < 1e-2,
             "delta0={delta0:?}"
         );
+    }
+
+    #[test]
+    fn subdivide_region_to_mesh_generates_ccw_triangles_exact_uvs_and_hull_perimeter() {
+        let reg = RegionAttachment {
+            name: "cape".into(),
+            region_name: "cape_tex".into(),
+            x: 10.0,
+            y: -40.0,
+            rotation: 15.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 40.0,
+            height: 80.0,
+            color: crate::math::Color::WHITE,
+        };
+        let mesh = subdivide_region_to_mesh(&reg, 4, 8);
+        assert_eq!(mesh.vertices.len(), 5 * 9);
+        assert_eq!(mesh.uvs.len(), 45);
+        assert_eq!(mesh.triangles.len(), 4 * 8 * 2);
+        assert_eq!(mesh.hull_len, 2 * (4 + 8));
+
+        for &uv in &mesh.uvs {
+            assert!(
+                (0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y),
+                "UV out of [0,1]: {uv:?}"
+            );
+        }
+        for &[i0, i1, i2] in &mesh.triangles {
+            let area2 = orient2d(
+                mesh.vertices[i0 as usize],
+                mesh.vertices[i1 as usize],
+                mesh.vertices[i2 as usize],
+            );
+            assert!(area2 > 1e-3, "triangle must be strictly CCW, got {area2}");
+        }
+        // Check exact 4 corners match RegionAttachment local box corners
+        let local = Affine2D::from_trs_shear(reg.x, reg.y, reg.rotation, 1.0, 1.0, 0.0, 0.0);
+        let expected_tl = local.transform_point(Vec2::new(-20.0, 40.0));
+        let expected_tr = local.transform_point(Vec2::new(20.0, 40.0));
+        let expected_br = local.transform_point(Vec2::new(20.0, -40.0));
+        let expected_bl = local.transform_point(Vec2::new(-20.0, -40.0));
+        assert!(mesh.vertices[0].distance(expected_tl) < 1e-4);
+        assert!(mesh.vertices[4].distance(expected_tr) < 1e-4);
+        assert!(mesh.vertices[12].distance(expected_br) < 1e-4);
+        assert!(mesh.vertices[16].distance(expected_bl) < 1e-4);
+    }
+
+    #[test]
+    fn auto_weight_mesh_capsule_weights_sum_to_one_focus_on_nearest_bone_and_bend_smoothly() {
+        use crate::constraints::ConstraintRig;
+        use crate::skeleton::{BoneData, SlotData};
+        use crate::spine_io::{export_spine_json_value, import_spine_json};
+        use crate::spine_skel::{export_spine_skel, import_spine_skel};
+
+        let mut skel = SkeletonData::new("ribbon_rig");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let b1 = skel.add_bone(BoneData::new("seg1", Some(root)).with_length(50.0));
+        let b2 = skel.add_bone(
+            BoneData::new("seg2", Some(b1))
+                .with_pos(50.0, 0.0)
+                .with_length(50.0),
+        );
+        skel.compute_bind_poses();
+
+        let slot = SlotData::new("ribbon", b1);
+        skel.add_slot(slot);
+        skel.default_skin.insert(
+            "ribbon",
+            Attachment::Region(RegionAttachment {
+                name: "ribbon".into(),
+                region_name: "ribbon_tex".into(),
+                x: 50.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 100.0,
+                height: 20.0,
+                color: crate::math::Color::WHITE,
+            }),
+        );
+
+        let mut rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let cfg = CapsuleWeightConfig {
+            falloff: 2.5,
+            epsilon: 1.0,
+            max_influences: 4,
+            subdivide: Some((8, 4)),
+        };
+        let rep = auto_weight_rig_slot(&mut rig, "ribbon", &["seg1", "seg2"], &cfg)
+            .expect("auto_weight_rig_slot");
+        assert!(rep.converted_from_region);
+        assert_eq!(rep.vertex_count, 9 * 5);
+        assert_eq!(rep.triangle_count, 8 * 4 * 2);
+        assert_eq!(rep.hull_len, 2 * (8 + 4));
+        assert!(rep.max_influences <= 4);
+
+        let Attachment::Mesh(mesh) = rig.skeleton.default_skin.get("ribbon", "ribbon").unwrap()
+        else {
+            panic!("expected Mesh after auto_weight");
+        };
+        let mesh = mesh.clone();
+
+        // 1. Every vertex has |sum(w) - 1.0| < 1e-5 and <= max_influences
+        for (vi, infs) in mesh.weights.iter().enumerate() {
+            assert!(!infs.is_empty() && infs.len() <= 4);
+            let sum: f32 = infs.iter().map(|bw| bw.weight).sum();
+            assert!((sum - 1.0).abs() < 1e-5, "vert {vi} weight sum={sum}");
+            // Vertices along seg1 interior (x <= 25) must give > 85% weight to seg1
+            let p = mesh.vertices[vi];
+            if p.x <= 25.0 {
+                let w1: f32 = infs
+                    .iter()
+                    .filter(|bw| bw.bone_index == b1)
+                    .map(|bw| bw.weight)
+                    .sum();
+                assert!(w1 > 0.85, "vertex {p:?} near seg1 had only w1={w1}");
+            }
+        }
+
+        // 2. Bind pose renders with zero shift (< 1e-4)
+        let mut bind_pose = SkeletonPose::from_data(&rig.skeleton);
+        bind_pose.update_world_transforms(&rig.skeleton);
+        let def_bind = deform_mesh_vertices(&rig.skeleton, &bind_pose, "ribbon", b1, &mesh);
+        for (a, b) in mesh.vertices.iter().zip(def_bind.iter()) {
+            assert!(a.distance(*b) < 1e-4, "bind shift: {a:?} vs {b:?}");
+        }
+
+        // 3. Bending child bone seg2 by +60 deg smoothly lifts the right tip (+Y) while base stays anchored
+        let mut bent = SkeletonPose::from_data(&rig.skeleton);
+        bent.bones[b2].rotation = 60.0;
+        bent.update_world_transforms(&rig.skeleton);
+        let def_bent = deform_mesh_vertices(&rig.skeleton, &bent, "ribbon", b1, &mesh);
+        let base_idx = mesh
+            .vertices
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+            .map(|(i, _)| i)
+            .unwrap();
+        let tip_idx = mesh
+            .vertices
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!(def_bent[base_idx].distance(mesh.vertices[base_idx]) < 2.0);
+        assert!(
+            def_bent[tip_idx].y > 30.0,
+            "tip should bend upward smoothly, got {:?}",
+            def_bent[tip_idx]
+        );
+
+        // 4. Lossless Spine 4.2 JSON & binary .skel roundtrip!
+        let jstr = export_spine_json_value(&rig).to_json_string(false);
+        let rt_json = import_spine_json(&jstr, "rt_j").expect("import json");
+        let skel_bytes = export_spine_skel(&rig);
+        let rt_skel = import_spine_skel(&skel_bytes, "rt_s").expect("import skel");
+        for rt in [&rt_json, &rt_skel] {
+            let Some(Attachment::Mesh(rm)) = rt.skeleton.default_skin.get("ribbon", "ribbon") else {
+                panic!("roundtrip missing weighted mesh");
+            };
+            assert_eq!(rm.vertices.len(), mesh.vertices.len());
+            assert_eq!(rm.triangles.len(), mesh.triangles.len());
+            assert_eq!(rm.weights.len(), mesh.weights.len());
+            let mut rp = SkeletonPose::from_data(&rt.skeleton);
+            rp.bones[b2].rotation = 60.0;
+            rp.update_world_transforms(&rt.skeleton);
+            let rdef = deform_mesh_vertices(&rt.skeleton, &rp, "ribbon", b1, rm);
+            for (u, v) in def_bent.iter().zip(rdef.iter()) {
+                assert!(u.distance(*v) < 1e-2, "roundtrip mismatch: {u:?} vs {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_weight_rig_slot_subdivides_quad_mesh_and_validates_errors() {
+        use crate::constraints::ConstraintRig;
+        use crate::skeleton::{BoneData, SlotData};
+
+        let mut skel = SkeletonData::new("quad_rig");
+        let root = skel.add_bone(BoneData::new("root", None).with_length(40.0));
+        let tip = skel.add_bone(BoneData::new("tip", Some(root)).with_pos(40.0, 0.0).with_length(40.0));
+        skel.compute_bind_poses();
+        skel.add_slot(SlotData::new("scarf", root));
+        let quad = subdivide_region_to_mesh(
+            &RegionAttachment {
+                name: "scarf".into(),
+                region_name: "scarf_tex".into(),
+                x: 40.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 80.0,
+                height: 16.0,
+                color: crate::math::Color::WHITE,
+            },
+            1,
+            1,
+        );
+        assert_eq!(quad.vertices.len(), 4);
+        skel.default_skin.insert("scarf", Attachment::Mesh(quad));
+
+        let mut rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let rep = auto_weight_rig_slot(
+            &mut rig,
+            "scarf",
+            &["root", "tip"],
+            &CapsuleWeightConfig {
+                subdivide: Some((4, 2)),
+                ..Default::default()
+            },
+        )
+        .expect("subdivide quad + auto weight");
+        assert!(!rep.converted_from_region);
+        assert_eq!(rep.vertex_count, 5 * 3);
+        assert_eq!(rep.triangle_count, 4 * 2 * 2);
+
+        // Missing slot/bone returns clean Err (zero panic)
+        assert!(auto_weight_rig_slot(&mut rig, "missing", &["root"], &CapsuleWeightConfig::default()).is_err());
+        assert!(auto_weight_rig_slot(&mut rig, "scarf", &["ghost_bone"], &CapsuleWeightConfig::default()).is_err());
+        let _ = tip;
     }
 }

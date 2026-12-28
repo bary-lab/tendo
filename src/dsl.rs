@@ -28,7 +28,8 @@ use crate::skeleton::{
     InheritMode, MeshAttachment, PointAttachment, SkeletonData, SkinningMode, SlotData,
 };
 use crate::skinning::{
-    AutoBindConfig, auto_bind_weights, bind_clipping_to_bone, bind_rigid_to_bone,
+    AutoBindConfig, CapsuleWeightConfig, auto_bind_weights, auto_weight_rig_slot,
+    bind_clipping_to_bone, bind_rigid_to_bone, parse_subdivide_spec,
 };
 
 #[derive(Debug, Clone)]
@@ -53,7 +54,17 @@ pub struct DslRigSpec {
     pub physics: Vec<DslPhysics>,
     pub warp_deformers: Vec<DslWarpDeformer>,
     pub param_grids: Vec<DslParamGrid>,
+    pub auto_weights: Vec<DslAutoWeight>,
     pub anims: Vec<DslAnim>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DslAutoWeight {
+    pub slot: String,
+    pub bones: Vec<String>,
+    pub subdivide: Option<(usize, usize)>,
+    pub falloff: f32,
+    pub max_influences: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +313,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         physics: Vec::new(),
         warp_deformers: Vec::new(),
         param_grids: Vec::new(),
+        auto_weights: Vec::new(),
         anims: Vec::new(),
     };
 
@@ -828,6 +840,49 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     bone,
                     bind_bones,
                     vertices: pts,
+                });
+            }
+            "auto_weight" => {
+                if tokens.len() < 3 {
+                    return Err(line_err(
+                        line_no,
+                        "expected `auto_weight <slot> bones=b1,b2 [subdivide=4x8] [falloff=2.5] [max_influences=4]`",
+                    ));
+                }
+                let slot = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let raw_bones = kv
+                    .get("bones")
+                    .ok_or_else(|| line_err(line_no, "auto_weight missing bones=..."))?;
+                let bones: Vec<String> = raw_bones
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if bones.is_empty() {
+                    return Err(line_err(line_no, "auto_weight requires >= 1 bone"));
+                }
+                let subdivide = kv
+                    .get("subdivide")
+                    .map(|s| parse_subdivide_spec(s).map_err(|e| line_err_arg(line_no, &e, s)))
+                    .transpose()?;
+                let falloff = kv
+                    .get("falloff")
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(2.5);
+                let max_influences = kv
+                    .get("max_influences")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(4);
+                spec.auto_weights.push(DslAutoWeight {
+                    slot,
+                    bones,
+                    subdivide,
+                    falloff,
+                    max_influences,
                 });
             }
             "point" => {
@@ -2054,15 +2109,28 @@ pub fn compile_dsl(
         animations.push(clip);
     }
 
-    Ok((
-        RigAsset {
-            skeleton: skel,
-            constraints,
-            physics_chains,
-            animations,
-        },
-        atlas,
-    ))
+    let mut rig = RigAsset {
+        skeleton: skel,
+        constraints,
+        physics_chains,
+        animations,
+    };
+    for aw in &spec.auto_weights {
+        let bone_refs: Vec<&str> = aw.bones.iter().map(String::as_str).collect();
+        auto_weight_rig_slot(
+            &mut rig,
+            &aw.slot,
+            &bone_refs,
+            &CapsuleWeightConfig {
+                falloff: aw.falloff,
+                epsilon: 1.0,
+                max_influences: aw.max_influences,
+                subdivide: aw.subdivide,
+            },
+        )?;
+    }
+
+    Ok((rig, atlas))
 }
 
 fn ensure_physics_constraint(
@@ -2518,5 +2586,42 @@ param_grid ParamAngleX(-30..30) {
         // arm at (10,5) rotated 90° -> local (20,0) becomes world (10, 25), rot = 90 + 15 = 105°
         assert!(pts[0].position.distance(Vec2::new(10.0, 25.0)) < 1e-3);
         assert!((pts[0].rotation - 105.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn dsl_auto_weight_directive_skins_slot_with_capsule_weights() {
+        let mut banner = RgbaImage::new(64, 16);
+        for y in 2..14 {
+            for x in 2..62 {
+                banner.set_pixel(x, y, [80, 180, 255, 255]);
+            }
+        }
+        let layers = vec![LayerImage {
+            name: "banner".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: banner,
+        }];
+        let dsl = r#"
+            rig pennant size=128x64 fps=60
+            bone root at 0,0 len=10
+            bone seg1 parent=root at -30,0 len=30
+            bone seg2 parent=seg1 at 30,0 len=30
+            slot banner bone=seg1 layer=banner at=0,0 spacing=16
+            auto_weight banner bones=[seg1,seg2] falloff=2.5 max_influences=4
+        "#;
+        let spec = parse_dsl(dsl).expect("parse auto_weight DSL");
+        let (rig, _atlas) = compile_dsl(&spec, &layers).expect("compile auto_weight DSL");
+        let Some(Attachment::Mesh(m)) = rig.skeleton.default_skin.get("banner", "banner") else {
+            panic!("expected weighted mesh on banner slot");
+        };
+        assert!(m.is_weighted());
+        for infs in &m.weights {
+            assert!(!infs.is_empty() && infs.len() <= 4);
+            let sum: f32 = infs.iter().map(|b| b.weight).sum();
+            assert!((sum - 1.0).abs() < 1e-5, "weight sum={sum}");
+        }
     }
 }

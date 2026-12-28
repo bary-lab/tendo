@@ -2278,3 +2278,109 @@ fn cli_merge_clips_multi_from_overwrite_keep_drop_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_auto_weight_region_to_smooth_skinned_mesh_and_skel_roundtrip_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::RigAsset;
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::math::Color;
+    use tendo::skeleton::{
+        Attachment, BoneData, RegionAttachment, SkeletonData, SkeletonPose, SlotData,
+    };
+    use tendo::skinning::deform_mesh_vertices;
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4518_auto_weight");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Build a 3-bone cape rig with a static RegionAttachment
+    let mut skel = SkeletonData::new("cape_hero");
+    let root = skel.add_bone(BoneData::new("root", None));
+    let c1 = skel.add_bone(BoneData::new("cape_1", Some(root)).with_length(40.0));
+    let c2 = skel.add_bone(BoneData::new("cape_2", Some(c1)).with_pos(40.0, 0.0).with_length(40.0));
+    let _c3 = skel.add_bone(BoneData::new("cape_3", Some(c2)).with_pos(40.0, 0.0).with_length(40.0));
+    skel.compute_bind_poses();
+    skel.add_slot(SlotData::new("cape", c1));
+    skel.default_skin.insert(
+        "cape",
+        Attachment::Region(RegionAttachment {
+            name: "cape".into(),
+            region_name: "cape_tex".into(),
+            x: 60.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 120.0,
+            height: 36.0,
+            color: Color::WHITE,
+        }),
+    );
+
+    let rig = RigAsset {
+        skeleton: skel,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    };
+    let in_json = dir.join("cape_in.json");
+    let out_skel = dir.join("cape_weighted.skel");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let out = Command::new(bin)
+        .args([
+            "auto-weight",
+            in_json.to_str().unwrap(),
+            "--slot",
+            "cape",
+            "--bones",
+            "cape_1,cape_2,cape_3",
+            "--subdivide",
+            "4x8",
+            "--falloff",
+            "2.5",
+            "--max-influences",
+            "4",
+            "--out",
+            out_skel.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tendo auto-weight");
+    assert!(
+        out.status.success(),
+        "auto-weight failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let jv = parse_json(&String::from_utf8_lossy(&out.stdout)).expect("parse auto-weight json");
+    assert_eq!(jv.get("convertedFromRegion").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(jv.get("vertices").and_then(|v| v.as_i64()), Some(45));
+    assert_eq!(jv.get("triangles").and_then(|v| v.as_i64()), Some(64));
+    assert_eq!(jv.get("hullLen").and_then(|v| v.as_i64()), Some(24));
+
+    let loaded = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "rt").unwrap();
+    let Some(Attachment::Mesh(mesh)) = loaded.skeleton.default_skin.get("cape", "cape") else {
+        panic!("exported .skel must hold subdivided weighted Mesh");
+    };
+    assert_eq!(mesh.vertices.len(), 45);
+    assert_eq!(mesh.triangles.len(), 64);
+    for infs in &mesh.weights {
+        assert!(!infs.is_empty() && infs.len() <= 4);
+        let sum: f32 = infs.iter().map(|b| b.weight).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "weight sum={sum}");
+    }
+    // Bend cape_2 by 45 deg and confirm smooth upward deflection of cape tip
+    let mut pose = SkeletonPose::from_data(&loaded.skeleton);
+    pose.bones[c2].rotation = 45.0;
+    pose.update_world_transforms(&loaded.skeleton);
+    let def = deform_mesh_vertices(&loaded.skeleton, &pose, "cape", c1, mesh);
+    let max_y = def.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    assert!(max_y > 40.0, "bent cape should sweep smoothly upward, max_y={max_y}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

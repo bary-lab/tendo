@@ -569,3 +569,14 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release` (full): **1,061 KB** (`1,086,608 B`, down `-98 KB` from `1,159 KB` in `v4.5.16`!).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **140/140 full tests** (109 unit + 22 E2E integration + 9 stress/fuzz) & **109/109 lite tests** (101 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.18 — Static Region Subdivision & Smooth Bone-Segment Capsule Auto-Skinning (`tendo auto-weight`)
+- **Regular Grid Mesh Subdivider (`subdivide_region_to_mesh` & `subdivide_quad_mesh`) (`src/skinning.rs`)**:
+  - Converts any static `RegionAttachment` (or 4-corner quad `MeshAttachment`) into a deformable `cols × rows` (default `4 × 8`) triangulated `MeshAttachment` with `(cols+1)*(rows+1)` vertices, exact `[0, 1]` UV mapping, perimeter-first Spine 4.2 `hull_len = 2*(cols+rows)`, and guaranteed strictly CCW (`orient2d > 0`) triangle winding with zero bind-pose visual shift (`< 1e-4`).
+- **Bone-Segment Capsule Smooth Auto-Weighting (`auto_weight_mesh`, `auto_weight_rig_slot`, `tendo auto-weight` & DSL `auto_weight`) (`src/skinning.rs`, `src/dsl.rs`, `src/main.rs`)**:
+  - Computes exact world-space Euclidean point-to-segment distance $d_i$ from each mesh vertex to every candidate bone segment `[joint_start, joint_end]`, assigns smooth inverse-distance weights $w_i \propto (d_i + \varepsilon)^{-p}$ (`falloff` default `2.5`, `max_influences` default `4`, sorted via `compact_sort_stable_by`, strictly normalized to $|\sum w_i - 1.0| < 10^{-5}$), and writes standard Spine 4.2 `BoneWeight` local bind coordinates (100% lossless roundtrip across Spine 4.2 JSON, binary `.skel`, CPU SIMD renderer, and HTML5/WASM).
+  - Added CLI `tendo auto-weight <in.tendo|json|skel> --slot <slot> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] [--spine-version 3.8|4.2] --out <out.json|skel> [--json]` and `.tendo` DSL directive `auto_weight <slot> bones=[b1,b2,...] [subdivide=4x8] [falloff=2.5] [max_influences=4]`.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **913 KB** (`935,328 B`, `<= 930 KB`; `__DATA_CONST` held cleanly at `32,768 B`), `release` (full): **1,077 KB** (`1,103,168 B`, `<= 1.12 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **145/145 full tests** (113 unit + 23 E2E integration + 9 stress/fuzz) & **113/113 lite tests** (105 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
