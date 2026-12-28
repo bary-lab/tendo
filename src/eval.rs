@@ -1029,6 +1029,7 @@ pub struct RigInspection {
     pub atlas: Option<AtlasTelemetry>,
     pub motion_qa: MotionQaReport,
     pub draw_calls: DrawCallAudit,
+    pub budget: RigBudgetReport,
 }
 
 impl RigInspection {
@@ -1100,6 +1101,7 @@ impl RigInspection {
             ("atlas", atlas_val),
             ("motionQa", self.motion_qa.to_json()),
             ("drawCalls", self.draw_calls.to_json()),
+            ("budget", self.budget.to_json()),
         ])
     }
 
@@ -1176,6 +1178,163 @@ impl RigInspection {
 /// Instant zero-render structural inspection of a `RigAsset`.
 pub fn inspect_rig(rig: &RigAsset) -> RigInspection {
     inspect_rig_with_atlas(rig, None)
+}
+
+/// Mobile/Switch runtime RAM & GPU VRAM budget telemetry for a rigged character + optional atlas.
+#[derive(Debug, Clone, Default)]
+pub struct RigBudgetReport {
+    pub skeleton_ram_bytes: usize,
+    pub animation_ram_bytes: usize,
+    pub total_ram_bytes: usize,
+    pub max_mesh_vertices: usize,
+    pub max_mesh_triangles: usize,
+    pub estimated_draw_calls: usize,
+    pub atlas_width: u32,
+    pub atlas_height: u32,
+    pub vram_rgba8_bytes: usize,
+    pub vram_rgba8_mipmap_bytes: usize,
+    pub vram_astc4x4_bytes: usize,
+}
+
+impl RigBudgetReport {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("skeletonRamBytes", JsonValue::int(self.skeleton_ram_bytes as i64)),
+            ("animationRamBytes", JsonValue::int(self.animation_ram_bytes as i64)),
+            ("totalRamBytes", JsonValue::int(self.total_ram_bytes as i64)),
+            ("maxMeshVertices", JsonValue::int(self.max_mesh_vertices as i64)),
+            ("maxMeshTriangles", JsonValue::int(self.max_mesh_triangles as i64)),
+            ("estimatedDrawCalls", JsonValue::int(self.estimated_draw_calls as i64)),
+            ("atlasWidth", JsonValue::int(self.atlas_width as i64)),
+            ("atlasHeight", JsonValue::int(self.atlas_height as i64)),
+            ("vramRgba8Bytes", JsonValue::int(self.vram_rgba8_bytes as i64)),
+            ("vramRgba8MipmapBytes", JsonValue::int(self.vram_rgba8_mipmap_bytes as i64)),
+            ("vramAstc4x4Bytes", JsonValue::int(self.vram_astc4x4_bytes as i64)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "RAM={:.1}KB (skel={:.1}KB anim={:.1}KB) mesh={}v/{}t dc={} VRAM(RGBA8={:.1}KB mip={:.1}KB ASTC4x4={:.1}KB)",
+            self.total_ram_bytes as f32 / 1024.0,
+            self.skeleton_ram_bytes as f32 / 1024.0,
+            self.animation_ram_bytes as f32 / 1024.0,
+            self.max_mesh_vertices,
+            self.max_mesh_triangles,
+            self.estimated_draw_calls,
+            self.vram_rgba8_bytes as f32 / 1024.0,
+            self.vram_rgba8_mipmap_bytes as f32 / 1024.0,
+            self.vram_astc4x4_bytes as f32 / 1024.0
+        )
+    }
+}
+
+/// Estimate mobile/console runtime CPU RAM (skeleton + animations) and GPU VRAM
+/// (uncompressed RGBA8, 1.33x mipmapped RGBA8, and 8 bpp ASTC 4x4) for `rig` + optional `atlas`.
+pub fn estimate_rig_budget(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> RigBudgetReport {
+    let skel = &rig.skeleton;
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+    let mut total_weights = 0usize;
+    let mut total_shapes = 0usize;
+
+    for skin in std::iter::once(&skel.default_skin).chain(skel.skins.iter()) {
+        for att in skin.attachments.values() {
+            match att {
+                Attachment::Mesh(m) => {
+                    total_verts += m.vertices.len();
+                    total_tris += m.triangles.len();
+                    total_weights += m.weights.iter().map(Vec::len).sum::<usize>();
+                    total_shapes += m.blendshapes.iter().map(|b| b.deltas.len()).sum::<usize>();
+                }
+                Attachment::BoundingBox(b) => {
+                    total_verts += b.vertices.len();
+                    total_weights += b.weights.iter().map(Vec::len).sum::<usize>();
+                }
+                Attachment::Clipping(c) => {
+                    total_verts += c.vertices.len();
+                    total_weights += c.weights.iter().map(Vec::len).sum::<usize>();
+                }
+                Attachment::Path(p) => total_verts += p.vertices.len(),
+                _ => {}
+            }
+        }
+    }
+
+    // Worst-case active mesh vertices & triangles across default + every named skin
+    let eval_skin_geom = |skin_name: Option<&str>| -> (usize, usize) {
+        let mut v = 0usize;
+        let mut t = 0usize;
+        for sd in &skel.slots {
+            if let Some(an) = sd.attachment.as_deref()
+                && let Some(Attachment::Mesh(m)) = skel.get_attachment(skin_name, &sd.name, an)
+            {
+                v += m.vertices.len();
+                t += m.triangles.len();
+            }
+        }
+        (v, t)
+    };
+    let (mut max_v, mut max_t) = eval_skin_geom(None);
+    for sk in &skel.skins {
+        let (sv, st) = eval_skin_geom(Some(&sk.name));
+        max_v = max_v.max(sv);
+        max_t = max_t.max(st);
+    }
+
+    let constraint_cnt = rig.constraints.ik.len()
+        + rig.constraints.fabrik.len()
+        + rig.constraints.transform.len()
+        + rig.constraints.path.len()
+        + rig.constraints.physics.len()
+        + rig.physics_chains.len();
+    let skeleton_ram_bytes = skel.bones.len() * 96
+        + skel.slots.len() * 48
+        + total_verts * 32
+        + total_tris * 12
+        + total_weights * 16
+        + total_shapes * 8
+        + constraint_cnt * 96
+        + skel.warp_deformers.len() * 256
+        + skel.param_rig.grids.len() * 256;
+
+    let mut animation_ram_bytes = 0usize;
+    for clip in &rig.animations {
+        let kf_cnt = crate::animation::count_clip_keyframes(clip);
+        let deform_verts: usize = clip
+            .deforms
+            .iter()
+            .flat_map(|d| d.frames.iter())
+            .map(|f| f.offsets.len())
+            .sum();
+        animation_ram_bytes += 64 + kf_cnt * 28 + deform_verts * 8;
+    }
+
+    let (atlas_width, atlas_height, vram_rgba8_bytes, vram_rgba8_mipmap_bytes, vram_astc4x4_bytes) =
+        if let Some(a) = atlas {
+            let w = a.image.width;
+            let h = a.image.height;
+            let rgba8 = (w as usize) * (h as usize) * 4;
+            let mip = (rgba8 * 4) / 3;
+            let astc = ((w as usize).div_ceil(4)) * ((h as usize).div_ceil(4)) * 16;
+            (w, h, rgba8, mip, astc)
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+
+    RigBudgetReport {
+        skeleton_ram_bytes,
+        animation_ram_bytes,
+        total_ram_bytes: skeleton_ram_bytes + animation_ram_bytes,
+        max_mesh_vertices: max_v,
+        max_mesh_triangles: max_t,
+        estimated_draw_calls: audit_draw_calls(rig).estimated_draw_calls,
+        atlas_width,
+        atlas_height,
+        vram_rgba8_bytes,
+        vram_rgba8_mipmap_bytes,
+        vram_astc4x4_bytes,
+    }
 }
 
 /// Instant zero-render structural inspection of a `RigAsset` with optional `TextureAtlas` metrics.
@@ -1294,6 +1453,7 @@ pub fn inspect_rig_with_atlas(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> R
         atlas: atlas_tel,
         motion_qa: audit_motion_qa(rig),
         draw_calls: audit_draw_calls(rig),
+        budget: estimate_rig_budget(rig, atlas),
     }
 }
 
@@ -2245,5 +2405,101 @@ mod tests {
         // bg(1) + glow(2) + body(3) + mask(4) + eye(5) + hair(6)
         assert_eq!(dc.estimated_draw_calls, 6);
         assert_eq!(dc.break_slots, vec!["glow", "body", "mask"]);
+    }
+
+    #[test]
+    fn estimate_rig_budget_computes_ram_rgba8_mipmap_and_astc4x4_vram_accurately() {
+        use crate::animation::{AnimationClip, Curve, ScalarKeyframe};
+        use crate::atlas::TextureAtlas;
+        use crate::image::RgbaImage;
+        use crate::math::{Color, Vec2};
+        use crate::skeleton::{BoneData, MeshAttachment, SkeletonData, SkinningMode, SlotData};
+
+        let mut skel = SkeletonData::new("mobile_hero");
+        let root = skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("body", root));
+        skel.default_skin.insert(
+            "body",
+            Attachment::Mesh(MeshAttachment {
+                name: "body".into(),
+                region_name: "body".into(),
+                width: 64.0,
+                height: 64.0,
+                vertices: vec![Vec2::ZERO, Vec2::new(64.0, 0.0), Vec2::new(64.0, 64.0), Vec2::new(0.0, 64.0)],
+                uvs: vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                hull_len: 4,
+                weights: Vec::new(),
+                skinning: SkinningMode::Lbs,
+                blendshapes: Vec::new(),
+                color: Color::WHITE,
+            }),
+        );
+        skel.compute_bind_poses();
+        let mut clip = AnimationClip::new("idle", 1.0, true);
+        clip.add_rotate(root, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(1.0, 10.0, Curve::Linear)]);
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: Default::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+        let mut atlas = TextureAtlas::empty("hero.png");
+        atlas.image = RgbaImage::new(512, 256);
+
+        let b = estimate_rig_budget(&rig, Some(&atlas));
+        assert!(b.skeleton_ram_bytes > 0 && b.animation_ram_bytes > 0);
+        assert_eq!(b.total_ram_bytes, b.skeleton_ram_bytes + b.animation_ram_bytes);
+        assert_eq!(b.max_mesh_vertices, 4);
+        assert_eq!(b.max_mesh_triangles, 2);
+        assert_eq!(b.estimated_draw_calls, 1);
+        // 512x256 RGBA8 = 524,288 B; mipmap 4/3 = 699,050 B; ASTC 4x4 (128x64x16) = 131,072 B
+        assert_eq!(b.vram_rgba8_bytes, 512 * 256 * 4);
+        assert_eq!(b.vram_rgba8_mipmap_bytes, (512 * 256 * 4 * 4) / 3);
+        assert_eq!(b.vram_astc4x4_bytes, 128 * 64 * 16);
+    }
+
+    #[test]
+    fn inspect_rig_includes_budget_telemetry_and_worst_case_skin_mesh_counts() {
+        use crate::math::{Color, Vec2};
+        use crate::skeleton::{BoneData, MeshAttachment, SkeletonData, Skin, SkinningMode, SlotData};
+
+        let mut skel = SkeletonData::new("skinned_budget");
+        let root = skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("armor", root));
+        let mk_mesh = |nv: usize| {
+            Attachment::Mesh(MeshAttachment {
+                name: "armor".into(),
+                region_name: "armor".into(),
+                width: 32.0,
+                height: 32.0,
+                vertices: vec![Vec2::ZERO; nv],
+                uvs: vec![Vec2::ZERO; nv],
+                triangles: vec![[0, 1, 2]; nv.saturating_sub(2)],
+                hull_len: 3,
+                weights: Vec::new(),
+                skinning: SkinningMode::Lbs,
+                blendshapes: Vec::new(),
+                color: Color::WHITE,
+            })
+        };
+        skel.default_skin.insert("armor", mk_mesh(4));
+        let mut heavy = Skin::new("heavy_plate");
+        heavy.insert("armor", mk_mesh(18));
+        skel.skins.push(heavy);
+        skel.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: Default::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let ins = inspect_rig_with_atlas(&rig, None);
+        assert_eq!(ins.budget.max_mesh_vertices, 18);
+        assert_eq!(ins.budget.max_mesh_triangles, 16);
+        let jv = ins.to_json();
+        let bj = jv.get("budget").expect("inspect JSON must contain budget field");
+        assert_eq!(bj.get("maxMeshVertices").and_then(|v| v.as_i64()), Some(18));
     }
 }

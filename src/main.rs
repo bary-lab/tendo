@@ -6,15 +6,17 @@ use std::process::ExitCode;
 use tendo::animation::{
     AnimationState, ProceduralAnimConfig, ProceduralAnimKind, PruneOptions, TrackEntry,
     add_procedural_clip, bake_physics_to_keyframes, bake_transition_clip, compose_skins,
-    count_clip_keyframes, event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet,
-    extract_frame_hitboxes, filter_clips, format_event_cue_sheet_csv, heal_loop_seam, merge_clips,
-    mirror_rig_x, optimize_rig, prune_rig_assets, retarget_animation, retime_clip, scale_rig,
-    slice_clip,
+    concat_clips, count_clip_keyframes, event_cue_sheet_to_json, export_hitboxes_json,
+    extract_event_cue_sheet, extract_frame_hitboxes, filter_clips, format_event_cue_sheet_csv,
+    heal_loop_seam, merge_clips, mirror_rig_x, optimize_rig, prune_rig_assets, retarget_animation,
+    retime_clip, scale_rig, slice_clip,
 };
 use tendo::atlas::{scale_atlas, unpack_atlas_file};
 use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
-use tendo::eval::{diff_rigs, evaluate_and_autofix, evaluate_rig, inspect_rig_with_atlas};
+use tendo::eval::{
+    diff_rigs, estimate_rig_budget, evaluate_and_autofix, evaluate_rig, inspect_rig_with_atlas,
+};
 #[cfg(feature = "apng")]
 use tendo::export::export_apng_file;
 #[cfg(feature = "gif")]
@@ -74,6 +76,8 @@ USAGE:
   tendo auto-anim    <in.tendo|json|skel> --kind idle|walk|run|jump|attack|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out.json|skel> [--json]
   tendo prune        <in.tendo|json|skel> [--keep-dead-bones] [--keep-empty-slots] [--keep-unused-events] --out <out.json|skel> [--json]
   tendo slice        <in.tendo|json|skel> --clip <name> --start <sec> --end <sec> --name <new_clip> [--only] --out <out.json|skel>
+  tendo concat       <in.tendo|json|skel> --clips <a,b,c> [--crossfade 0.0] --name <combo> [--only] --out <out.json|skel>
+  tendo budget       <file_or_dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]
   tendo codegen      <in.tendo|json|skel> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]
   tendo convert      <in.tendo|json|skel> --out <out.json|skel> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
   tendo rig-svg      <in.tendo|json|skel> [--clip <name>] [--time 0.0] --out <rig.svg>
@@ -1353,6 +1357,112 @@ fn run_slice(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_concat(args: &[String]) -> Result<(), String> {
+    let input_path = args.first().ok_or(
+        "usage: tendo concat <in> --clips <a,b,c> [--crossfade 0.0] --name <combo> [--only] --out <out>",
+    )?;
+    let clips_raw = flag_value(args, "--clips").ok_or("missing --clips <a,b,c>")?;
+    let out_name = flag_value(args, "--name").unwrap_or("combo");
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let crossfade = flag_f32(args, "--crossfade", 0.0);
+    let only = has_flag(args, "--only");
+    let v38 = parse_spine_v38(args)?;
+
+    let names: Vec<&str> = clips_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let combined = concat_clips(&rig, &names, crossfade, out_name)?;
+    let dur = combined.duration;
+    if only {
+        rig.animations = vec![combined];
+    } else if let Some(existing) = rig.animations.iter_mut().find(|a| a.name == combined.name) {
+        *existing = combined;
+    } else {
+        rig.animations.push(combined);
+    }
+    let sz = write_rig_output_ver(&rig, out_path, v38)?;
+    println!("concat -> {out_path} ({out_name}, {dur:.3}s, {sz} B)");
+    Ok(())
+}
+
+fn run_budget(args: &[String]) -> Result<(), String> {
+    use tendo::json::JsonValue;
+    let target = args.first().ok_or(
+        "usage: tendo budget <file_or_dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]",
+    )?;
+    let max_vram_kb: Option<f32> = flag_value(args, "--max-vram-kb").and_then(|s| s.parse().ok());
+    let max_ram_kb: Option<f32> = flag_value(args, "--max-ram-kb").and_then(|s| s.parse().ok());
+    let as_json = has_flag(args, "--json");
+
+    let mut files = Vec::new();
+    collect_rig_files(Path::new(target), &mut files)?;
+    if files.is_empty() {
+        return Err(format!("no .tendo/.json/.skel rig files found in '{target}'"));
+    }
+
+    let mut failed = 0usize;
+    let mut results = Vec::with_capacity(files.len());
+    for f in &files {
+        let fstr = f.to_string_lossy().into_owned();
+        let (rig, atlas) = load_rig_for_inspection(&fstr, args)?;
+        let budget = estimate_rig_budget(&rig, atlas.as_ref());
+        let mut violations = Vec::new();
+        if let Some(lim) = max_vram_kb
+            && (budget.vram_rgba8_bytes as f32 / 1024.0) > lim
+        {
+            violations.push(format!(
+                "RGBA8 VRAM {:.1} KB exceeds --max-vram-kb {lim:.1} KB",
+                budget.vram_rgba8_bytes as f32 / 1024.0
+            ));
+        }
+        if let Some(lim) = max_ram_kb
+            && (budget.total_ram_bytes as f32 / 1024.0) > lim
+        {
+            violations.push(format!(
+                "RAM {:.1} KB exceeds --max-ram-kb {lim:.1} KB",
+                budget.total_ram_bytes as f32 / 1024.0
+            ));
+        }
+        let ok = violations.is_empty();
+        if !ok {
+            failed += 1;
+        }
+        if !as_json {
+            let tag = if ok { "PASS" } else { "FAIL" };
+            println!("[{tag}] {fstr} | {}", budget.format_human());
+            for v in &violations {
+                println!("       - {v}");
+            }
+        }
+        results.push(JsonValue::obj(vec![
+            ("file", JsonValue::String(fstr)),
+            ("passed", JsonValue::Bool(ok)),
+            ("budget", budget.to_json()),
+            (
+                "violations",
+                JsonValue::Array(violations.into_iter().map(JsonValue::String).collect()),
+            ),
+        ]));
+    }
+    if as_json {
+        let out = JsonValue::obj(vec![
+            ("passed", JsonValue::Bool(failed == 0)),
+            ("checked", JsonValue::int(files.len() as i64)),
+            ("failed", JsonValue::int(failed as i64)),
+            ("results", JsonValue::Array(results)),
+        ]);
+        println!("{}", out.to_json_string(true));
+    }
+    if failed > 0 {
+        Err(format!("budget gate failed: {failed}/{} rig(s) over budget", files.len()))
+    } else {
+        Ok(())
+    }
+}
+
 fn run_codegen(args: &[String]) -> Result<(), String> {
     let input_path = args.first().ok_or(
         "usage: tendo codegen <in> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]",
@@ -2032,6 +2142,8 @@ fn main() -> ExitCode {
         "auto-anim" => run_auto_anim(&args[1..]),
         "prune" => run_prune(&args[1..]),
         "slice" => run_slice(&args[1..]),
+        "concat" => run_concat(&args[1..]),
+        "budget" => run_budget(&args[1..]),
         "codegen" => run_codegen(&args[1..]),
         "convert" => run_convert(&args[1..]),
         "rig-svg" => run_rig_svg(&args[1..]),

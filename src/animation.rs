@@ -5551,6 +5551,450 @@ pub fn slice_clip(
     Ok(out)
 }
 
+/// Append a shifted scalar keyframe, coalescing coincident boundary points with identical values
+/// so `concat_clips` preserves exact outgoing Bézier curves when rejoining sliced segments.
+fn push_shifted_scalar(dst: &mut Vec<ScalarKeyframe>, kf: ScalarKeyframe) {
+    if let Some(prev) = dst.last_mut()
+        && (prev.time - kf.time).abs() <= 1e-4
+        && (prev.value - kf.value).abs() <= 1e-4
+    {
+        *prev = kf;
+        return;
+    }
+    dst.push(kf);
+}
+
+fn push_shifted_vec2(dst: &mut Vec<Vec2Keyframe>, kf: Vec2Keyframe) {
+    if let Some(prev) = dst.last_mut()
+        && (prev.time - kf.time).abs() <= 1e-4
+        && (prev.x - kf.x).abs() <= 1e-4
+        && (prev.y - kf.y).abs() <= 1e-4
+    {
+        *prev = kf;
+        return;
+    }
+    dst.push(kf);
+}
+
+/// Concatenate multiple named clips in sequence into a single combo/cutscene [`AnimationClip`].
+/// - With `crossfade_s == 0.0`, segments are stitched head-to-tail (exact inverse of [`slice_clip`],
+///   preserving all bone/slot/constraint/deform/`drawOrder`/event timelines within `< 1e-3`).
+/// - With `crossfade_s > 0.0`, inserts a smooth shortest-arc [`blend_local_poses`] transition
+///   bridge of duration `crossfade_s` between each adjacent clip pair!
+pub fn concat_clips(
+    rig: &RigAsset,
+    clip_names: &[&str],
+    crossfade_s: f32,
+    out_name: &str,
+) -> Result<AnimationClip, String> {
+    if clip_names.is_empty() {
+        return Err("concat_clips requires at least one clip name".into());
+    }
+    if !crossfade_s.is_finite() || crossfade_s < 0.0 {
+        return Err(format!("invalid --crossfade {crossfade_s} (must be >= 0)"));
+    }
+    let mut seq: Vec<&AnimationClip> = Vec::with_capacity(clip_names.len());
+    for &cn in clip_names {
+        let idx = rig
+            .find_animation(cn)
+            .ok_or_else(|| format!("animation '{cn}' not found"))?;
+        let clip = rig
+            .animations
+            .get(idx)
+            .ok_or_else(|| format!("animation '{cn}' not found"))?;
+        seq.push(clip);
+    }
+
+    let name = if out_name.trim().is_empty() {
+        "concat".to_string()
+    } else {
+        out_name.trim().to_string()
+    };
+    let n_bones = rig.skeleton.bones.len();
+
+    // Track which bones are animated across the sequence so silent segments reset cleanly to rest
+    let mut active_rot = vec![false; n_bones];
+    let mut active_tr = vec![false; n_bones];
+    let mut active_sc = vec![false; n_bones];
+    let mut active_sh = vec![false; n_bones];
+    for c in &seq {
+        for tl in &c.bone_rotate {
+            if let Some(f) = active_rot.get_mut(tl.bone_index) {
+                *f = true;
+            }
+        }
+        for tl in &c.bone_translate {
+            if let Some(f) = active_tr.get_mut(tl.bone_index) {
+                *f = true;
+            }
+        }
+        for tl in &c.bone_scale {
+            if let Some(f) = active_sc.get_mut(tl.bone_index) {
+                *f = true;
+            }
+        }
+        for tl in &c.bone_shear {
+            if let Some(f) = active_sh.get_mut(tl.bone_index) {
+                *f = true;
+            }
+        }
+    }
+
+    let mut rot_tracks: Vec<Vec<ScalarKeyframe>> = vec![Vec::new(); n_bones];
+    let mut tr_tracks: Vec<Vec<Vec2Keyframe>> = vec![Vec::new(); n_bones];
+    let mut sc_tracks: Vec<Vec<Vec2Keyframe>> = vec![Vec::new(); n_bones];
+    let mut sh_tracks: Vec<Vec<Vec2Keyframe>> = vec![Vec::new(); n_bones];
+
+    let mut out = AnimationClip::new(&name, 0.0, false);
+    let mut offset = 0.0f32;
+    let eval_pose = |clip: &AnimationClip, t: f32| -> SkeletonPose {
+        let mut non_loop = clip.clone();
+        non_loop.looped = false;
+        let mut p = SkeletonPose::from_data(&rig.skeleton);
+        non_loop.apply(
+            &rig.skeleton,
+            &mut p,
+            None,
+            ApplyParams {
+                time: t,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            },
+        );
+        p
+    };
+
+    for (seg_idx, &clip) in seq.iter().enumerate() {
+        // Insert smooth shortest-arc crossfade bridge between previous clip and this clip
+        if seg_idx > 0 && crossfade_s > 1e-5 {
+            if let Some(&prev_clip) = seq.get(seg_idx - 1) {
+                let pa = eval_pose(prev_clip, prev_clip.duration);
+                let pb = eval_pose(clip, 0.0);
+                let bridge_steps = 6usize;
+                for s in 1..bridge_steps {
+                    let alpha = s as f32 / bridge_steps as f32;
+                    let bt = offset + crossfade_s * alpha;
+                    let blended = blend_local_poses(&pa, &pb, alpha, None);
+                    for (bi, (bd, bp)) in
+                        rig.skeleton.bones.iter().zip(blended.bones.iter()).enumerate()
+                    {
+                        if active_rot.get(bi).copied().unwrap_or(false)
+                            && let Some(dst) = rot_tracks.get_mut(bi)
+                        {
+                            let delta = wrap_angle_deg(bp.rotation - bd.rotation);
+                            push_shifted_scalar(dst, ScalarKeyframe::new(bt, delta, Curve::Linear));
+                        }
+                        if active_tr.get(bi).copied().unwrap_or(false)
+                            && let Some(dst) = tr_tracks.get_mut(bi)
+                        {
+                            push_shifted_vec2(
+                                dst,
+                                Vec2Keyframe::new(bt, bp.x - bd.x, bp.y - bd.y, Curve::Linear),
+                            );
+                        }
+                        if active_sc.get(bi).copied().unwrap_or(false)
+                            && let Some(dst) = sc_tracks.get_mut(bi)
+                        {
+                            let sx = if bd.scale_x.abs() > 1e-5 { bp.scale_x / bd.scale_x } else { bp.scale_x };
+                            let sy = if bd.scale_y.abs() > 1e-5 { bp.scale_y / bd.scale_y } else { bp.scale_y };
+                            push_shifted_vec2(dst, Vec2Keyframe::new(bt, sx, sy, Curve::Linear));
+                        }
+                        if active_sh.get(bi).copied().unwrap_or(false)
+                            && let Some(dst) = sh_tracks.get_mut(bi)
+                        {
+                            push_shifted_vec2(
+                                dst,
+                                Vec2Keyframe::new(
+                                    bt,
+                                    bp.shear_x - bd.shear_x,
+                                    bp.shear_y - bd.shear_y,
+                                    Curve::Linear,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            offset += crossfade_s;
+        }
+
+        // Bone TRS+Shear timelines (with rest-hold guards for bones silent in this segment)
+        for bi in 0..n_bones {
+            if active_rot.get(bi).copied().unwrap_or(false)
+                && let Some(dst) = rot_tracks.get_mut(bi)
+            {
+                if let Some(tl) = clip.bone_rotate.iter().find(|t| t.bone_index == bi) {
+                    for kf in &tl.frames {
+                        push_shifted_scalar(
+                            dst,
+                            ScalarKeyframe::new(offset + kf.time, kf.value, kf.curve),
+                        );
+                    }
+                } else {
+                    push_shifted_scalar(dst, ScalarKeyframe::new(offset, 0.0, Curve::Linear));
+                    push_shifted_scalar(
+                        dst,
+                        ScalarKeyframe::new(offset + clip.duration, 0.0, Curve::Linear),
+                    );
+                }
+            }
+            if active_tr.get(bi).copied().unwrap_or(false)
+                && let Some(dst) = tr_tracks.get_mut(bi)
+            {
+                if let Some(tl) = clip.bone_translate.iter().find(|t| t.bone_index == bi) {
+                    for kf in &tl.frames {
+                        push_shifted_vec2(
+                            dst,
+                            Vec2Keyframe::new(offset + kf.time, kf.x, kf.y, kf.curve),
+                        );
+                    }
+                } else {
+                    push_shifted_vec2(dst, Vec2Keyframe::new(offset, 0.0, 0.0, Curve::Linear));
+                    push_shifted_vec2(
+                        dst,
+                        Vec2Keyframe::new(offset + clip.duration, 0.0, 0.0, Curve::Linear),
+                    );
+                }
+            }
+            if active_sc.get(bi).copied().unwrap_or(false)
+                && let Some(dst) = sc_tracks.get_mut(bi)
+            {
+                if let Some(tl) = clip.bone_scale.iter().find(|t| t.bone_index == bi) {
+                    for kf in &tl.frames {
+                        push_shifted_vec2(
+                            dst,
+                            Vec2Keyframe::new(offset + kf.time, kf.x, kf.y, kf.curve),
+                        );
+                    }
+                } else {
+                    push_shifted_vec2(dst, Vec2Keyframe::new(offset, 1.0, 1.0, Curve::Linear));
+                    push_shifted_vec2(
+                        dst,
+                        Vec2Keyframe::new(offset + clip.duration, 1.0, 1.0, Curve::Linear),
+                    );
+                }
+            }
+            if active_sh.get(bi).copied().unwrap_or(false)
+                && let Some(dst) = sh_tracks.get_mut(bi)
+            {
+                if let Some(tl) = clip.bone_shear.iter().find(|t| t.bone_index == bi) {
+                    for kf in &tl.frames {
+                        push_shifted_vec2(
+                            dst,
+                            Vec2Keyframe::new(offset + kf.time, kf.x, kf.y, kf.curve),
+                        );
+                    }
+                } else {
+                    push_shifted_vec2(dst, Vec2Keyframe::new(offset, 0.0, 0.0, Curve::Linear));
+                    push_shifted_vec2(
+                        dst,
+                        Vec2Keyframe::new(offset + clip.duration, 0.0, 0.0, Curve::Linear),
+                    );
+                }
+            }
+        }
+
+        // Slot, deform, blendshape, constraint, drawOrder & event timelines
+        for tl in &clip.slot_color {
+            let frames: Vec<ColorKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| ColorKeyframe { time: offset + k.time, color: k.color, curve: k.curve })
+                .collect();
+            if let Some(ex) = out.slot_color.iter_mut().find(|t| t.slot_index == tl.slot_index) {
+                ex.frames.extend(frames);
+            } else {
+                out.slot_color.push(SlotColorTimeline { slot_index: tl.slot_index, frames });
+            }
+        }
+        for tl in &clip.slot_two_color {
+            let frames: Vec<TwoColorKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| TwoColorKeyframe {
+                    time: offset + k.time,
+                    light: k.light,
+                    dark: k.dark,
+                    curve: k.curve,
+                })
+                .collect();
+            if let Some(ex) = out.slot_two_color.iter_mut().find(|t| t.slot_index == tl.slot_index) {
+                ex.frames.extend(frames);
+            } else {
+                out.slot_two_color.push(SlotTwoColorTimeline { slot_index: tl.slot_index, frames });
+            }
+        }
+        for tl in &clip.slot_attachment {
+            let frames: Vec<AttachmentKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| AttachmentKeyframe { time: offset + k.time, attachment: k.attachment.clone() })
+                .collect();
+            out.add_slot_attachment(tl.slot_index, frames);
+        }
+        for tl in &clip.blendshapes {
+            let frames: Vec<ScalarKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| ScalarKeyframe::new(offset + k.time, k.value, k.curve))
+                .collect();
+            if let Some(ex) = out.blendshapes.iter_mut().find(|t| {
+                t.slot_name == tl.slot_name
+                    && t.attachment_name == tl.attachment_name
+                    && t.shape_name == tl.shape_name
+            }) {
+                for kf in frames {
+                    push_shifted_scalar(&mut ex.frames, kf);
+                }
+            } else {
+                out.blendshapes.push(BlendShapeTimeline {
+                    slot_name: tl.slot_name.clone(),
+                    attachment_name: tl.attachment_name.clone(),
+                    shape_name: tl.shape_name.clone(),
+                    frames,
+                });
+            }
+        }
+        for tl in &clip.deforms {
+            let frames: Vec<DeformKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| DeformKeyframe {
+                    time: offset + k.time,
+                    offsets: k.offsets.clone(),
+                    curve: k.curve,
+                })
+                .collect();
+            if let Some(ex) = out
+                .deforms
+                .iter_mut()
+                .find(|t| t.slot_name == tl.slot_name && t.attachment_name == tl.attachment_name)
+            {
+                ex.frames.extend(frames);
+            } else {
+                out.deforms.push(DeformTimeline {
+                    slot_name: tl.slot_name.clone(),
+                    attachment_name: tl.attachment_name.clone(),
+                    frames,
+                });
+            }
+        }
+        for tl in &clip.ik_mix {
+            let frames: Vec<ScalarKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| ScalarKeyframe::new(offset + k.time, k.value, k.curve))
+                .collect();
+            if let Some(ex) = out.ik_mix.iter_mut().find(|t| t.ik_index == tl.ik_index) {
+                for kf in frames {
+                    push_shifted_scalar(&mut ex.frames, kf);
+                }
+            } else {
+                out.ik_mix.push(IkMixTimeline { ik_index: tl.ik_index, frames });
+            }
+        }
+        for tl in &clip.path_position {
+            let frames: Vec<ScalarKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| ScalarKeyframe::new(offset + k.time, k.value, k.curve))
+                .collect();
+            if let Some(ex) = out.path_position.iter_mut().find(|t| t.path_index == tl.path_index) {
+                for kf in frames {
+                    push_shifted_scalar(&mut ex.frames, kf);
+                }
+            } else {
+                out.path_position.push(PathPositionTimeline { path_index: tl.path_index, frames });
+            }
+        }
+        for tl in &clip.path_spacing {
+            let frames: Vec<ScalarKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| ScalarKeyframe::new(offset + k.time, k.value, k.curve))
+                .collect();
+            if let Some(ex) = out.path_spacing.iter_mut().find(|t| t.path_index == tl.path_index) {
+                for kf in frames {
+                    push_shifted_scalar(&mut ex.frames, kf);
+                }
+            } else {
+                out.path_spacing.push(PathSpacingTimeline { path_index: tl.path_index, frames });
+            }
+        }
+        for tl in &clip.path_mix {
+            let frames: Vec<PathMixKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| PathMixKeyframe::new(offset + k.time, k.mix_rotate, k.mix_x, k.mix_y, k.curve))
+                .collect();
+            if let Some(ex) = out.path_mix.iter_mut().find(|t| t.path_index == tl.path_index) {
+                ex.frames.extend(frames);
+            } else {
+                out.path_mix.push(PathMixTimeline { path_index: tl.path_index, frames });
+            }
+        }
+        for tl in &clip.physics {
+            let frames: Vec<ScalarKeyframe> = tl
+                .frames
+                .iter()
+                .map(|k| ScalarKeyframe::new(offset + k.time, k.value, k.curve))
+                .collect();
+            if let Some(ex) = out
+                .physics
+                .iter_mut()
+                .find(|t| t.physics_index == tl.physics_index && t.property == tl.property)
+            {
+                for kf in frames {
+                    push_shifted_scalar(&mut ex.frames, kf);
+                }
+            } else {
+                out.physics.push(PhysicsTimeline {
+                    physics_index: tl.physics_index,
+                    property: tl.property,
+                    frames,
+                });
+            }
+        }
+        for k in &clip.draw_order {
+            out.add_draw_order(DrawOrderKeyframe {
+                time: offset + k.time,
+                order: k.order.clone(),
+            });
+        }
+        for ev in &clip.events {
+            let mut shifted = ev.clone();
+            shifted.time = offset + ev.time;
+            out.add_event(shifted);
+        }
+
+        offset += clip.duration;
+    }
+
+    for (bi, frames) in rot_tracks.into_iter().enumerate() {
+        if !frames.is_empty() {
+            out.bone_rotate.push(BoneRotateTimeline { bone_index: bi, frames });
+        }
+    }
+    for (bi, frames) in tr_tracks.into_iter().enumerate() {
+        if !frames.is_empty() {
+            out.bone_translate.push(BoneTranslateTimeline { bone_index: bi, frames });
+        }
+    }
+    for (bi, frames) in sc_tracks.into_iter().enumerate() {
+        if !frames.is_empty() {
+            out.bone_scale.push(BoneScaleTimeline { bone_index: bi, frames });
+        }
+    }
+    for (bi, frames) in sh_tracks.into_iter().enumerate() {
+        if !frames.is_empty() {
+            out.bone_shear.push(BoneShearTimeline { bone_index: bi, frames });
+        }
+    }
+    out.duration = offset.max(1e-4);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7448,5 +7892,116 @@ mod tests {
         assert!(slice_clip(&rig, "act", 1.5, 1.0, "bad").is_err());
         assert!(slice_clip(&rig, "act", -0.2, 1.0, "bad").is_err());
         assert!(slice_clip(&rig, "missing", 0.0, 1.0, "bad").is_err());
+    }
+
+    #[test]
+    fn concat_clips_is_exact_inverse_of_slice_clip_under_1e3_and_shifts_events() {
+        let mut s = SkeletonData::new("combo_rig");
+        let root = s.add_bone(BoneData::new("root", None));
+        let arm = s.add_bone(BoneData::new("arm", Some(root)).with_pos(0.0, 20.0).with_length(40.0));
+        s.compute_bind_poses();
+
+        let mut orig = AnimationClip::new("full_combo", 2.4, false);
+        orig.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.2, 95.0, Curve::SNAPPY),
+                ScalarKeyframe::new(2.4, -30.0, Curve::Linear),
+            ],
+        );
+        orig.add_translate(
+            root,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(2.4, 48.0, 12.0, Curve::Linear),
+            ],
+        );
+        orig.add_event(EventKeyframe::new(0.4, "hit_1"));
+        orig.add_event(EventKeyframe::new(1.8, "hit_2"));
+
+        let mut rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![orig.clone()],
+        };
+        // Slice at interior point m=0.95 into part_a + part_b, then rejoin via concat_clips!
+        let part_a = slice_clip(&rig, "full_combo", 0.0, 0.95, "part_a").unwrap();
+        let part_b = slice_clip(&rig, "full_combo", 0.95, 2.4, "part_b").unwrap();
+        rig.animations.push(part_a);
+        rig.animations.push(part_b);
+
+        let rejoined = concat_clips(&rig, &["part_a", "part_b"], 0.0, "rejoined").expect("concat");
+        assert!((rejoined.duration - orig.duration).abs() < 1e-4);
+        assert_eq!(rejoined.events.len(), 2);
+        assert!((rejoined.events[0].time - 0.4).abs() < 1e-4);
+        assert!((rejoined.events[1].time - 1.8).abs() < 1e-4);
+
+        for i in 0..=40 {
+            let t = orig.duration * (i as f32 / 40.0);
+            let mut p0 = SkeletonPose::from_data(&rig.skeleton);
+            let mut p1 = SkeletonPose::from_data(&rig.skeleton);
+            orig.apply(&rig.skeleton, &mut p0, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            rejoined.apply(&rig.skeleton, &mut p1, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p0.update_world_transforms(&rig.skeleton);
+            p1.update_world_transforms(&rig.skeleton);
+            for bi in 0..rig.skeleton.bones.len() {
+                let dp = p0.bones[bi].world_origin().distance(p1.bones[bi].world_origin());
+                let dr = shortest_angle_delta_deg(
+                    p0.bones[bi].world.world_rotation_x_deg(),
+                    p1.bones[bi].world.world_rotation_x_deg(),
+                ).abs();
+                assert!(dp < 1e-3, "rejoined pos error at t={t}: {dp}");
+                assert!(dr < 1e-3, "rejoined rot error at t={t}: {dr}");
+            }
+        }
+    }
+
+    #[test]
+    fn concat_clips_crossfade_bridges_shortest_arc_seam_smoothly_and_validates_errors() {
+        let mut s = SkeletonData::new("xfade_combo");
+        let root = s.add_bone(BoneData::new("root", None));
+        let arm = s.add_bone(BoneData::new("arm", Some(root)).with_length(30.0));
+        s.compute_bind_poses();
+
+        let mut c1 = AnimationClip::new("pose_pos", 0.5, false);
+        c1.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, 170.0, Curve::Linear),
+                ScalarKeyframe::new(0.5, 170.0, Curve::Linear),
+            ],
+        );
+        let mut c2 = AnimationClip::new("pose_neg", 0.5, false);
+        c2.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, -170.0, Curve::Linear),
+                ScalarKeyframe::new(0.5, -170.0, Curve::Linear),
+            ],
+        );
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![c1, c2],
+        };
+
+        let combo = concat_clips(&rig, &["pose_pos", "pose_neg"], 0.4, "bridged").expect("concat xfade");
+        assert!((combo.duration - 1.4).abs() < 1e-4);
+        // At exact bridge midpoint t = 0.5 + 0.2 = 0.7: shortest-arc passes through +-180° (NOT 0°!)
+        let mut p = SkeletonPose::from_data(&rig.skeleton);
+        combo.apply(&rig.skeleton, &mut p, None, ApplyParams { time: 0.7, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        assert!(
+            (p.bones[arm].rotation.abs() - 180.0).abs() < 1e-2,
+            "expected shortest-arc +-180 deg across bridge, got {}",
+            p.bones[arm].rotation
+        );
+
+        // Error checks
+        assert!(concat_clips(&rig, &[], 0.0, "empty").is_err());
+        assert!(concat_clips(&rig, &["missing"], 0.0, "bad").is_err());
+        assert!(concat_clips(&rig, &["pose_pos"], -0.1, "bad").is_err());
     }
 }

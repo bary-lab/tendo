@@ -2843,3 +2843,115 @@ fn cli_slice_extracts_exact_subclip_with_only_flag_and_skel_roundtrip_end_to_end
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_concat_rejoins_sliced_clips_and_builds_crossfaded_combo_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::skeleton::{BoneData, SkeletonData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4522_concat");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("combo_cli");
+    let root = s.add_bone(BoneData::new("root", None));
+    let arm = s.add_bone(BoneData::new("arm", Some(root)).with_length(30.0));
+    s.compute_bind_poses();
+    let mut a = AnimationClip::new("windup", 0.4, false);
+    a.add_rotate(arm, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(0.4, 60.0, Curve::Linear)]);
+    let mut b = AnimationClip::new("slash", 0.6, false);
+    b.add_rotate(arm, vec![ScalarKeyframe::new(0.0, -50.0, Curve::Linear), ScalarKeyframe::new(0.6, 0.0, Curve::Linear)]);
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![a, b],
+    };
+    let in_p = dir.join("in.json");
+    let out_skel = dir.join("combo.skel");
+    fs::write(&in_p, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let o = Command::new(bin)
+        .args([
+            "concat",
+            in_p.to_str().unwrap(),
+            "--clips",
+            "windup,slash",
+            "--crossfade",
+            "0.2",
+            "--name",
+            "full_attack",
+            "--only",
+            "--out",
+            out_skel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run concat");
+    assert!(o.status.success(), "concat failed: {}", String::from_utf8_lossy(&o.stderr));
+
+    let loaded = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "rt").unwrap();
+    assert_eq!(loaded.animations.len(), 1);
+    assert_eq!(loaded.animations[0].name, "full_attack");
+    assert!((loaded.animations[0].duration - 1.2).abs() < 1e-4);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_budget_enforces_max_vram_kb_ci_gate_and_emits_json_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::RigAsset;
+    use tendo::atlas::TextureAtlas;
+    use tendo::constraints::ConstraintRig;
+    use tendo::image::RgbaImage;
+    use tendo::json::parse_json;
+    use tendo::skeleton::{BoneData, SkeletonData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4522_budget");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("budget_hero");
+    s.add_bone(BoneData::new("root", None));
+    s.compute_bind_poses();
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    };
+    let in_p = dir.join("hero.json");
+    fs::write(&in_p, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+    // Sibling 512x256 atlas -> 512 KB RGBA8 VRAM, 128 KB ASTC 4x4 VRAM
+    let mut atlas = TextureAtlas::empty("hero.png");
+    atlas.image = RgbaImage::new(512, 256);
+    atlas.save(&dir, "hero.atlas").unwrap();
+
+    // Generous budget (1024 KB) -> PASS
+    let ok = Command::new(bin)
+        .args(["budget", in_p.to_str().unwrap(), "--max-vram-kb", "1024", "--json"])
+        .output()
+        .expect("run budget pass");
+    assert!(ok.status.success(), "budget pass failed: {}", String::from_utf8_lossy(&ok.stderr));
+    let jv = parse_json(&String::from_utf8_lossy(&ok.stdout)).unwrap();
+    assert_eq!(jv.get("passed").and_then(|v| v.as_bool()), Some(true));
+    let r0 = &jv.get("results").and_then(|v| v.as_array()).unwrap()[0];
+    let bj = r0.get("budget").unwrap();
+    assert_eq!(bj.get("vramRgba8Bytes").and_then(|v| v.as_i64()), Some(512 * 256 * 4));
+    assert_eq!(bj.get("vramAstc4x4Bytes").and_then(|v| v.as_i64()), Some(128 * 64 * 16));
+
+    // Tight budget (256 KB < 512 KB) -> FAIL with non-zero exit code!
+    let fail = Command::new(bin)
+        .args(["budget", in_p.to_str().unwrap(), "--max-vram-kb", "256", "--json"])
+        .output()
+        .expect("run budget fail");
+    assert!(!fail.status.success(), "over-budget rig must return non-zero exit code");
+
+    let _ = fs::remove_dir_all(&dir);
+}

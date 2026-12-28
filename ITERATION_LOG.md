@@ -619,3 +619,16 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **962 KB** (`985,168 B`, `<= 970 KB`), `release` (full): **1,126 KB** (`1,153,008 B`, `<= 1.14 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **163/163 full tests** (125 unit + 29 E2E integration + 9 stress/fuzz) & **125/125 lite tests** (117 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.22 — Multi-Clip Combo Sequencer (`tendo concat`) & Mobile RAM/VRAM Budget Auditor (`tendo budget`)
+- **Multi-Clip Combo & Cutscene Sequencer (`concat_clips` + `tendo concat`) (`src/animation.rs`, `src/main.rs`)**:
+  - Forms the exact mathematical inverse of `slice_clip`: with `crossfade_s == 0.0`, stitches arbitrary animation sequences head-to-tail across all bone/slot/constraint/deform/`drawOrder`/event timelines (coalescing coincident boundary keyframes so slicing `[0..m]` + `[m..T]` and rejoining via `concat_clips` reproduces the original animation within `< 1e-3` across all frames, while holding silent bones cleanly at rest!).
+  - With `crossfade_s > 0.0`, inserts smooth shortest-arc [`blend_local_poses`] transition bridges between adjacent segments (verified passing cleanly through `±180°` across `+170° → -170°` seams without reverse flipping).
+  - Wired CLI `tendo concat <in.tendo|json|skel> --clips <a,b,c> [--crossfade 0.0] --name <combo> [--only] [--spine-version 3.8|4.2] --out <out.json|skel>`.
+- **Mobile Runtime RAM & GPU VRAM Budget Auditor (`RigBudgetReport`, `estimate_rig_budget` + `tendo budget`) (`src/eval.rs`, `src/main.rs`)**:
+  - Computes exact skeleton RAM (`skeletonRamBytes`), animation keyframe RAM (`animationRamBytes`), worst-case active skin mesh vertex/triangle counts (`maxMeshVertices`, `maxMeshTriangles`), GPU Draw-Call estimate, and texture VRAM across uncompressed **RGBA8**, **1.33× Mipmapped RGBA8**, and **8 bpp ASTC 4×4**; exposed as `"budget"` inside `tendo inspect --json`.
+  - Added CI gate command `tendo budget <file_or_dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]` returning non-zero exit code when any rig exceeds VRAM or RAM limits.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **978 KB** (`1,001,776 B`, `<= 980 KB`), `release` (full): **1,126 KB** (`1,153,104 B`, `<= 1.15 MB`, **0 KB growth** vs `v4.5.21`!).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **169/169 full tests** (129 unit + 31 E2E integration + 9 stress/fuzz) & **129/129 lite tests** (121 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
