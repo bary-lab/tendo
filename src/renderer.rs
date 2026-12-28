@@ -731,7 +731,7 @@ fn rasterize_clip_mask(poly: &[Vec2], w: usize, h: usize, mask: &mut Vec<u8>) {
         if xs.len() < 2 {
             continue;
         }
-        xs.sort_by(|a, b| a.total_cmp(b));
+        crate::math::compact_sort_f32(&mut xs);
         let row = y * w;
         for pair in xs.chunks_exact(2) {
             let x_start = (pair[0].floor().max(0.0) as usize).min(w);

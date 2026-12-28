@@ -398,7 +398,7 @@ fn serialize_skin(skel: &SkeletonData, skin: &Skin) -> JsonValue {
             .filter(|((sname, _), _)| sname == &sd.name)
             .map(|((_, aname), att)| (aname, att))
             .collect();
-        matching.sort_by(|a, b| a.0.cmp(b.0));
+        crate::math::compact_sort_by(&mut matching, |a, b| a.0.cmp(b.0));
 
         for (aname, att) in matching {
             let att_json = match att {
@@ -784,7 +784,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
 
     if !bone_timelines.is_empty() {
         let mut b_indices: Vec<usize> = bone_timelines.keys().copied().collect();
-        b_indices.sort_unstable();
+        crate::math::compact_sort(&mut b_indices);
         let entries: Vec<(String, JsonValue)> = b_indices
             .into_iter()
             .filter_map(|bi| {
@@ -865,7 +865,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
     }
     if !slot_timelines.is_empty() {
         let mut s_indices: Vec<usize> = slot_timelines.keys().copied().collect();
-        s_indices.sort_unstable();
+        crate::math::compact_sort(&mut s_indices);
         let entries: Vec<(String, JsonValue)> = s_indices
             .into_iter()
             .filter_map(|si| {
@@ -918,7 +918,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             .iter()
             .flat_map(|g| g.frames.iter().map(|f| f.time))
             .collect();
-        times.sort_by(|a, b| a.total_cmp(b));
+        crate::math::compact_sort_f32(&mut times);
         times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
 
         let mut keys = Vec::with_capacity(times.len());
@@ -959,11 +959,11 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
         let mut slot_entries: Vec<(String, JsonValue)> = by_slot
             .into_iter()
             .map(|(s, mut atts)| {
-                atts.sort_by(|a, b| a.0.cmp(&b.0));
+                crate::math::compact_sort_by(&mut atts, |a, b| a.0.cmp(&b.0));
                 (s, JsonValue::Object(atts))
             })
             .collect();
-        slot_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::math::compact_sort_by(&mut slot_entries, |a, b| a.0.cmp(&b.0));
         anim_obj.push((
             if v38 { "deform" } else { "attachments" }.into(),
             JsonValue::obj(vec![("default", JsonValue::Object(slot_entries))]),
@@ -1003,7 +1003,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             .chain(clip.path_spacing.iter().map(|t| t.path_index))
             .chain(clip.path_mix.iter().map(|t| t.path_index))
             .collect();
-        p_idxs.sort_unstable();
+        crate::math::compact_sort(&mut p_idxs);
         p_idxs.dedup();
         let mut path_entries = Vec::new();
         for pi in p_idxs {
@@ -1086,7 +1086,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
     // 4c. Physics constraint timelines (Spine 4.2 only; omitted in Spine 3.8)
     if !v38 && !clip.physics.is_empty() {
         let mut ph_idxs: Vec<usize> = clip.physics.iter().map(|t| t.physics_index).collect();
-        ph_idxs.sort_unstable();
+        crate::math::compact_sort(&mut ph_idxs);
         ph_idxs.dedup();
         let mut phys_entries = Vec::new();
         for pi in ph_idxs {

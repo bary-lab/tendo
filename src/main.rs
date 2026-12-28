@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use tendo::animation::{
     AnimationState, TrackEntry, bake_physics_to_keyframes, bake_transition_clip, compose_skins,
     event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet, extract_frame_hitboxes,
-    format_event_cue_sheet_csv, heal_loop_seam, mirror_rig_x, optimize_rig, retarget_animation,
-    retime_clip, scale_rig,
+    filter_clips, format_event_cue_sheet_csv, heal_loop_seam, merge_clips, mirror_rig_x,
+    optimize_rig, retarget_animation, retime_clip, scale_rig,
 };
 use tendo::atlas::{scale_atlas, unpack_atlas_file};
 use tendo::autorig::infer_auto_rig_from_path;
@@ -65,6 +65,7 @@ USAGE:
   tendo retarget     <src.tendo|json|skel> --onto <dst.tendo|json|skel> [--clip <name>] [--map <a=b,c=d>] [--scale-translations] --out <out.json|skel> [--json]
   tendo scale        <in.tendo|json|skel> --factor <0.5> [--atlas <in.atlas>] --out <out.json|skel>
   tendo bake-physics <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out.json|skel> [--json]
+  tendo merge-clips  <base> --from <extra1> [--from <extra2>...] [--overwrite] [--keep <a,b>] [--drop <c>] --out <out.json|skel> [--json]
   tendo rig-svg      <in.tendo|json|skel> [--clip <name>] [--time 0.0] --out <rig.svg>
   tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
   tendo hitboxes     <in.tendo|json|skel> [--clip <name>] [--fps 30] [--out hitboxes.json]
@@ -505,7 +506,7 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         ssaa,
         ..Default::default()
     };
-    let title = format!("SPINE | {} :: {}", stem.to_uppercase(), clip.name.to_uppercase());
+    let title = format!("SPINE | {} :: {}", stem.to_ascii_uppercase(), clip.name.to_ascii_uppercase());
     export_clip_outputs(
         &rig,
         &atlas,
@@ -1166,6 +1167,48 @@ fn run_bake_physics(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_merge_clips(args: &[String]) -> Result<(), String> {
+    let base_path = args.first().ok_or(
+        "usage: tendo merge-clips <base> --from <extra1> [--from <extra2>...] [--overwrite] [--keep <a,b>] [--drop <c>] --out <out> [--json]",
+    )?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let overwrite = has_flag(args, "--overwrite");
+    let as_json = has_flag(args, "--json");
+    let v38 = parse_spine_v38(args)?;
+
+    let from_paths: Vec<&str> = args
+        .windows(2)
+        .filter(|w| w[0] == "--from")
+        .map(|w| w[1].as_str())
+        .collect();
+    let keep: Vec<&str> = flag_value(args, "--keep")
+        .map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    let drop: Vec<&str> = flag_value(args, "--drop")
+        .map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+
+    let (base_rig, _) = load_rig_for_inspection(base_path, args)?;
+    let mut donor_rigs = Vec::with_capacity(from_paths.len());
+    for fp in &from_paths {
+        let (r, _) = load_rig_for_inspection(fp, args)?;
+        donor_rigs.push(r);
+    }
+    let donor_refs: Vec<&tendo::animation::RigAsset> = donor_rigs.iter().collect();
+    let (mut merged, mut report) = merge_clips(&base_rig, &donor_refs, overwrite)?;
+    if !keep.is_empty() || !drop.is_empty() {
+        merged = filter_clips(&merged, &keep, &drop)?;
+        report.total_clips = merged.animations.len();
+    }
+    let sz = write_rig_output_ver(&merged, out_path, v38)?;
+    if as_json {
+        println!("{}", report.to_json().to_json_string(true));
+    } else {
+        println!("merge-clips -> {out_path} ({}, {sz} B)", report.format_human());
+    }
+    Ok(())
+}
+
 fn run_rig_svg(args: &[String]) -> Result<(), String> {
     let input_path = args
         .first()
@@ -1191,7 +1234,7 @@ fn collect_rig_files(p: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), 
         .map_err(|e| format!("read_dir {}: {e}", p.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
-    entries.sort();
+    tendo::math::compact_sort(&mut entries);
     for entry in entries {
         if entry.is_dir() {
             collect_rig_files(&entry, out)?;
@@ -1401,8 +1444,8 @@ fn export_one_showcase(
         );
         let title = format!(
             "{} | {} ({}F SSAA2X)",
-            name.to_uppercase(),
-            clip.name.to_uppercase(),
+            name.to_ascii_uppercase(),
+            clip.name.to_ascii_uppercase(),
             sheet_frames
         );
         let sheet = compose_contact_sheet(&frames, 4, &title, sheet_frames as f32 / clip.duration);
@@ -1747,6 +1790,7 @@ fn main() -> ExitCode {
         "retarget" => run_retarget(&args[1..]),
         "scale" => run_scale(&args[1..]),
         "bake-physics" => run_bake_physics(&args[1..]),
+        "merge-clips" => run_merge_clips(&args[1..]),
         "rig-svg" => run_rig_svg(&args[1..]),
         "events" => run_events(&args[1..]),
         "hitboxes" => run_hitboxes(&args[1..]),

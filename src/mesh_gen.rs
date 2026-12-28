@@ -182,7 +182,7 @@ pub fn generate_mesh_from_image(img: &RgbaImage, cfg: &MeshGenConfig) -> Generat
             if a >= 12.0 { Some((a, lp)) } else { None }
         })
         .collect();
-    islands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    crate::math::compact_sort_by(&mut islands, |a, b| b.0.total_cmp(&a.0));
 
     let mut outer_islands: Vec<Vec<Vec2>> = Vec::new();
     for (_area, lp) in islands {
@@ -348,7 +348,7 @@ pub fn marching_squares_contours(mask: &[bool], w: usize, h: usize) -> Vec<Vec<V
     let mut visited_edges: HashSet<(GridPt, GridPt)> = HashSet::new();
     let mut loops = Vec::new();
     let mut keys: Vec<GridPt> = next_map.keys().copied().collect();
-    keys.sort_unstable();
+    crate::math::compact_sort(&mut keys);
 
     for start in keys {
         let Some(targets) = next_map.get(&start) else {
@@ -550,7 +550,7 @@ fn convex_hull_ccw(points: &[Vec2]) -> Vec<Vec2> {
         return points.to_vec();
     }
     let mut pts = points.to_vec();
-    pts.sort_by(|a, b| {
+    crate::math::compact_sort_by(&mut pts, |a, b| {
         a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
     });
     pts.dedup_by(|a, b| a.distance_sq(*b) < 1e-6);

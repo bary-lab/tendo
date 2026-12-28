@@ -1030,7 +1030,9 @@ pub fn extract_html_anim_events(clip: &AnimationClip, anim_frame_count: usize) -
             }
         })
         .collect();
-    out.sort_by(|a, b| a.frame.cmp(&b.frame).then_with(|| a.time.total_cmp(&b.time)));
+    crate::math::compact_sort_stable_by(&mut out, |a, b| {
+        a.frame.cmp(&b.frame).then_with(|| a.time.total_cmp(&b.time))
+    });
     out
 }
 
@@ -1083,7 +1085,7 @@ pub fn build_html_inspector_bundle(
             frame_count: n_frames,
         });
         let mut skin_names: Vec<String> = rig.skeleton.skins.iter().map(|s| s.name.clone()).collect();
-        skin_names.sort();
+        crate::math::compact_sort(&mut skin_names);
         for sname in skin_names {
             let off = all_frames.len();
             let skin_poses: Vec<SkeletonPose> = base_poses
@@ -2080,7 +2082,7 @@ fn build_median_cut_palette(frames: &[RgbaImage], max_colors: usize) -> Vec<[u8;
             break;
         }
         let mut bucket = buckets.swap_remove(idx);
-        bucket.sort_unstable_by_key(|rgb| rgb[best_ch]);
+        crate::math::compact_sort_by(&mut bucket, |a, b| a[best_ch].cmp(&b[best_ch]));
         let mid = bucket.len() / 2;
         let right = bucket.split_off(mid);
         buckets.push(bucket);

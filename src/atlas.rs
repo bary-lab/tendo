@@ -687,7 +687,7 @@ pub fn pack_atlas(
     }
 
     // Sort largest area / longest edge first for tighter MaxRects packing
-    preps.sort_by(|a, b| {
+    crate::math::compact_sort_by(&mut preps, |a, b| {
         let sa = (a.img.width.max(a.img.height), a.img.width * a.img.height);
         let sb = (b.img.width.max(b.img.height), b.img.width * b.img.height);
         sb.cmp(&sa)
@@ -706,7 +706,9 @@ pub fn pack_atlas(
             }
         }
     }
-    candidates.sort_by_key(|&(w, h)| (w as u64) * (h as u64));
+    crate::math::compact_sort_by(&mut candidates, |&(aw, ah), &(bw, bh)| {
+        ((aw as u64) * (ah as u64)).cmp(&((bw as u64) * (bh as u64)))
+    });
 
     type Placement = (usize, u32, u32, bool);
     let mut chosen: Option<(u32, u32, Vec<Placement>)> = None;

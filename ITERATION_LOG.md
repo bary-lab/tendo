@@ -555,3 +555,17 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **995 KB** (`1,018,816 B`, `<= 995 KB`; `__DATA_CONST` held at `32,768 B`), `release` (full): **1,159 KB** (`1,186,672 B`, `<= 1.19 MB`, **0 KB growth** vs `v4.5.15`!).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **136/136 full tests** (106 unit + 21 E2E integration + 9 stress/fuzz) & **106/106 lite tests** (98 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.17 — Collaborative Multi-Animator Clip Merger (`tendo merge-clips`) + `-98 KB` Lossless Binary Slimming (`897 KB` Lite!)
+- **Multi-Animator Collaborative Clip Library Merger & Subpack Pruner (`merge_clips`, `filter_clips` + `tendo merge-clips`) (`src/animation.rs`, `src/main.rs`)**:
+  - Implemented `MergeClipsReport`, `merge_clips(base, donors, overwrite) -> Result<(RigAsset, MergeClipsReport), String>`, and `filter_clips(rig, keep, drop) -> Result<RigAsset, String>` to eliminate Git merge conflicts when multiple animators author clips on the same character in parallel (`hero_locomotion`, `hero_combat`, `hero_cutscene`).
+  - Validates shared skeleton compatibility, merges missing `EventData` definitions, remaps all bone/slot/constraint/deform/`drawOrder` timeline indices precisely onto the base skeleton, protects duplicate clip names by default (or replaces via `--overwrite`), and supports `--keep <a,b>` / `--drop <c>` DLC/cutscene subpack pruning.
+  - Wired CLI `tendo merge-clips <base> --from <extra1> [--from <extra2>...] [--overwrite] [--keep <a,b>] [--drop <c>] [--spine-version 3.8|4.2] --out <out.json|skel> [--json]`.
+- **Major Lossless Mach-O Binary Slimming (`-98 KB` on BOTH `release-lite` & `release`!)**:
+  - Replaced remaining Unicode `.to_uppercase()` / `char::is_whitespace` calls in `src/main.rs` and `src/dsl.rs` with ASCII equivalents (`to_ascii_uppercase` / `is_ascii_whitespace`).
+  - Linker-map (`-Wl,-map`) audit uncovered **110.9 KB across 322 symbols** of monomorphized `core::slice::sort` driftsort/quicksort bloat across 50 small-collection sort sites; replaced all production slice sorts with zero-allocation, zero-unwrap `compact_sort_by` (Ciura Shellsort), `compact_sort_stable_by` (insertion sort), `compact_sort`, and `compact_sort_f32` in `src/math.rs`, recovering **-100,064 B (-98 KB)** on `release-lite` (back **under 900 KB**!) and **-100,096 B (-98 KB)** on `release` (full), while also speeding up LTO release builds!
+- **Verified Footprint & Tests (140 Full Tests Milestone!)**:
+  - `release-lite`: **897 KB** (`918,752 B`, down `-98 KB` from `995 KB` in `v4.5.16`, beating `<= 965 KB` stretch goal by `68 KB`!).
+  - `release` (full): **1,061 KB** (`1,086,608 B`, down `-98 KB` from `1,159 KB` in `v4.5.16`!).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **140/140 full tests** (109 unit + 22 E2E integration + 9 stress/fuzz) & **109/109 lite tests** (101 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

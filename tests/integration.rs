@@ -2190,3 +2190,91 @@ fn cli_spine_38_export_and_validate_ci_gate_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_merge_clips_multi_from_overwrite_keep_drop_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::skeleton::{BoneData, SkeletonData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4517_merge_clips");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mk_skel = |swap: bool| {
+        let mut s = SkeletonData::new("hero");
+        let r = s.add_bone(BoneData::new("root", None));
+        if swap {
+            s.add_bone(BoneData::new("leg", Some(r)).with_length(30.0));
+            s.add_bone(BoneData::new("arm", Some(r)).with_length(25.0));
+        } else {
+            s.add_bone(BoneData::new("arm", Some(r)).with_length(25.0));
+            s.add_bone(BoneData::new("leg", Some(r)).with_length(30.0));
+        }
+        s.compute_bind_poses();
+        s
+    };
+
+    let mut c_idle = AnimationClip::new("idle", 1.0, true);
+    c_idle.add_rotate(1, vec![ScalarKeyframe::new(0.0, 5.0, Curve::Linear)]);
+    let base_rig = RigAsset { skeleton: mk_skel(false), constraints: ConstraintRig::default(), physics_chains: Vec::new(), animations: vec![c_idle] };
+
+    // Animator 1 (swapped bone order!): `run` on leg(1->base 2) + duplicate `idle`
+    let mut c_run = AnimationClip::new("run", 0.8, true);
+    c_run.add_rotate(1, vec![ScalarKeyframe::new(0.4, 35.0, Curve::Linear)]);
+    let mut c_dup = AnimationClip::new("idle", 1.0, true);
+    c_dup.add_rotate(2, vec![ScalarKeyframe::new(0.0, 88.0, Curve::Linear)]);
+    let loco_rig = RigAsset { skeleton: mk_skel(true), constraints: ConstraintRig::default(), physics_chains: Vec::new(), animations: vec![c_run, c_dup] };
+
+    // Animator 2: `slash` + `debug_temp`
+    let mut c_slash = AnimationClip::new("slash", 0.5, false);
+    c_slash.add_rotate(1, vec![ScalarKeyframe::new(0.25, -60.0, Curve::Linear)]);
+    let c_dbg = AnimationClip::new("debug_temp", 0.2, false);
+    let combat_rig = RigAsset { skeleton: mk_skel(false), constraints: ConstraintRig::default(), physics_chains: Vec::new(), animations: vec![c_slash, c_dbg] };
+
+    let base_p = dir.join("base.json");
+    let loco_p = dir.join("loco.json");
+    let combat_p = dir.join("combat.json");
+    let out_skel = dir.join("merged.skel");
+    fs::write(&base_p, export_spine_json_value(&base_rig).to_json_string(true)).unwrap();
+    fs::write(&loco_p, export_spine_json_value(&loco_rig).to_json_string(true)).unwrap();
+    fs::write(&combat_p, export_spine_json_value(&combat_rig).to_json_string(true)).unwrap();
+
+    let out = Command::new(bin)
+        .args([
+            "merge-clips",
+            base_p.to_str().unwrap(),
+            "--from",
+            loco_p.to_str().unwrap(),
+            "--from",
+            combat_p.to_str().unwrap(),
+            "--drop",
+            "debug_temp",
+            "--out",
+            out_skel.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tendo merge-clips");
+    assert!(out.status.success(), "merge-clips failed: {}", String::from_utf8_lossy(&out.stderr));
+    let jv = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(jv.get("totalClips").and_then(|v| v.as_i64()), Some(3));
+    assert_eq!(jv.get("skippedDuplicates").and_then(|v| v.as_array()).map(<[_]>::len), Some(1));
+
+    let loaded = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "m").unwrap();
+    assert_eq!(loaded.animations.len(), 3);
+    assert!(loaded.find_animation("debug_temp").is_none());
+    let run_i = loaded.find_animation("run").unwrap();
+    // Remapped to base `leg` (index 2)!
+    assert_eq!(loaded.animations[run_i].bone_rotate[0].bone_index, 2);
+    assert!((loaded.animations[run_i].bone_rotate[0].frames[0].value - 35.0).abs() < 1e-4);
+    // Original `idle` protected (5.0, not 88.0)
+    let idle_i = loaded.find_animation("idle").unwrap();
+    assert!((loaded.animations[idle_i].bone_rotate[0].frames[0].value - 5.0).abs() < 1e-4);
+
+    let _ = fs::remove_dir_all(&dir);
+}

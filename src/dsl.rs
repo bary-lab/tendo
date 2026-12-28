@@ -1171,7 +1171,7 @@ fn parse_hitbox_pts(line: &str, line_no: usize) -> Result<(Vec<Vec2>, String), S
             .ok_or_else(|| line_err(line_no, "unclosed '[' in hitbox pts="))?;
         (&after_lb[..end_rb], &after_lb[end_rb + 1..])
     } else {
-        let end_ws = after.find(char::is_whitespace).unwrap_or(after.len());
+        let end_ws = after.find(|c: char| c.is_ascii_whitespace()).unwrap_or(after.len());
         (&after[..end_ws], &after[end_ws..])
     };
 
@@ -1812,7 +1812,7 @@ pub fn compile_dsl(
             continue;
         }
         let mut x_keys: Vec<f32> = dg.entries.iter().map(|(x, _, _)| *x).collect();
-        x_keys.sort_by(|a, b| a.total_cmp(b));
+        crate::math::compact_sort_f32(&mut x_keys);
         x_keys.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
 
         let mut y_keys: Vec<f32> = if dg.param_y.is_some() {
@@ -1820,7 +1820,7 @@ pub fn compile_dsl(
         } else {
             vec![0.0]
         };
-        y_keys.sort_by(|a, b| a.total_cmp(b));
+        crate::math::compact_sort_f32(&mut y_keys);
         y_keys.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
 
         let nx = x_keys.len();
@@ -2045,7 +2045,7 @@ pub fn compile_dsl(
                 .push(AttachmentKeyframe::new(ak.time, ak.attachment.clone()));
         }
         let mut att_slots: Vec<usize> = att_groups.keys().copied().collect();
-        att_slots.sort_unstable();
+        crate::math::compact_sort(&mut att_slots);
         for si in att_slots {
             if let Some(frames) = att_groups.remove(&si) {
                 clip.add_slot_attachment(si, frames);

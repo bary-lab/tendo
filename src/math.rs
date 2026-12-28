@@ -714,6 +714,78 @@ pub fn eval_cubic_bezier_easing(cx1: f32, cy1: f32, cx2: f32, cy2: f32, x: f32) 
     sample_y(u)
 }
 
+/// Compact, zero-allocation Shellsort (Ciura gap sequence) avoiding `core::slice::sort`'s
+/// multi-KB monomorphized driftsort/quicksort bloat across dozens of small element types.
+#[doc(hidden)]
+#[inline(never)]
+pub fn compact_sort_by<T, F>(slice: &mut [T], mut cmp: F)
+where
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    let n = slice.len();
+    if n < 2 {
+        return;
+    }
+    const GAPS: [usize; 10] = [3937, 1750, 701, 301, 132, 57, 23, 10, 4, 1];
+    for &gap in &GAPS {
+        if gap >= n {
+            continue;
+        }
+        for i in gap..n {
+            let mut j = i;
+            while j >= gap {
+                let ord = match (slice.get(j - gap), slice.get(j)) {
+                    (Some(a), Some(b)) => cmp(a, b),
+                    _ => break,
+                };
+                if ord != std::cmp::Ordering::Greater {
+                    break;
+                }
+                slice.swap(j - gap, j);
+                j -= gap;
+            }
+        }
+    }
+}
+
+/// Compact, strictly stable insertion sort for small slices (keyframes, bones, slots, tracks).
+/// Preserves relative order of equal keys and runs in `O(n)` on already-sorted slices.
+#[doc(hidden)]
+#[inline(never)]
+pub fn compact_sort_stable_by<T, F>(slice: &mut [T], mut cmp: F)
+where
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    let n = slice.len();
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 {
+            let ord = match (slice.get(j - 1), slice.get(j)) {
+                (Some(a), Some(b)) => cmp(a, b),
+                _ => break,
+            };
+            if ord != std::cmp::Ordering::Greater {
+                break;
+            }
+            slice.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+/// Compact ascending `Ord` sort shared per element type.
+#[doc(hidden)]
+pub fn compact_sort<T: Ord>(slice: &mut [T]) {
+    compact_sort_by(slice, Ord::cmp);
+}
+
+/// Compact ascending `f32::total_cmp` sort shared across all `f32` slices.
+#[doc(hidden)]
+#[inline(never)]
+pub fn compact_sort_f32(slice: &mut [f32]) {
+    compact_sort_by(slice, f32::total_cmp);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

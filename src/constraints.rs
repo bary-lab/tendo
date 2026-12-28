@@ -759,7 +759,7 @@ impl ConstraintRig {
         for (i, c) in self.path.iter().enumerate() {
             ordered.push((c.order, Entry::Path(i)));
         }
-        ordered.sort_by_key(|&(ord, _)| ord);
+        crate::math::compact_sort_stable_by(&mut ordered, |a, b| a.0.cmp(&b.0));
 
         for (_, entry) in ordered {
             match entry {

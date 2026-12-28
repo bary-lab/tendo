@@ -1241,7 +1241,7 @@ pub fn inspect_rig_with_atlas(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> R
             unique_events.push(ev.name.as_str());
         }
     }
-    unique_events.sort_unstable();
+    crate::math::compact_sort(&mut unique_events);
     unique_events.dedup();
 
     let animations = rig
@@ -1667,7 +1667,7 @@ fn collect_constraint_labels(rig: &RigAsset) -> Vec<String> {
     for c in &rig.physics_chains {
         v.push(format!("secondary_physics:{}", c.name));
     }
-    v.sort();
+    crate::math::compact_sort(&mut v);
     v.dedup();
     v
 }
@@ -1679,7 +1679,7 @@ fn collect_mesh_counts(rig: &RigAsset) -> Vec<(&str, &str, usize, usize)> {
             out.push((slot.as_str(), att.as_str(), m.vertices.len(), m.triangles.len()));
         }
     }
-    out.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    crate::math::compact_sort_by(&mut out, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     out
 }
 
@@ -1834,8 +1834,8 @@ pub fn diff_rigs(old: &RigAsset, new: &RigAsset) -> RigDiff {
         .filter(|s| !new_info.skin_names.contains(s))
         .cloned()
         .collect();
-    skins_added.sort();
-    skins_removed.sort();
+    crate::math::compact_sort(&mut skins_added);
+    crate::math::compact_sort(&mut skins_removed);
 
     // 6. Animations
     let mut anims_added = Vec::new();

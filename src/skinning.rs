@@ -272,7 +272,7 @@ pub fn auto_bind_weights(
         if pairs.is_empty() {
             pairs.push((bone_indices[nearest_bone[vi]], 1.0));
         }
-        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        crate::math::compact_sort_stable_by(&mut pairs, |a, b| b.1.total_cmp(&a.1));
         pairs.truncate(max_k);
 
         let sum: f32 = pairs.iter().map(|&(_, w)| w).sum();
@@ -456,7 +456,7 @@ pub fn smooth_mesh_weights(skel: &SkeletonData, mesh: &mut MeshAttachment, passe
                     add(&mut accum, bw.bone_index, bw.weight * nb_factor);
                 }
             }
-            accum.sort_by(|a, b| b.1.total_cmp(&a.1));
+            crate::math::compact_sort_stable_by(&mut accum, |a, b| b.1.total_cmp(&a.1));
             accum.truncate(4);
             let sum: f32 = accum.iter().map(|&(_, w)| w).sum();
             let inv_sum = if sum > 1e-8 { 1.0 / sum } else { 1.0 };

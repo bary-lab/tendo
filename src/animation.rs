@@ -363,7 +363,7 @@ impl DrawOrderKeyframe {
             return Self::reset(time);
         }
         let mut sorted = offsets.to_vec();
-        sorted.sort_by_key(|&(slot_idx, _)| slot_idx);
+        crate::math::compact_sort_by(&mut sorted, |a, b| a.0.cmp(&b.0));
         sorted.dedup_by_key(|p| p.0);
 
         let mut draw_order: Vec<Option<usize>> = vec![None; slot_count];
@@ -458,7 +458,7 @@ impl DrawOrderKeyframe {
                 offsets.push((slot_idx, pos as i32 - slot_idx as i32));
             }
         }
-        offsets.sort_by_key(|&(slot_idx, _)| slot_idx);
+        crate::math::compact_sort_by(&mut offsets, |a, b| a.0.cmp(&b.0));
         offsets
     }
 }
@@ -527,7 +527,7 @@ impl AnimationClip {
         property: PhysicsProperty,
         mut frames: Vec<ScalarKeyframe>,
     ) {
-        frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        crate::math::compact_sort_stable_by(&mut frames, |a, b| a.time.total_cmp(&b.time));
         self.physics.push(PhysicsTimeline {
             physics_index,
             property,
@@ -575,19 +575,19 @@ impl AnimationClip {
     }
 
     pub fn add_path_position(&mut self, path_index: usize, mut frames: Vec<ScalarKeyframe>) {
-        frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        crate::math::compact_sort_stable_by(&mut frames, |a, b| a.time.total_cmp(&b.time));
         self.path_position
             .push(PathPositionTimeline { path_index, frames });
     }
 
     pub fn add_path_spacing(&mut self, path_index: usize, mut frames: Vec<ScalarKeyframe>) {
-        frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        crate::math::compact_sort_stable_by(&mut frames, |a, b| a.time.total_cmp(&b.time));
         self.path_spacing
             .push(PathSpacingTimeline { path_index, frames });
     }
 
     pub fn add_path_mix(&mut self, path_index: usize, mut frames: Vec<PathMixKeyframe>) {
-        frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        crate::math::compact_sort_stable_by(&mut frames, |a, b| a.time.total_cmp(&b.time));
         self.path_mix
             .push(PathMixTimeline { path_index, frames });
     }
@@ -608,9 +608,9 @@ impl AnimationClip {
             .find(|tl| tl.slot_index == slot_index)
         {
             existing.frames.append(&mut frames);
-            existing.frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+            crate::math::compact_sort_stable_by(&mut existing.frames, |a, b| a.time.total_cmp(&b.time));
         } else {
-            frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+            crate::math::compact_sort_stable_by(&mut frames, |a, b| a.time.total_cmp(&b.time));
             self.slot_attachment
                 .push(SlotAttachmentTimeline { slot_index, frames });
         }
@@ -618,12 +618,12 @@ impl AnimationClip {
 
     pub fn add_draw_order(&mut self, kf: DrawOrderKeyframe) {
         self.draw_order.push(kf);
-        self.draw_order.sort_by(|a, b| a.time.total_cmp(&b.time));
+        crate::math::compact_sort_stable_by(&mut self.draw_order, |a, b| a.time.total_cmp(&b.time));
     }
 
     pub fn add_event(&mut self, ev: EventKeyframe) {
         self.events.push(ev);
-        self.events.sort_by(|a, b| a.time.total_cmp(&b.time));
+        crate::math::compact_sort_stable_by(&mut self.events, |a, b| a.time.total_cmp(&b.time));
     }
 
     /// Collect animation events firing between `(prev_time, cur_time]` (handles loop wrap-around
@@ -1209,7 +1209,7 @@ impl AnimationState {
             *existing = entry;
         } else {
             self.tracks.push(entry);
-            self.tracks.sort_by_key(|t| t.track_index);
+            crate::math::compact_sort_stable_by(&mut self.tracks, |a, b| a.track_index.cmp(&b.track_index));
         }
     }
 
@@ -2926,7 +2926,9 @@ pub fn extract_event_cue_sheet(
             continue;
         }
         let mut evs = clip.events.clone();
-        evs.sort_by(|a, b| a.time.total_cmp(&b.time).then_with(|| a.name.cmp(&b.name)));
+        crate::math::compact_sort_stable_by(&mut evs, |a, b| {
+            a.time.total_cmp(&b.time).then_with(|| a.name.cmp(&b.name))
+        });
         for ev in evs {
             let audio = rig
                 .skeleton
@@ -3196,6 +3198,41 @@ pub fn retarget_animation(
             new_clip.blendshapes.push(tl.clone());
             transferred += 1;
         }
+    }
+    for tl in &src_clip.deforms {
+        if dst_skel.find_slot(&tl.slot_name).is_some() {
+            new_clip.deforms.push(tl.clone());
+            transferred += 1;
+        }
+    }
+    if !src_clip.draw_order.is_empty() {
+        let dst_n = dst_skel.slots.len();
+        for dk in &src_clip.draw_order {
+            let mapped = match &dk.order {
+                None => DrawOrderKeyframe::reset(dk.time),
+                Some(ord) => {
+                    let mut out_ord = Vec::with_capacity(dst_n);
+                    let mut seen = vec![false; dst_n];
+                    for &ssi in ord {
+                        if let Some(dsi) = map_slot(ssi)
+                            && let Some(flag) = seen.get_mut(dsi)
+                            && !*flag
+                        {
+                            *flag = true;
+                            out_ord.push(dsi);
+                        }
+                    }
+                    for (dsi, &used) in seen.iter().enumerate() {
+                        if !used {
+                            out_ord.push(dsi);
+                        }
+                    }
+                    DrawOrderKeyframe::new(dk.time, out_ord)
+                }
+            };
+            new_clip.draw_order.push(mapped);
+        }
+        transferred += 1;
     }
     for tl in &src_clip.ik_mix {
         if let Some(src_ik) = src_rig.constraints.ik.get(tl.ik_index)
@@ -3668,7 +3705,7 @@ pub fn bake_physics_to_keyframes(
             phys_bones.push(pc.bone_index);
         }
     }
-    phys_bones.sort_unstable();
+    crate::math::compact_sort(&mut phys_bones);
     phys_bones.dedup();
 
     let mut out = rig.clone();
@@ -3798,6 +3835,119 @@ pub fn bake_physics_to_keyframes(
             stripped_physics: strip_physics,
         },
     ))
+}
+
+/// Telemetry returned by [`merge_clips`].
+#[derive(Debug, Clone)]
+pub struct MergeClipsReport {
+    pub added: Vec<String>,
+    pub overwritten: Vec<String>,
+    pub skipped_duplicates: Vec<String>,
+    pub skipped_bones: Vec<String>,
+    pub total_clips: usize,
+}
+
+impl MergeClipsReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        let to_arr = |v: &[String]| {
+            JsonValue::Array(v.iter().cloned().map(JsonValue::String).collect())
+        };
+        JsonValue::obj(vec![
+            ("added", to_arr(&self.added)),
+            ("overwritten", to_arr(&self.overwritten)),
+            ("skippedDuplicates", to_arr(&self.skipped_duplicates)),
+            ("skippedBones", to_arr(&self.skipped_bones)),
+            ("totalClips", JsonValue::int(self.total_clips as i64)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "added={} overwritten={} skipped={} total={}",
+            self.added.len(),
+            self.overwritten.len(),
+            self.skipped_duplicates.len(),
+            self.total_clips
+        )
+    }
+}
+
+/// Merge animation clips from one or more donor rigs (e.g. parallel animators working on combat,
+/// locomotion, and cutscenes) into `base` with exact bone/slot/constraint index remapping.
+/// Duplicate clip names are protected by default unless `overwrite == true`.
+pub fn merge_clips(
+    base: &RigAsset,
+    donors: &[&RigAsset],
+    overwrite: bool,
+) -> Result<(RigAsset, MergeClipsReport), String> {
+    let mut out = base.clone();
+    let mut added = Vec::new();
+    let mut overwritten = Vec::new();
+    let mut skipped_duplicates = Vec::new();
+    let mut skipped_bones: Vec<String> = Vec::new();
+
+    for (di, donor) in donors.iter().enumerate() {
+        let has_shared = donor
+            .skeleton
+            .bones
+            .iter()
+            .any(|b| out.skeleton.find_bone(&b.name).is_some());
+        if !has_shared {
+            return Err(format!(
+                "donor #{di} ('{}') shares 0 bones with base skeleton '{}'",
+                donor.skeleton.name, out.skeleton.name
+            ));
+        }
+        for clip in &donor.animations {
+            let exists = out.find_animation(&clip.name).is_some();
+            if exists && !overwrite {
+                skipped_duplicates.push(clip.name.clone());
+                continue;
+            }
+            let (next, rep) = retarget_animation(donor, &out, &clip.name, &[], false)?;
+            out = next;
+            for sb in rep.skipped_bones {
+                if !skipped_bones.contains(&sb) {
+                    skipped_bones.push(sb);
+                }
+            }
+            if exists {
+                overwritten.push(clip.name.clone());
+            } else {
+                added.push(clip.name.clone());
+            }
+        }
+    }
+
+    let total_clips = out.animations.len();
+    Ok((
+        out,
+        MergeClipsReport {
+            added,
+            overwritten,
+            skipped_duplicates,
+            skipped_bones,
+            total_clips,
+        },
+    ))
+}
+
+/// Filter a rig's animation clips by optional `keep` allow-list and/or `drop` deny-list.
+pub fn filter_clips(rig: &RigAsset, keep: &[&str], drop: &[&str]) -> Result<RigAsset, String> {
+    for &k in keep {
+        if rig.find_animation(k).is_none() {
+            return Err(format!("--keep animation '{k}' not found in rig '{}'", rig.skeleton.name));
+        }
+    }
+    let mut out = rig.clone();
+    if !keep.is_empty() {
+        out.animations.retain(|c| keep.contains(&c.name.as_str()));
+    }
+    if !drop.is_empty() {
+        out.animations.retain(|c| !drop.contains(&c.name.as_str()));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -5134,5 +5284,121 @@ mod tests {
         let qa = audit_motion_qa(&baked);
         assert!(!qa.loop_pop, "baked physics loop should have zero loop_pop: {qa:?}");
         assert!(qa.loop_seam_issues.is_empty());
+    }
+
+    #[test]
+    fn merge_clips_combines_parallel_animator_packs_and_protects_duplicates() {
+        // Base rig: root(0), torso(1), arm(2), leg(3) with `idle`
+        let mk_base = || {
+            let mut s = SkeletonData::new("hero");
+            let r = s.add_bone(BoneData::new("root", None));
+            let t = s.add_bone(BoneData::new("torso", Some(r)).with_length(30.0));
+            let _a = s.add_bone(BoneData::new("arm", Some(t)).with_length(25.0));
+            let _l = s.add_bone(BoneData::new("leg", Some(r)).with_length(35.0));
+            s.compute_bind_poses();
+            s
+        };
+        let mut base_clip = AnimationClip::new("idle", 1.0, true);
+        base_clip.add_rotate(1, vec![ScalarKeyframe::new(0.0, 5.0, Curve::Linear)]);
+        let base = RigAsset {
+            skeleton: mk_base(),
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![base_clip],
+        };
+
+        // Animator A donor: DIFFERENT bone ordering (leg before arm!) + `run` + duplicate `idle`
+        let mut s_a = SkeletonData::new("hero_locomotion");
+        let r = s_a.add_bone(BoneData::new("root", None));
+        let leg_a = s_a.add_bone(BoneData::new("leg", Some(r)).with_length(35.0));
+        let t = s_a.add_bone(BoneData::new("torso", Some(r)).with_length(30.0));
+        let _arm_a = s_a.add_bone(BoneData::new("arm", Some(t)).with_length(25.0));
+        s_a.compute_bind_poses();
+        let mut run = AnimationClip::new("run", 0.8, true);
+        run.add_rotate(leg_a, vec![ScalarKeyframe::new(0.4, 42.0, Curve::Linear)]);
+        let mut dup_idle = AnimationClip::new("idle", 1.0, true);
+        dup_idle.add_rotate(t, vec![ScalarKeyframe::new(0.0, 99.0, Curve::Linear)]);
+        let donor_a = RigAsset {
+            skeleton: s_a,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![run, dup_idle],
+        };
+
+        // Animator B donor: `slash` on `arm` + event
+        let mut s_b = mk_base();
+        let mut ev = crate::skeleton::EventData::new("hit");
+        ev.audio_path = Some("sfx/hit.wav".into());
+        s_b.events.push(ev);
+        let mut slash = AnimationClip::new("slash", 0.5, false);
+        slash.add_rotate(2, vec![ScalarKeyframe::new(0.25, -75.0, Curve::Linear)]);
+        slash.events.push(EventKeyframe::new(0.25, "hit"));
+        let donor_b = RigAsset {
+            skeleton: s_b,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![slash],
+        };
+
+        let (merged, rep) = merge_clips(&base, &[&donor_a, &donor_b], false).expect("merge_clips");
+        assert_eq!(rep.added, vec!["run", "slash"]);
+        assert_eq!(rep.skipped_duplicates, vec!["idle"]);
+        assert!(rep.overwritten.is_empty());
+        assert_eq!(rep.total_clips, 3);
+        // Original `idle` preserved (5.0, NOT overwritten by 99.0!)
+        assert!((merged.animations[0].bone_rotate[0].frames[0].value - 5.0).abs() < 1e-4);
+        // `run` remapped from donor_a leg index 1 -> base leg index 3!
+        let run_idx = merged.find_animation("run").expect("run");
+        assert_eq!(merged.animations[run_idx].bone_rotate[0].bone_index, 3);
+        assert!((merged.animations[run_idx].bone_rotate[0].frames[0].value - 42.0).abs() < 1e-4);
+        // `slash` event definition merged!
+        assert_eq!(merged.skeleton.events.len(), 1);
+    }
+
+    #[test]
+    fn merge_clips_overwrite_and_rejects_incompatible_skeleton() {
+        let mut sb = SkeletonData::new("hero");
+        let r = sb.add_bone(BoneData::new("root", None));
+        sb.compute_bind_poses();
+        let mut c0 = AnimationClip::new("idle", 1.0, true);
+        c0.add_rotate(r, vec![ScalarKeyframe::new(0.0, 10.0, Curve::Linear)]);
+        let base = RigAsset { skeleton: sb.clone(), constraints: ConstraintRig::default(), physics_chains: Vec::new(), animations: vec![c0] };
+
+        let mut c1 = AnimationClip::new("idle", 1.0, true);
+        c1.add_rotate(r, vec![ScalarKeyframe::new(0.0, 55.0, Curve::Linear)]);
+        let donor = RigAsset { skeleton: sb, constraints: ConstraintRig::default(), physics_chains: Vec::new(), animations: vec![c1] };
+
+        let (ow, rep) = merge_clips(&base, &[&donor], true).expect("overwrite");
+        assert_eq!(rep.overwritten, vec!["idle"]);
+        assert!((ow.animations[0].bone_rotate[0].frames[0].value - 55.0).abs() < 1e-4);
+
+        // Unrelated skeleton with 0 matching bones must fail loudly
+        let mut alien_s = SkeletonData::new("alien");
+        alien_s.add_bone(BoneData::new("tentacle_0", None));
+        alien_s.compute_bind_poses();
+        let alien = RigAsset { skeleton: alien_s, constraints: ConstraintRig::default(), physics_chains: Vec::new(), animations: Vec::new() };
+        assert!(merge_clips(&base, &[&alien], false).is_err());
+    }
+
+    #[test]
+    fn filter_clips_keep_and_drop_prune_subpacks_accurately() {
+        let mut s = SkeletonData::new("hero");
+        s.add_bone(BoneData::new("root", None));
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![
+                AnimationClip::new("idle", 1.0, true),
+                AnimationClip::new("run", 0.8, true),
+                AnimationClip::new("slash", 0.5, false),
+                AnimationClip::new("debug_test", 0.2, false),
+            ],
+        };
+        let sub = filter_clips(&rig, &["idle", "run", "debug_test"], &["debug_test"]).expect("filter");
+        let names: Vec<&str> = sub.animations.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["idle", "run"]);
+        assert!(filter_clips(&rig, &["missing_clip"], &[]).is_err());
     }
 }

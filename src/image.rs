@@ -402,7 +402,7 @@ fn load_png_folder_path(dir: &Path) -> Result<Vec<LayerImage>, String> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("png"))
         })
         .collect();
-    paths.sort();
+    crate::math::compact_sort(&mut paths);
 
     let mut layers = Vec::with_capacity(paths.len());
     for p in paths {

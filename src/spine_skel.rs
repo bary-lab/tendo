@@ -640,7 +640,7 @@ fn write_skin_slots(w: &mut SkelWriter, skel: &SkeletonData, skin: &Skin) {
             .map(|((_, aname), att)| (aname, att))
             .collect();
         if !matching.is_empty() {
-            matching.sort_by(|a, b| a.0.cmp(b.0));
+            crate::math::compact_sort_by(&mut matching, |a, b| a.0.cmp(b.0));
             slot_groups.push((si, matching));
         }
     }
@@ -937,7 +937,7 @@ fn write_animation(
         slot_groups.entry(tl.slot_index).or_default().2 = Some(tl);
     }
     let mut s_idxs: Vec<usize> = slot_groups.keys().copied().collect();
-    s_idxs.sort_unstable();
+    crate::math::compact_sort(&mut s_idxs);
     w.write_varint(s_idxs.len() as i32, true);
     for si in s_idxs {
         let (att_tl, col_tl, col2_tl) = slot_groups[&si];
@@ -994,7 +994,7 @@ fn write_animation(
         bone_groups.entry(tl.bone_index).or_default().3 = Some(tl);
     }
     let mut b_idxs: Vec<usize> = bone_groups.keys().copied().collect();
-    b_idxs.sort_unstable();
+    crate::math::compact_sort(&mut b_idxs);
     w.write_varint(b_idxs.len() as i32, true);
     for bi in b_idxs {
         let (rot, tr, sc, sh) = bone_groups[&bi];
@@ -1087,7 +1087,7 @@ fn write_animation(
         .chain(clip.path_spacing.iter().map(|t| t.path_index))
         .chain(clip.path_mix.iter().map(|t| t.path_index))
         .collect();
-    p_idxs.sort_unstable();
+    crate::math::compact_sort(&mut p_idxs);
     p_idxs.dedup();
     w.write_varint(p_idxs.len() as i32, true);
     for pi in p_idxs {
@@ -1131,7 +1131,7 @@ fn write_animation(
 
     // 3c. Physics constraint timelines (official Spine 4.2 PHYSICS_RESET=0..PHYSICS_MIX=7)
     let mut ph_idxs: Vec<usize> = clip.physics.iter().map(|t| t.physics_index).collect();
-    ph_idxs.sort_unstable();
+    crate::math::compact_sort(&mut ph_idxs);
     ph_idxs.dedup();
     w.write_varint(ph_idxs.len() as i32, true);
     for pi in ph_idxs {
@@ -1174,7 +1174,7 @@ fn write_animation(
             .push(tl);
     }
     let mut bs_keys: Vec<(String, String)> = bs_groups.keys().cloned().collect();
-    bs_keys.sort();
+    crate::math::compact_sort(&mut bs_keys);
     for (sname, aname) in bs_keys {
         let Some(si) = skel.find_slot(&sname) else {
             continue;
@@ -1189,7 +1189,7 @@ fn write_animation(
             .iter()
             .flat_map(|g| g.frames.iter().map(|f| f.time))
             .collect();
-        times.sort_by(|a, b| a.total_cmp(b));
+        crate::math::compact_sort_f32(&mut times);
         times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
 
         let mut frames = Vec::with_capacity(times.len());
