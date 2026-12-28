@@ -687,3 +687,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **962 KB** (`985,184 B`, **`0 KB` growth** vs `v4.5.25`, `<= 985 KB`), `release` (full): **1,142 KB** (`1,169,408 B`, `1.12 MB <= 1.16 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
   - **191/191 full tests** (144 unit + 38 E2E integration + 9 stress/fuzz) & **144/144 lite tests** (136 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.27 — Conservative Overdraw-Cutting Alpha Hull Mesh Tracer (`tendo trace-mesh`) — **201 Full / 151 Lite Double-Century Milestone!**
+- **Conservative Alpha Hull Mesh Tracer (`TracedHullMesh`, `trace_alpha_hull_mesh` + `tendo trace-mesh`) (`src/skinning.rs`, `src/main.rs`)**:
+  - Traces per-row opaque pixel-square extrema (`alpha >= threshold`), computes the exact 2D convex hull via Andrew's Monotone Chain (`compact_sort_by`, zero std sort bloat), offsets half-planes outward by `padding_px` with Sutherland-Hodgman clamping to `[0, W] × [0, H]` (strictly guaranteeing `[0, 1]` UVs), and performs **conservative outer simplification** down to `<= max_verts` vertices so **100% of opaque pixels remain strictly enclosed** (zero pixel clipping!).
+  - Emits strict Spine Y-up CCW fan triangles, `MeshAttachment` conversion (`to_mesh_attachment`), Spine 4.2 `"type": "mesh"` JSON (`to_spine_json`), and exact `overdrawSavingsPct` telemetry (verified **`> 35%`** GPU overdraw savings on diamond sprites and **`> 15%`** on circular sprites with 0 clipped pixels).
+  - Wired CLI `tendo trace-mesh <in.png> [--threshold 10] [--padding 2] [--max-verts 10] [--out mesh.json] [--json]`.
+- **Cross-Tool & Boundary Regression Coverage (201 Full / 151 Lite Milestone!)**:
+  - Added full multi-stage E2E pipeline regression (`auto-anim → bake-all → optimize → slice → merge-clips → concat → validate`), cross-tool regression (`rename → scale → pose → diff --json`), plus `SmallMap`, `WasmSession`, and `RigInspectReport` boundary unit tests.
+- **Verified Footprint & Tests (201 Full / 151 Lite Milestone!)**:
+  - `release-lite`: **978 KB** (`1,001,728 B`, `<= 985 KB`), `release` (full): **1,142 KB** (`1,169,456 B`, **`0 KB` growth** vs `v4.5.26`, `<= 1.16 MB`!).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`; 0 `HashMap`/`HashSet`; sole external dependency remains `miniz_oxide`.
+  - **201/201 full tests** (151 unit + 41 E2E integration + 9 stress/fuzz) & **151/151 lite tests** (143 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

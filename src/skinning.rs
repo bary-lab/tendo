@@ -1113,6 +1113,410 @@ pub fn auto_weight_rig_slot(
     Ok(report)
 }
 
+/// Tight conservative convex hull mesh traced from a transparent RGBA PNG to eliminate
+/// wasted GPU transparent overdraw (fill-rate savings).
+#[derive(Debug, Clone)]
+pub struct TracedHullMesh {
+    pub width: u32,
+    pub height: u32,
+    /// Spine Y-up local vertices centered at `(width/2, height/2)` in strict CCW order.
+    pub vertices: Vec<Vec2>,
+    /// Normalized `[0, 1]` UV coordinates corresponding 1:1 with `vertices`.
+    pub uvs: Vec<Vec2>,
+    /// Strict CCW fan triangle indices `(a, b, c)`.
+    pub triangles: Vec<[u32; 3]>,
+    pub hull_area: f32,
+    pub rect_area: f32,
+    /// Percentage of rectangle area saved vs a full quad: `100 * (1 - hull_area / rect_area)`.
+    pub overdraw_savings_pct: f32,
+}
+
+impl TracedHullMesh {
+    /// Convert this traced hull into a ready-to-bind Spine 4.2 [`MeshAttachment`].
+    pub fn to_mesh_attachment(
+        &self,
+        name: impl Into<String>,
+        region_name: impl Into<String>,
+    ) -> MeshAttachment {
+        MeshAttachment {
+            name: name.into(),
+            region_name: region_name.into(),
+            width: self.width as f32,
+            height: self.height as f32,
+            vertices: self.vertices.clone(),
+            uvs: self.uvs.clone(),
+            triangles: self.triangles.clone(),
+            hull_len: self.vertices.len(),
+            weights: Vec::new(),
+            skinning: SkinningMode::Lbs,
+            blendshapes: Vec::new(),
+            color: crate::math::Color::WHITE,
+        }
+    }
+
+    /// Serialize this traced mesh as a Spine 4.2 `"type": "mesh"` attachment JSON object
+    /// augmented with overdraw savings telemetry.
+    pub fn to_spine_json(&self, name: &str) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        let mut uvs = Vec::with_capacity(self.uvs.len() * 2);
+        for uv in &self.uvs {
+            uvs.push(JsonValue::num(uv.x));
+            uvs.push(JsonValue::num(uv.y));
+        }
+        let mut verts = Vec::with_capacity(self.vertices.len() * 2);
+        for v in &self.vertices {
+            verts.push(JsonValue::num(v.x));
+            verts.push(JsonValue::num(v.y));
+        }
+        let mut tris = Vec::with_capacity(self.triangles.len() * 3);
+        for &[a, b, c] in &self.triangles {
+            tris.push(JsonValue::int(a as i64));
+            tris.push(JsonValue::int(b as i64));
+            tris.push(JsonValue::int(c as i64));
+        }
+        JsonValue::obj(vec![
+            ("name", JsonValue::String(name.to_string())),
+            ("type", JsonValue::String("mesh".into())),
+            ("width", JsonValue::int(self.width as i64)),
+            ("height", JsonValue::int(self.height as i64)),
+            ("vertexCount", JsonValue::int(self.vertices.len() as i64)),
+            ("triangleCount", JsonValue::int(self.triangles.len() as i64)),
+            ("hull", JsonValue::int(self.vertices.len() as i64)),
+            ("hullArea", JsonValue::num(self.hull_area)),
+            ("rectArea", JsonValue::num(self.rect_area)),
+            ("overdrawSavingsPct", JsonValue::num(self.overdraw_savings_pct)),
+            ("uvs", JsonValue::Array(uvs)),
+            ("triangles", JsonValue::Array(tris)),
+            ("vertices", JsonValue::Array(verts)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "{}x{} verts={} tris={} overdraw_savings={:.1}% (area {:.0}/{:.0})",
+            self.width,
+            self.height,
+            self.vertices.len(),
+            self.triangles.len(),
+            self.overdraw_savings_pct,
+            self.hull_area,
+            self.rect_area
+        )
+    }
+}
+
+fn hull_cross(o: Vec2, a: Vec2, b: Vec2) -> f32 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+fn convex_hull_ccw(pts: &mut Vec<Vec2>) -> Vec<Vec2> {
+    crate::math::compact_sort_by(pts, |a, b| {
+        a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
+    });
+    pts.dedup_by(|a, b| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6);
+    if pts.len() < 3 {
+        return pts.clone();
+    }
+    let mut lower: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for &p in pts.iter() {
+        while lower.len() >= 2 {
+            let n = lower.len();
+            if hull_cross(lower[n - 2], lower[n - 1], p) <= 1e-5 {
+                lower.pop();
+            } else {
+                break;
+            }
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 {
+            let n = upper.len();
+            if hull_cross(upper[n - 2], upper[n - 1], p) <= 1e-5 {
+                upper.pop();
+            } else {
+                break;
+            }
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn line_intersect_2d(p1: Vec2, d1: Vec2, p2: Vec2, d2: Vec2) -> Option<Vec2> {
+    let denom = d1.cross(d2);
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let t = (p2 - p1).cross(d2) / denom;
+    let q = p1 + d1 * t;
+    if q.x.is_finite() && q.y.is_finite() {
+        Some(q)
+    } else {
+        None
+    }
+}
+
+/// Sutherland-Hodgman clip of a convex polygon against `[0, w] x [0, h]`.
+fn clip_poly_to_rect(poly: &[Vec2], w: f32, h: f32) -> Vec<Vec2> {
+    fn clip_axis(input: &[Vec2], is_x: bool, keep_ge: bool, bound: f32) -> Vec<Vec2> {
+        let mut out = Vec::with_capacity(input.len() + 2);
+        let n = input.len();
+        for i in 0..n {
+            let (Some(&a), Some(&b)) = (input.get(i), input.get((i + 1) % n)) else {
+                continue;
+            };
+            let va = if is_x { a.x } else { a.y };
+            let vb = if is_x { b.x } else { b.y };
+            let ia = if keep_ge { va >= bound } else { va <= bound };
+            let ib = if keep_ge { vb >= bound } else { vb <= bound };
+            let isect = || {
+                let d = vb - va;
+                let t = if d.abs() > 1e-6 {
+                    ((bound - va) / d).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if is_x {
+                    Vec2::new(bound, a.y + (b.y - a.y) * t)
+                } else {
+                    Vec2::new(a.x + (b.x - a.x) * t, bound)
+                }
+            };
+            if ia && ib {
+                out.push(b);
+            } else if ia {
+                out.push(isect());
+            } else if ib {
+                out.push(isect());
+                out.push(b);
+            }
+        }
+        out
+    }
+    let s1 = clip_axis(poly, true, true, 0.0);
+    let s2 = clip_axis(&s1, true, false, w);
+    let s3 = clip_axis(&s2, false, true, 0.0);
+    let mut s4 = clip_axis(&s3, false, false, h);
+    s4.dedup_by(|a, b| a.distance(*b) < 1e-4);
+    if s4.len() >= 2
+        && let (Some(&f), Some(&l)) = (s4.first(), s4.last())
+        && f.distance(l) < 1e-4
+    {
+        s4.pop();
+    }
+    s4
+}
+
+fn polygon_area_unsigned(poly: &[Vec2]) -> f32 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for i in 0..n {
+        if let (Some(&a), Some(&b)) = (poly.get(i), poly.get((i + 1) % n)) {
+            sum += a.cross(b);
+        }
+    }
+    sum.abs() * 0.5
+}
+
+/// Trace a tight, strictly conservative convex polygon mesh around all pixels with
+/// `alpha >= alpha_threshold` in `img`, expanding outward by `padding_px` (clamped to image
+/// bounds so UVs stay strictly in `[0, 1]`) and simplifying conservatively down to `<= max_verts`
+/// vertices so **100% of opaque pixels remain strictly enclosed** with zero clipping loss.
+pub fn trace_alpha_hull_mesh(
+    img: &crate::image::RgbaImage,
+    alpha_threshold: u8,
+    padding_px: f32,
+    max_verts: usize,
+) -> Result<TracedHullMesh, String> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w == 0 || h == 0 || img.data.len() < w * h * 4 {
+        return Err("cannot trace alpha hull on empty image".into());
+    }
+    let thr = alpha_threshold.max(1);
+    let wf = img.width as f32;
+    let hf = img.height as f32;
+    let pad = padding_px.max(0.0);
+    let limit = max_verts.max(3);
+
+    // 1. Collect per-row leftmost & rightmost opaque pixel square corners (exact O(W*H))
+    let mut candidates: Vec<Vec2> = Vec::with_capacity(h * 4);
+    let mut min_x = wf;
+    let mut min_y = hf;
+    let mut max_x = 0.0f32;
+    let mut max_y = 0.0f32;
+
+    for y in 0..h {
+        let row_base = y * w * 4;
+        let mut left = None;
+        let mut right = 0usize;
+        for x in 0..w {
+            let a = img.data.get(row_base + x * 4 + 3).copied().unwrap_or(0);
+            if a >= thr {
+                if left.is_none() {
+                    left = Some(x);
+                }
+                right = x;
+            }
+        }
+        if let Some(lx) = left {
+            let x0 = lx as f32;
+            let x1 = (right + 1) as f32;
+            let y0 = y as f32;
+            let y1 = (y + 1) as f32;
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            candidates.push(Vec2::new(x0, y0));
+            candidates.push(Vec2::new(x0, y1));
+            candidates.push(Vec2::new(x1, y0));
+            candidates.push(Vec2::new(x1, y1));
+        }
+    }
+    if candidates.is_empty() {
+        return Err(format!(
+            "image contains no pixels with alpha >= {thr}"
+        ));
+    }
+
+    // 2. Andrew's Monotone Chain convex hull (CCW in image coordinates)
+    let mut hull = convex_hull_ccw(&mut candidates);
+    if hull.len() < 3 {
+        return Err("degenerate alpha hull (< 3 vertices)".into());
+    }
+
+    // 3. Outward half-plane offset by `padding_px`, then clip to [0, wf] x [0, hf]
+    if pad > 1e-4 {
+        let n = hull.len();
+        let mut lines: Vec<(Vec2, Vec2)> = Vec::with_capacity(n);
+        for i in 0..n {
+            if let (Some(&a), Some(&b)) = (hull.get(i), hull.get((i + 1) % n)) {
+                let e = b - a;
+                let len = e.length();
+                if len > 1e-6 {
+                    let dir = e / len;
+                    let outward = Vec2::new(dir.y, -dir.x);
+                    lines.push((a + outward * pad, dir));
+                }
+            }
+        }
+        if lines.len() >= 3 {
+            let mut offset_pts = Vec::with_capacity(lines.len());
+            let m = lines.len();
+            for i in 0..m {
+                let (p0, d0) = lines[(i + m - 1) % m];
+                let (p1, d1) = lines[i];
+                if let Some(q) = line_intersect_2d(p0, d0, p1, d1) {
+                    offset_pts.push(q);
+                } else {
+                    offset_pts.push(p1);
+                }
+            }
+            let clipped = clip_poly_to_rect(&offset_pts, wf, hf);
+            if clipped.len() >= 3 {
+                hull = clipped;
+            }
+        }
+    }
+
+    // 4. Conservative outer simplification: collapse edge with minimum outward triangle area
+    //    whose extended-neighbor intersection stays strictly inside [0, wf] x [0, hf].
+    while hull.len() > limit {
+        let n = hull.len();
+        let mut best: Option<(usize, f32, Vec2)> = None;
+        for i in 0..n {
+            let (Some(&p_prev), Some(&p0), Some(&p1), Some(&p_next)) = (
+                hull.get((i + n - 1) % n),
+                hull.get(i),
+                hull.get((i + 1) % n),
+                hull.get((i + 2) % n),
+            ) else {
+                continue;
+            };
+            let d_prev = p0 - p_prev;
+            let d_next = p_next - p1;
+            // Edges converge outward iff d_prev.cross(d_next) > 0 for CCW polygon
+            if d_prev.cross(d_next) <= 1e-5 {
+                continue;
+            }
+            if let Some(q) = line_intersect_2d(p_prev, d_prev, p1, d_next)
+                && q.x >= -1e-3
+                && q.x <= wf + 1e-3
+                && q.y >= -1e-3
+                && q.y <= hf + 1e-3
+            {
+                let q_clamped = Vec2::new(q.x.clamp(0.0, wf), q.y.clamp(0.0, hf));
+                // Verify q lies on the outward side of edge (p0 -> p1)
+                if (p1 - p0).cross(q_clamped - p0) < -1e-5 {
+                    let added_area = (p1 - p0).cross(q_clamped - p0).abs() * 0.5;
+                    if best.is_none_or(|(_, ba, _)| added_area < ba) {
+                        best = Some((i, added_area, q_clamped));
+                    }
+                }
+            }
+        }
+        if let Some((idx, _, q)) = best {
+            let next_idx = (idx + 1) % n;
+            if let Some(slot) = hull.get_mut(idx) {
+                *slot = q;
+            }
+            hull.remove(next_idx);
+        } else {
+            // Fallback when canvas boundaries prevent in-bounds outward merges:
+            // use tight padded AABB (4 vertices, 100% conservative) if it reduces vertex count.
+            if limit >= 4 && hull.len() > 4 {
+                let ax0 = (min_x - pad).clamp(0.0, wf);
+                let ay0 = (min_y - pad).clamp(0.0, hf);
+                let ax1 = (max_x + pad).clamp(0.0, wf);
+                let ay1 = (max_y + pad).clamp(0.0, hf);
+                hull = vec![
+                    Vec2::new(ax0, ay0),
+                    Vec2::new(ax1, ay0),
+                    Vec2::new(ax1, ay1),
+                    Vec2::new(ax0, ay1),
+                ];
+            }
+            break;
+        }
+    }
+
+    // 5. Convert image Y-down CCW -> Spine Y-up CCW by reversing vertex order
+    let hull_area = polygon_area_unsigned(&hull);
+    let rect_area = (wf * hf).max(1.0);
+    let overdraw_savings_pct = (100.0 * (1.0 - hull_area / rect_area)).clamp(0.0, 100.0);
+
+    let mut vertices = Vec::with_capacity(hull.len());
+    let mut uvs = Vec::with_capacity(hull.len());
+    for &p in hull.iter().rev() {
+        vertices.push(Vec2::new(p.x - wf * 0.5, hf * 0.5 - p.y));
+        uvs.push(Vec2::new((p.x / wf).clamp(0.0, 1.0), (p.y / hf).clamp(0.0, 1.0)));
+    }
+    let mut triangles = Vec::with_capacity(vertices.len().saturating_sub(2));
+    for i in 1..vertices.len().saturating_sub(1) {
+        triangles.push([0, i as u32, (i + 1) as u32]);
+    }
+
+    Ok(TracedHullMesh {
+        width: img.width,
+        height: img.height,
+        vertices,
+        uvs,
+        triangles,
+        hull_area,
+        rect_area,
+        overdraw_savings_pct,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1485,5 +1889,134 @@ mod tests {
         assert!(auto_weight_rig_slot(&mut rig, "missing", &["root"], &CapsuleWeightConfig::default()).is_err());
         assert!(auto_weight_rig_slot(&mut rig, "scarf", &["ghost_bone"], &CapsuleWeightConfig::default()).is_err());
         let _ = tip;
+    }
+
+    fn point_in_mesh_triangles(p: Vec2, verts: &[Vec2], tris: &[[u32; 3]]) -> bool {
+        for &[a, b, c] in tris {
+            let va = verts[a as usize];
+            let vb = verts[b as usize];
+            let vc = verts[c as usize];
+            let e0 = (vb - va).cross(p - va);
+            let e1 = (vc - vb).cross(p - vb);
+            let e2 = (va - vc).cross(p - vc);
+            if e0 >= -1e-3 && e1 >= -1e-3 && e2 >= -1e-3 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn trace_alpha_hull_mesh_diamond_encloses_100pct_pixels_and_saves_over_35pct_overdraw() {
+        let mut img = RgbaImage::new(100, 100);
+        for y in 0..100i32 {
+            for x in 0..100i32 {
+                if (x - 50).abs() + (y - 50).abs() <= 44 {
+                    img.set_pixel(x as u32, y as u32, [255, 180, 60, 255]);
+                }
+            }
+        }
+        let traced = trace_alpha_hull_mesh(&img, 10, 1.5, 8).expect("trace diamond");
+        assert!(traced.vertices.len() <= 8 && traced.vertices.len() >= 4);
+        assert!(
+            traced.overdraw_savings_pct > 35.0,
+            "expected > 35% overdraw savings on diamond, got {:.2}%",
+            traced.overdraw_savings_pct
+        );
+        // Every triangle is strictly CCW (positive area) and all UVs in [0, 1]
+        for &[a, b, c] in &traced.triangles {
+            let area2 = (traced.vertices[b as usize] - traced.vertices[a as usize])
+                .cross(traced.vertices[c as usize] - traced.vertices[a as usize]);
+            assert!(area2 > 1e-3, "non-CCW or degenerate triangle: {area2}");
+        }
+        for uv in &traced.uvs {
+            assert!(uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0);
+        }
+        // 100% of opaque pixel centers lie strictly inside traced mesh triangles (0 clipped pixels!)
+        for y in 0..100 {
+            for x in 0..100 {
+                if img.get_pixel(x, y)[3] >= 10 {
+                    let sp = Vec2::new((x as f32 + 0.5) - 50.0, 50.0 - (y as f32 + 0.5));
+                    assert!(
+                        point_in_mesh_triangles(sp, &traced.vertices, &traced.triangles),
+                        "opaque pixel ({x},{y}) clipped outside traced mesh!"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trace_alpha_hull_mesh_circle_encloses_100pct_pixels_and_saves_over_15pct_overdraw() {
+        let mut img = RgbaImage::new(100, 100);
+        for y in 0..100i32 {
+            for x in 0..100i32 {
+                let dx = x - 50;
+                let dy = y - 50;
+                if dx * dx + dy * dy <= 44 * 44 {
+                    img.set_pixel(x as u32, y as u32, [60, 210, 255, 255]);
+                }
+            }
+        }
+        let traced = trace_alpha_hull_mesh(&img, 10, 1.0, 8).expect("trace circle");
+        assert!(traced.vertices.len() <= 8 && traced.vertices.len() >= 6);
+        assert!(
+            traced.overdraw_savings_pct > 15.0,
+            "expected > 15% overdraw savings on circle, got {:.2}%",
+            traced.overdraw_savings_pct
+        );
+        for y in 0..100 {
+            for x in 0..100 {
+                if img.get_pixel(x, y)[3] >= 10 {
+                    let sp = Vec2::new((x as f32 + 0.5) - 50.0, 50.0 - (y as f32 + 0.5));
+                    assert!(
+                        point_in_mesh_triangles(sp, &traced.vertices, &traced.triangles),
+                        "circle pixel ({x},{y}) clipped!"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trace_alpha_hull_mesh_handles_transparent_empty_and_single_pixel_edge_cases() {
+        let empty = RgbaImage::new(32, 32);
+        assert!(trace_alpha_hull_mesh(&empty, 10, 2.0, 10).is_err());
+
+        let mut dot = RgbaImage::new(32, 32);
+        dot.set_pixel(16, 16, [255, 255, 255, 255]);
+        let traced = trace_alpha_hull_mesh(&dot, 10, 1.0, 8).expect("single pixel trace");
+        assert_eq!(traced.vertices.len(), 4);
+        assert_eq!(traced.triangles.len(), 2);
+        assert!(traced.overdraw_savings_pct > 90.0);
+        let sp = Vec2::new(16.5 - 16.0, 16.0 - 16.5);
+        assert!(point_in_mesh_triangles(sp, &traced.vertices, &traced.triangles));
+
+        let att = traced.to_mesh_attachment("dot", "dot");
+        assert_eq!(att.hull_len, 4);
+        let j = traced.to_spine_json("dot");
+        assert_eq!(j.get("type").and_then(|v| v.as_str()), Some("mesh"));
+        assert_eq!(j.get("vertexCount").and_then(|v| v.as_i64()), Some(4));
+    }
+
+    #[test]
+    fn trace_alpha_hull_mesh_padding_clamps_strictly_within_uv_unit_bounds() {
+        let mut img = RgbaImage::new(40, 40);
+        // Touch top-left and bottom-right canvas boundaries
+        for y in 0..20 {
+            for x in 0..20 {
+                img.set_pixel(x, y, [255, 80, 120, 255]);
+            }
+        }
+        let traced = trace_alpha_hull_mesh(&img, 10, 6.0, 6).expect("corner padded trace");
+        for uv in &traced.uvs {
+            assert!(uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0);
+        }
+        for y in 0..20 {
+            for x in 0..20 {
+                let sp = Vec2::new((x as f32 + 0.5) - 20.0, 20.0 - (y as f32 + 0.5));
+                assert!(point_in_mesh_triangles(sp, &traced.vertices, &traced.triangles));
+            }
+        }
     }
 }

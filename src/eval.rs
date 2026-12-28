@@ -2502,4 +2502,25 @@ mod tests {
         let bj = jv.get("budget").expect("inspect JSON must contain budget field");
         assert_eq!(bj.get("maxMeshVertices").and_then(|v| v.as_i64()), Some(18));
     }
+
+    #[test]
+    fn inspect_and_budget_json_consistency_on_empty_rig() {
+        let mut skel = SkeletonData::new("minimal");
+        skel.add_bone(BoneData::new("root", None));
+        skel.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: Default::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let ins = inspect_rig_with_atlas(&rig, None);
+        assert_eq!(ins.bone_count, 1);
+        assert_eq!(ins.slot_count, 0);
+        assert_eq!(ins.budget.vram_rgba8_bytes, 0);
+        assert!(ins.budget.total_ram_bytes > 0);
+        let j = ins.to_json();
+        assert_eq!(j.get("bones").and_then(|v| v.as_i64()), Some(1));
+        assert!(j.get("motionQa").is_some());
+    }
 }

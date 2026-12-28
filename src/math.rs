@@ -1066,4 +1066,19 @@ mod tests {
         assert!(incircle(a, b, c, Vec2::new(2.0, 2.0)) > 0.0);
         assert!(incircle(a, b, c, Vec2::new(20.0, 20.0)) < 0.0);
     }
+
+    #[test]
+    fn small_map_crud_order_entry_retain_and_from_iter_behavior() {
+        let mut m = SmallMap::from([("a".to_string(), 1i32), ("b".to_string(), 2)]);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.insert("a".into(), 10), Some(1));
+        assert_eq!(m.get("a"), Some(&10));
+        *m.entry("c".into()).or_insert_with(|| 30) += 5;
+        assert_eq!(m.get("c"), Some(&35));
+        assert_eq!(m.remove("b"), Some(2));
+        assert!(!m.contains_key("b"));
+        m.retain(|_, v| *v >= 20);
+        let keys: Vec<&str> = m.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["c"]);
+    }
 }

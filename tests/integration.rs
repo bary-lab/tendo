@@ -3777,3 +3777,197 @@ fn cli_atlas_fix_and_sheet_bleed_premultiply_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_trace_mesh_outputs_spine_42_mesh_json_and_overdraw_savings_end_to_end() {
+    use std::process::Command;
+    use tendo::image::RgbaImage;
+    use tendo::json::parse_json;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4527_trace_mesh");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut diamond = RgbaImage::new(100, 100);
+    for y in 0..100i32 {
+        for x in 0..100i32 {
+            if (x - 50).abs() + (y - 50).abs() <= 42 {
+                diamond.set_pixel(x as u32, y as u32, [255, 200, 50, 255]);
+            }
+        }
+    }
+    let in_png = dir.join("gem.png");
+    let out_json = dir.join("gem_mesh.json");
+    diamond.save_png(&in_png).unwrap();
+
+    let o = Command::new(bin)
+        .args([
+            "trace-mesh",
+            in_png.to_str().unwrap(),
+            "--threshold",
+            "10",
+            "--padding",
+            "2",
+            "--max-verts",
+            "8",
+            "--out",
+            out_json.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tendo trace-mesh");
+    assert!(o.status.success(), "trace-mesh failed: {}", String::from_utf8_lossy(&o.stderr));
+
+    let j = parse_json(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    assert_eq!(j.get("type").and_then(|v| v.as_str()), Some("mesh"));
+    let vcnt = j.get("vertexCount").and_then(|v| v.as_i64()).unwrap_or(0);
+    assert!((4..=8).contains(&vcnt));
+    let savings = j.get("overdrawSavingsPct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    assert!(savings > 35.0, "expected >35% savings, got {savings}");
+
+    // Empty transparent PNG fails cleanly with non-zero exit
+    let blank = dir.join("blank.png");
+    RgbaImage::new(32, 32).save_png(&blank).unwrap();
+    let bad = Command::new(bin)
+        .args(["trace-mesh", blank.to_str().unwrap()])
+        .output()
+        .expect("run trace-mesh blank");
+    assert!(!bad.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_end_to_end_pipeline_auto_anim_bake_all_optimize_slice_concat_validate() {
+    use std::process::Command;
+    use tendo::animation::RigAsset;
+    use tendo::constraints::{ConstraintRig, IkConstraintData};
+    use tendo::skeleton::{BoneData, SkeletonData, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4527_full_pipeline");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("runner");
+    let root = s.add_bone(BoneData::new("root", None));
+    let hips = s.add_bone(BoneData::new("hips", Some(root)).with_pos(0.0, 20.0).with_length(15.0));
+    let torso = s.add_bone(BoneData::new("torso", Some(hips)).with_pos(0.0, 15.0).with_length(30.0));
+    let leg_l = s.add_bone(BoneData::new("leg_l", Some(hips)).with_pos(-8.0, 0.0).with_length(28.0));
+    let leg_r = s.add_bone(BoneData::new("leg_r", Some(hips)).with_pos(8.0, 0.0).with_length(28.0));
+    let arm_l = s.add_bone(BoneData::new("arm_l", Some(torso)).with_pos(-12.0, 24.0).with_length(22.0));
+    let hand_tgt = s.add_bone(BoneData::new("hand_tgt", Some(root)).with_pos(-30.0, 45.0));
+    s.add_slot(SlotData::new("body", torso));
+    s.compute_bind_poses();
+    let mut constraints = ConstraintRig::default();
+    constraints.ik.push(IkConstraintData {
+        name: "aim_l".into(),
+        order: 0,
+        bones: vec![arm_l],
+        target_bone: hand_tgt,
+        mix: 1.0,
+        softness: 0.0,
+        bend_positive: true,
+        compress: false,
+        stretch: false,
+    });
+    let _ = (leg_l, leg_r);
+    let rig = RigAsset {
+        skeleton: s,
+        constraints,
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    };
+    let p0 = dir.join("0_base.json");
+    let p1 = dir.join("1_walk.skel");
+    let p2 = dir.join("2_fk.skel");
+    let p3 = dir.join("3_opt.skel");
+    let p4a = dir.join("4a_half1.skel");
+    let p4b = dir.join("4b_half2.skel");
+    let p5 = dir.join("5_merged.skel");
+    let p6 = dir.join("6_rejoined.skel");
+    fs::write(&p0, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let run = |args: &[&str]| {
+        let o = Command::new(bin).args(args).output().expect("run tendo");
+        assert!(o.status.success(), "cmd {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+    };
+
+    run(&["auto-anim", p0.to_str().unwrap(), "--kind", "walk", "--duration", "1.0", "--out", p1.to_str().unwrap()]);
+    run(&["bake-all", p1.to_str().unwrap(), "--fps", "30", "--tolerance", "0.02", "--out", p2.to_str().unwrap()]);
+    run(&["optimize", p2.to_str().unwrap(), "--tolerance", "0.05", "--out", p3.to_str().unwrap()]);
+    run(&["slice", p3.to_str().unwrap(), "--clip", "walk", "--start", "0.0", "--end", "0.5", "--name", "part1", "--only", "--out", p4a.to_str().unwrap()]);
+    run(&["slice", p3.to_str().unwrap(), "--clip", "walk", "--start", "0.5", "--end", "1.0", "--name", "part2", "--only", "--out", p4b.to_str().unwrap()]);
+    run(&["merge-clips", p4a.to_str().unwrap(), "--from", p4b.to_str().unwrap(), "--out", p5.to_str().unwrap()]);
+    run(&["concat", p5.to_str().unwrap(), "--clips", "part1,part2", "--name", "walk_rebuilt", "--only", "--out", p6.to_str().unwrap()]);
+    run(&["validate", p6.to_str().unwrap()]);
+
+    let final_rig = tendo::spine_skel::import_spine_skel(&fs::read(&p6).unwrap(), "fin").unwrap();
+    assert!(final_rig.constraints.ik.is_empty());
+    assert_eq!(final_rig.animations.len(), 1);
+    assert_eq!(final_rig.animations[0].name, "walk_rebuilt");
+    assert!((final_rig.animations[0].duration - 1.0).abs() < 1e-2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_pose_rename_scale_and_diff_regression_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::skeleton::{BoneData, SkeletonData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4527_cross_tools");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("hero");
+    let root = s.add_bone(BoneData::new("root", None));
+    let arm = s.add_bone(BoneData::new("OldArm", Some(root)).with_pos(10.0, 20.0).with_length(40.0));
+    s.compute_bind_poses();
+    let mut c = AnimationClip::new("Swing_01", 1.0, false);
+    c.add_rotate(arm, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(1.0, 60.0, Curve::Linear)]);
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![c],
+    };
+    let p0 = dir.join("base.json");
+    let p1 = dir.join("renamed.skel");
+    let p2 = dir.join("scaled.skel");
+    let p3 = dir.join("posed.skel");
+    fs::write(&p0, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    for args in [
+        vec!["rename", p0.to_str().unwrap(), "--bones", "OldArm=arm_r", "--clips", "Swing_01=slash", "--out", p1.to_str().unwrap()],
+        vec!["scale", p1.to_str().unwrap(), "--factor", "0.5", "--out", p2.to_str().unwrap()],
+        vec!["pose", p2.to_str().unwrap(), "--clip", "slash", "--time", "0.5", "--name", "mid_slash", "--out", p3.to_str().unwrap()],
+    ] {
+        let o = Command::new(bin).args(&args).output().expect("run cli");
+        assert!(o.status.success(), "{:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+    }
+
+    let diff = Command::new(bin)
+        .args(["diff", p2.to_str().unwrap(), p3.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run diff");
+    assert!(diff.status.success());
+    let dj = parse_json(&String::from_utf8_lossy(&diff.stdout)).unwrap();
+    assert_eq!(dj.get("identical").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        dj.get("animations")
+            .and_then(|a| a.get("added"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(1)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

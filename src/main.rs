@@ -43,7 +43,9 @@ use tendo::renderer::{
     export_contact_sheet_ex, render_frame, render_motion_blur_sequence_parallel,
     render_sequence_parallel,
 };
-use tendo::skinning::{CapsuleWeightConfig, auto_weight_rig_slot, parse_subdivide_spec};
+use tendo::skinning::{
+    CapsuleWeightConfig, auto_weight_rig_slot, parse_subdivide_spec, trace_alpha_hull_mesh,
+};
 use tendo::spine_io::{
     export_spine_38_json, export_spine_bundle_versioned, export_spine_json_value,
 };
@@ -88,6 +90,7 @@ USAGE:
   tendo rename       <in.tendo|json|skel> [--bones a=b] [--slots a=b] [--clips a=b] [--skins a=b] --out <out.json|skel>
   tendo batch        <input_dir> --out <out_dir> [--prune] [--optimize <tol>] [--scale <f>] [--format json|skel] [--json]
   tendo atlas-fix    <in.png> --out <out.png> [--bleed 2] [--premultiply]
+  tendo trace-mesh   <in.png> [--threshold 10] [--padding 2] [--max-verts 10] [--out mesh.json] [--json]
   tendo budget       <file_or_dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]
   tendo codegen      <in.tendo|json|skel> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]
   tendo convert      <in.tendo|json|skel> --out <out.json|skel> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
@@ -1622,6 +1625,36 @@ fn run_atlas_fix(args: &[String]) -> Result<(), String> {
 }
 
 #[inline(never)]
+fn run_trace_mesh(args: &[String]) -> Result<(), String> {
+    let in_png = req_input(args, "trace-mesh")?;
+    let threshold = flag_usize(args, "--threshold", 10).min(255) as u8;
+    let padding = flag_f32(args, "--padding", 2.0);
+    let max_verts = flag_usize(args, "--max-verts", 10);
+    let as_json = has_flag(args, "--json");
+
+    let img = tendo::image::RgbaImage::load_png(in_png)?;
+    let traced = trace_alpha_hull_mesh(&img, threshold, padding, max_verts)?;
+    let stem = Path::new(in_png)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mesh");
+    let json_text = traced.to_spine_json(stem).to_json_string(true);
+    if let Some(out_path) = flag_value(args, "--out") {
+        write_text_file(out_path, &json_text)?;
+        if as_json {
+            println!("{json_text}");
+        } else {
+            println!("trace-mesh -> {out_path} ({})", traced.format_human());
+        }
+    } else if as_json {
+        println!("{json_text}");
+    } else {
+        println!("trace-mesh {in_png}: {}", traced.format_human());
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn run_batch(args: &[String]) -> Result<(), String> {
     use std::time::Instant;
     use tendo::json::JsonValue;
@@ -2509,6 +2542,7 @@ fn main() -> ExitCode {
         "rename" => run_rename(&args[1..]),
         "batch" => run_batch(&args[1..]),
         "atlas-fix" => run_atlas_fix(&args[1..]),
+        "trace-mesh" => run_trace_mesh(&args[1..]),
         "budget" => run_budget(&args[1..]),
         "codegen" => run_codegen(&args[1..]),
         "convert" => run_convert(&args[1..]),

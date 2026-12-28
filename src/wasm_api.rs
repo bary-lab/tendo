@@ -591,4 +591,26 @@ mod tests {
         session.step(0.2);
         assert!((session.pose.bones[arm].rotation.abs() - 180.0).abs() < 1e-3);
     }
+
+    #[test]
+    fn wasm_session_edge_cases_missing_anim_unknown_param_and_zero_dt() {
+        use crate::skeleton::{BoneData, SkeletonData};
+        let mut skel = SkeletonData::new("edge");
+        skel.add_bone(BoneData::new("root", None));
+        skel.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let mut session = WasmSession::from_rig(rig, TextureAtlas::empty("e.png"), 16, 16);
+        assert!(!session.crossfade(0, "nonexistent", 0.2));
+        assert!(session.eval_blended_pose("a", "b", 0.0, 0.0, 0.5, None).is_err());
+        assert!(session.set_track_bone_mask(0, Some("missing_bone")).is_err());
+        session.set_param("CustomParam", 0.75);
+        assert_eq!(session.params.get("CustomParam"), Some(&0.75));
+        session.step(0.0);
+        assert_eq!(session.render_rgba_frame().len(), 16 * 16 * 4);
+    }
 }
