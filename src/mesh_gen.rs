@@ -5,8 +5,6 @@
 //! 4. Hexagonal interior Steiner point generation
 //! 5. Bowyer-Watson Delaunay triangulation + Sloan constraint edge recovery (CDT) + exterior pruning
 
-use std::collections::{HashMap, HashSet};
-
 use crate::image::RgbaImage;
 use crate::math::{
     Aabb, RAD_TO_DEG, Vec2, incircle, orient2d, point_segment_distance, segments_properly_intersect,
@@ -68,7 +66,7 @@ impl GeneratedMesh {
         let mut min_angle = 180.0f32;
         let mut inverted = 0usize;
         let mut total_area = 0.0f32;
-        let mut edge_set: HashSet<(u32, u32)> = HashSet::new();
+        let mut edge_set: Vec<(u32, u32)> = Vec::with_capacity(self.triangles.len() * 3);
 
         for &[i0, i1, i2] in &self.triangles {
             let a = self.vertices[i0 as usize];
@@ -81,7 +79,7 @@ impl GeneratedMesh {
             total_area += (area2.abs() * 0.5) as f32;
 
             for &(u, v) in &[(i0, i1), (i1, i2), (i2, i0)] {
-                edge_set.insert((u.min(v), u.max(v)));
+                edge_set.push((u.min(v), u.max(v)));
             }
 
             let ang = |p: Vec2, q: Vec2, r: Vec2| -> f32 {
@@ -95,12 +93,14 @@ impl GeneratedMesh {
                 .min(ang(c, a, b));
         }
 
+        crate::math::compact_sort(&mut edge_set);
+        edge_set.dedup();
         let mut missing_hull = 0usize;
         if self.hull_len >= 3 {
             for i in 0..self.hull_len {
                 let u = i as u32;
                 let v = ((i + 1) % self.hull_len) as u32;
-                if !edge_set.contains(&(u.min(v), u.max(v))) {
+                if edge_set.binary_search(&(u.min(v), u.max(v))).is_err() {
                     missing_hull += 1;
                 }
             }
@@ -295,10 +295,10 @@ pub fn marching_squares_contours(mask: &[bool], w: usize, h: usize) -> Vec<Vec<V
     // Bottom: (2x+1, 2y+2)
     // Left:   (2x,   2y+1)
     type GridPt = (i32, i32);
-    let mut next_map: HashMap<GridPt, Vec<GridPt>> = HashMap::new();
+    let mut segs: Vec<(GridPt, GridPt)> = Vec::new();
 
     let mut add_seg = |a: GridPt, b: GridPt| {
-        next_map.entry(a).or_default().push(b);
+        segs.push((a, b));
     };
 
     for y in 0..(h - 1) {
@@ -345,42 +345,53 @@ pub fn marching_squares_contours(mask: &[bool], w: usize, h: usize) -> Vec<Vec<V
         }
     }
 
-    let mut visited_edges: HashSet<(GridPt, GridPt)> = HashSet::new();
+    crate::math::compact_sort(&mut segs);
+    let n_segs = segs.len();
+    let mut visited = vec![false; n_segs];
     let mut loops = Vec::new();
-    let mut keys: Vec<GridPt> = next_map.keys().copied().collect();
-    crate::math::compact_sort(&mut keys);
 
-    for start in keys {
-        let Some(targets) = next_map.get(&start) else {
+    for start_i in 0..n_segs {
+        if visited.get(start_i).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(&(start, first_next)) = segs.get(start_i) else {
             continue;
         };
-        for &first_next in targets {
-            if visited_edges.contains(&(start, first_next)) {
-                continue;
+        let mut poly = Vec::new();
+        let mut cur_idx = start_i;
+        let mut cur = start;
+        let mut nxt = first_next;
+        let max_steps = n_segs + 8;
+        for _ in 0..max_steps {
+            if let Some(v) = visited.get_mut(cur_idx) {
+                *v = true;
             }
-            let mut poly = Vec::new();
-            let mut cur = start;
-            let mut nxt = first_next;
-            let max_steps = next_map.len() * 2 + 8;
-            for _ in 0..max_steps {
-                visited_edges.insert((cur, nxt));
-                poly.push(Vec2::new(cur.0 as f32 * 0.5, cur.1 as f32 * 0.5));
-                if nxt == start {
+            poly.push(Vec2::new(cur.0 as f32 * 0.5, cur.1 as f32 * 0.5));
+            if nxt == start {
+                break;
+            }
+            cur = nxt;
+            let mut idx = segs.partition_point(|&(a, _)| a < cur);
+            let mut found = None;
+            while let Some(&(a, b)) = segs.get(idx) {
+                if a != cur {
                     break;
                 }
-                cur = nxt;
-                let Some(cands) = next_map.get(&cur) else {
-                    break;
-                };
-                if let Some(&cand) = cands.iter().find(|&&c| !visited_edges.contains(&(cur, c))) {
-                    nxt = cand;
-                } else {
+                if !visited.get(idx).copied().unwrap_or(true) {
+                    found = Some((idx, b));
                     break;
                 }
+                idx += 1;
             }
-            if poly.len() >= 3 {
-                loops.push(poly);
+            if let Some((ni, cand)) = found {
+                cur_idx = ni;
+                nxt = cand;
+            } else {
+                break;
             }
+        }
+        if poly.len() >= 3 {
+            loops.push(poly);
         }
     }
     loops
@@ -675,13 +686,15 @@ pub fn triangulate_polygon_cdt(
     // 1. Bowyer-Watson unconstrained Delaunay triangulation
     let mut tris = bowyer_watson(&vertices);
 
-    // 2. Constraint edge set (all hull polygon edges)
-    let mut constrained_edges: HashSet<(u32, u32)> = HashSet::with_capacity(hull_len);
+    // 2. Sorted constraint edge list (all hull polygon edges)
+    let mut constrained_edges: Vec<(u32, u32)> = Vec::with_capacity(hull_len);
     for i in 0..hull_len {
         let u = i as u32;
         let v = ((i + 1) % hull_len) as u32;
-        constrained_edges.insert((u.min(v), u.max(v)));
+        constrained_edges.push((u.min(v), u.max(v)));
     }
+    crate::math::compact_sort(&mut constrained_edges);
+    constrained_edges.dedup();
 
     // 3. Sloan's edge-flip recovery for any missing hull constraint edges
     for i in 0..hull_len {
@@ -806,13 +819,17 @@ fn bowyer_watson(points: &[Vec2]) -> Vec<[u32; 3]> {
             continue;
         }
 
-        // Count directed edges of bad triangles to find the cavity boundary polygon
-        let mut edge_counts: HashMap<(u32, u32), usize> = HashMap::new();
+        // Count undirected edges of bad triangles to find the cavity boundary polygon
+        let mut edge_counts: Vec<((u32, u32), usize)> = Vec::with_capacity(bad.len() * 3);
         for &ti in &bad {
             let [a, b, c] = tris[ti];
             for &(u, v) in &[(a, b), (b, c), (c, a)] {
                 let key = (u.min(v), u.max(v));
-                *edge_counts.entry(key).or_insert(0) += 1;
+                if let Some((_, cnt)) = edge_counts.iter_mut().find(|(k, _)| *k == key) {
+                    *cnt += 1;
+                } else {
+                    edge_counts.push((key, 1));
+                }
             }
         }
         let mut boundary_edges = Vec::new();
@@ -820,7 +837,7 @@ fn bowyer_watson(points: &[Vec2]) -> Vec<[u32; 3]> {
             let [a, b, c] = tris[ti];
             for &(u, v) in &[(a, b), (b, c), (c, a)] {
                 let key = (u.min(v), u.max(v));
-                if edge_counts[&key] == 1 {
+                if edge_counts.iter().any(|&(k, cnt)| k == key && cnt == 1) {
                     boundary_edges.push((u, v));
                 }
             }
@@ -900,7 +917,7 @@ fn enforce_constraint_edge(
     tris: &mut [[u32; 3]],
     u: u32,
     v: u32,
-    constrained: &HashSet<(u32, u32)>,
+    constrained: &[(u32, u32)],
 ) {
     if edge_exists(tris, u, v) {
         return;
@@ -910,19 +927,21 @@ fn enforce_constraint_edge(
 
     // Collect all triangulation edges properly crossing segment (u, v)
     let mut crossing: Vec<(u32, u32)> = Vec::new();
-    let mut seen: HashSet<(u32, u32)> = HashSet::new();
+    let mut seen: Vec<(u32, u32)> = Vec::new();
     for &[a, b, c] in tris.iter() {
         for &(e0, e1) in &[(a, b), (b, c), (c, a)] {
             let key = (e0.min(e1), e0.max(e1));
-            if seen.insert(key)
-                && !constrained.contains(&key)
-                && e0 != u
-                && e0 != v
-                && e1 != u
-                && e1 != v
-                && segments_properly_intersect(pu, pv, pts[e0 as usize], pts[e1 as usize])
-            {
-                crossing.push(key);
+            if !seen.contains(&key) {
+                seen.push(key);
+                if constrained.binary_search(&key).is_err()
+                    && e0 != u
+                    && e0 != v
+                    && e1 != u
+                    && e1 != v
+                    && segments_properly_intersect(pu, pv, pts[e0 as usize], pts[e1 as usize])
+                {
+                    crossing.push(key);
+                }
             }
         }
     }
@@ -958,17 +977,21 @@ fn enforce_constraint_edge(
 fn legalize_interior_edges(
     pts: &[Vec2],
     tris: &mut [[u32; 3]],
-    constrained: &HashSet<(u32, u32)>,
+    constrained: &[(u32, u32)],
 ) {
     for _pass in 0..16 {
         let mut flipped = false;
-        let mut checked: HashSet<(u32, u32)> = HashSet::new();
+        let mut checked: Vec<(u32, u32)> = Vec::new();
         let snapshot = tris.to_vec();
         for &[a, b, c] in &snapshot {
             for &(e0, e1) in &[(a, b), (b, c), (c, a)] {
                 let key = (e0.min(e1), e0.max(e1));
-                if constrained.contains(&key) || !checked.insert(key) {
+                if constrained.binary_search(&key).is_ok() {
                     continue;
+                }
+                match checked.binary_search(&key) {
+                    Ok(_) => continue,
+                    Err(pos) => checked.insert(pos, key),
                 }
                 let Some((t0, opp0, t1, opp1)) = find_adjacent_pair(tris, e0, e1) else {
                     continue;

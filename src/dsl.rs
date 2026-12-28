@@ -4,7 +4,6 @@
 //! mesh + geodesic heat-diffusion skinning, 2-Bone/FABRIK IK, Transform constraints, Spring/Verlet
 //! secondary physics chains, and multi-clip Bézier animations in ~15 readable lines.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use crate::animation::{
@@ -1306,7 +1305,6 @@ fn parse_param_grid_entry(
     };
 
     let mut kf = KeyformPose::default();
-    let mut bone_map: HashMap<String, usize> = HashMap::new();
     for tok in body.split_whitespace() {
         let Some((lhs, rhs)) = tok.split_once('=') else {
             continue;
@@ -1358,14 +1356,16 @@ fn parse_param_grid_entry(
             });
             continue;
         }
-        let idx = *bone_map.entry(target.to_string()).or_insert_with(|| {
+        let idx = if let Some(i) = kf.bone_deltas.iter().position(|b| b.bone_name == target) {
+            i
+        } else {
             let i = kf.bone_deltas.len();
             kf.bone_deltas.push(BoneDelta {
                 bone_name: target.to_string(),
                 ..Default::default()
             });
             i
-        });
+        };
         let bd = &mut kf.bone_deltas[idx];
         match prop {
             "pos" | "translate" => {
@@ -1387,14 +1387,22 @@ fn parse_param_grid_entry(
     Ok((xk, yk, kf))
 }
 
-fn parse_kv<'a>(tokens: &[&'a str]) -> HashMap<&'a str, &'a str> {
-    let mut m = HashMap::new();
+struct KvMap<'a>(Vec<(&'a str, &'a str)>);
+
+impl<'a> KvMap<'a> {
+    fn get(&self, key: &str) -> Option<&&'a str> {
+        self.0.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+}
+
+fn parse_kv<'a>(tokens: &[&'a str]) -> KvMap<'a> {
+    let mut m = Vec::with_capacity(tokens.len());
     for &t in tokens {
         if let Some((k, v)) = t.split_once('=') {
-            m.insert(k, v);
+            m.push((k, v));
         }
     }
-    m
+    KvMap(m)
 }
 
 fn parse_f32(s: &str, line_no: usize) -> Result<f32, String> {
@@ -2016,7 +2024,7 @@ pub fn compile_dsl(
             }
         }
         // Compile `attach <slot> t=<time> "<name>"|null` keyframes, auto-meshing alternate layers!
-        let mut att_groups: HashMap<usize, Vec<AttachmentKeyframe>> = HashMap::new();
+        let mut att_groups: Vec<(usize, Vec<AttachmentKeyframe>)> = Vec::new();
         for ak in &da.attachments {
             let si = skel.find_slot(&ak.slot).ok_or_else(|| {
                 format!(
@@ -2094,17 +2102,16 @@ pub fn compile_dsl(
                 }
                 skel.default_skin.insert(&ak.slot, Attachment::Mesh(mesh));
             }
-            att_groups
-                .entry(si)
-                .or_default()
-                .push(AttachmentKeyframe::new(ak.time, ak.attachment.clone()));
-        }
-        let mut att_slots: Vec<usize> = att_groups.keys().copied().collect();
-        crate::math::compact_sort(&mut att_slots);
-        for si in att_slots {
-            if let Some(frames) = att_groups.remove(&si) {
-                clip.add_slot_attachment(si, frames);
+            let kf = AttachmentKeyframe::new(ak.time, ak.attachment.clone());
+            if let Some((_, list)) = att_groups.iter_mut().find(|(s, _)| *s == si) {
+                list.push(kf);
+            } else {
+                att_groups.push((si, vec![kf]));
             }
+        }
+        crate::math::compact_sort_by(&mut att_groups, |a, b| a.0.cmp(&b.0));
+        for (si, frames) in att_groups {
+            clip.add_slot_attachment(si, frames);
         }
         animations.push(clip);
     }
@@ -2190,6 +2197,7 @@ pub fn load_layers_from_source(source: &Path) -> Result<Vec<LayerImage>, String>
 
 #[cfg(test)]
 mod tests {
+    use crate::math::SmallMap;
     use super::*;
     use crate::image::RgbaImage;
 
@@ -2340,7 +2348,7 @@ param_grid ParamBreath(0..1) {
         assert_eq!(rig.skeleton.param_rig.params.len(), 3);
 
         let mut pose = crate::skeleton::SkeletonPose::from_data(&rig.skeleton);
-        let vals = HashMap::from([
+        let vals = SmallMap::from([
             ("ParamAngleX".into(), 15.0),
             ("ParamAngleY".into(), 30.0),
             ("ParamBreath".into(), 0.5),
@@ -2351,7 +2359,10 @@ param_grid ParamBreath(0..1) {
         assert!((pose.bones[1].x - 4.0).abs() < 1e-3, "x={}", pose.bones[1].x);
         assert!((pose.bones[1].y - 26.0).abs() < 1e-3, "y={}", pose.bones[1].y);
         assert!((pose.bones[1].rotation + 3.0).abs() < 1e-3);
-        let ffd = &pose.ffd_offsets[&("face".to_string(), "face".to_string())];
+        let ffd = pose
+            .ffd_offsets
+            .get(&("face".to_string(), "face".to_string()))
+            .expect("face ffd");
         assert!(!ffd.is_empty());
         assert!(ffd[0].distance(Vec2::new(3.0, 3.0)) < 1e-3);
     }
@@ -2401,12 +2412,12 @@ param_grid ParamAngleX(-30..30) {
 
         // At ParamAngleX = 0 -> exact identity vs rest pose
         let mut pose0 = crate::skeleton::SkeletonPose::from_data(&rig.skeleton);
-        rig.evaluate_params(&mut pose0, &HashMap::from([("ParamAngleX".into(), 0.0)]));
+        rig.evaluate_params(&mut pose0, &SmallMap::from([("ParamAngleX".into(), 0.0)]));
         let v0 = deform_mesh_vertices(&rig.skeleton, &pose0, "face", 1, mesh);
 
         // At ParamAngleX = 30 -> top vertices shear right (+x), bottom vertices shear left (-x)!
         let mut pose30 = crate::skeleton::SkeletonPose::from_data(&rig.skeleton);
-        rig.evaluate_params(&mut pose30, &HashMap::from([("ParamAngleX".into(), 30.0)]));
+        rig.evaluate_params(&mut pose30, &SmallMap::from([("ParamAngleX".into(), 30.0)]));
         let v30 = deform_mesh_vertices(&rig.skeleton, &pose30, "face", 1, mesh);
 
         let top_idx = v0

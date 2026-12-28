@@ -2955,3 +2955,116 @@ fn cli_budget_enforces_max_vram_kb_ci_gate_and_emits_json_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_pose_exports_single_frame_skel_and_autocropped_rgba_png_portrait_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::atlas::pack_atlas;
+    use tendo::constraints::ConstraintRig;
+    use tendo::image::{LayerImage, RgbaImage};
+    use tendo::math::Color;
+    use tendo::skeleton::{Attachment, BoneData, RegionAttachment, SkeletonData, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4523_pose");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut tex = RgbaImage::new(40, 40);
+    for y in 4..36 {
+        for x in 4..36 {
+            tex.set_pixel(x, y, [40, 190, 255, 255]);
+        }
+    }
+    let atlas = pack_atlas(
+        "portrait.png",
+        &[LayerImage {
+            name: "gem".into(),
+            offset_x: 0,
+            offset_y: 0,
+            opacity: 1.0,
+            visible: true,
+            image: tex,
+        }],
+        2,
+        true,
+        true,
+    )
+    .unwrap();
+    atlas.save(&dir, "portrait.atlas").unwrap();
+
+    let mut s = SkeletonData::new("portrait");
+    s.width = 128.0;
+    s.height = 128.0;
+    let root = s.add_bone(BoneData::new("root", None));
+    let body = s.add_bone(BoneData::new("body", Some(root)).with_length(30.0));
+    s.add_slot(SlotData::new("gem", body));
+    s.default_skin.insert(
+        "gem",
+        Attachment::Region(RegionAttachment {
+            name: "gem".into(),
+            region_name: "gem".into(),
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 36.0,
+            height: 36.0,
+            color: Color::WHITE,
+        }),
+    );
+    s.compute_bind_poses();
+    let mut c = AnimationClip::new("spin", 1.0, true);
+    c.add_rotate(body, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(1.0, 90.0, Curve::Linear)]);
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![c],
+    };
+    let in_p = dir.join("portrait.json");
+    let out_skel = dir.join("pose_mid.skel");
+    let out_png = dir.join("portrait_mid.png");
+    fs::write(&in_p, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let o = Command::new(bin)
+        .args([
+            "pose",
+            in_p.to_str().unwrap(),
+            "--clip",
+            "spin",
+            "--time",
+            "0.5",
+            "--name",
+            "victory",
+            "--only",
+            "--out",
+            out_skel.to_str().unwrap(),
+            "--png",
+            out_png.to_str().unwrap(),
+            "--autocrop",
+            "--size",
+            "256",
+        ])
+        .output()
+        .expect("run tendo pose");
+    assert!(o.status.success(), "pose failed: {}", String::from_utf8_lossy(&o.stderr));
+
+    let loaded = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "rt").unwrap();
+    assert_eq!(loaded.animations.len(), 1);
+    assert_eq!(loaded.animations[0].name, "victory");
+    assert!(!loaded.animations[0].bone_rotate.is_empty());
+    for tl in &loaded.animations[0].bone_rotate {
+        assert_eq!(tl.frames.len(), 1);
+        assert!(tl.frames[0].time.abs() < 1e-6);
+    }
+
+    let img = RgbaImage::load_png(&out_png).expect("load portrait png");
+    assert!(img.width > 10 && img.width < 200, "autocrop should trim 256px margin, got {}x{}", img.width, img.height);
+    assert!(img.data.chunks_exact(4).any(|px| px[3] > 200 && px[2] > 200), "portrait must contain visible gem pixels");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -4,7 +4,6 @@
 //! (weighted CDT meshes, regions, paths), and `animations` (bone TRS+shear with Spine 4.2
 //! cubic Bézier curves, slot color/attachment, IK mix, and FFD/Blendshape deform timelines).
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::animation::{
@@ -672,7 +671,12 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
     let mut anim_obj: Vec<(String, JsonValue)> = Vec::new();
 
     // 1. Bones
-    let mut bone_timelines: HashMap<usize, Vec<(String, JsonValue)>> = HashMap::new();
+    let mut bone_timelines: Vec<Vec<(String, JsonValue)>> = vec![Vec::new(); skel.bones.len()];
+    let push_btl = |map: &mut Vec<Vec<(String, JsonValue)>>, bi: usize, k: &str, v: JsonValue| {
+        if let Some(slot) = map.get_mut(bi) {
+            slot.push((k.into(), v));
+        }
+    };
 
     for tl in &clip.bone_rotate {
         let mut keys = Vec::with_capacity(tl.frames.len());
@@ -690,10 +694,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             }
             keys.push(JsonValue::obj(e));
         }
-        bone_timelines
-            .entry(tl.bone_index)
-            .or_default()
-            .push(("rotate".into(), JsonValue::Array(keys)));
+        push_btl(&mut bone_timelines, tl.bone_index, "rotate", JsonValue::Array(keys));
     }
 
     for tl in &clip.bone_translate {
@@ -734,10 +735,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             }
             keys.push(JsonValue::obj(e));
         }
-        bone_timelines
-            .entry(tl.bone_index)
-            .or_default()
-            .push(("translate".into(), JsonValue::Array(keys)));
+        push_btl(&mut bone_timelines, tl.bone_index, "translate", JsonValue::Array(keys));
     }
 
     for tl in &clip.bone_scale {
@@ -757,10 +755,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             }
             keys.push(JsonValue::obj(e));
         }
-        bone_timelines
-            .entry(tl.bone_index)
-            .or_default()
-            .push(("scale".into(), JsonValue::Array(keys)));
+        push_btl(&mut bone_timelines, tl.bone_index, "scale", JsonValue::Array(keys));
     }
 
     for tl in &clip.bone_shear {
@@ -776,29 +771,29 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             }
             keys.push(JsonValue::obj(e));
         }
-        bone_timelines
-            .entry(tl.bone_index)
-            .or_default()
-            .push(("shear".into(), JsonValue::Array(keys)));
+        push_btl(&mut bone_timelines, tl.bone_index, "shear", JsonValue::Array(keys));
     }
 
-    if !bone_timelines.is_empty() {
-        let mut b_indices: Vec<usize> = bone_timelines.keys().copied().collect();
-        crate::math::compact_sort(&mut b_indices);
-        let entries: Vec<(String, JsonValue)> = b_indices
-            .into_iter()
-            .filter_map(|bi| {
-                let bname = skel.bones.get(bi)?.name.clone();
-                bone_timelines
-                    .remove(&bi)
-                    .map(|tl| (bname, JsonValue::Object(tl)))
-            })
-            .collect();
-        anim_obj.push(("bones".into(), JsonValue::Object(entries)));
+    let bone_entries: Vec<(String, JsonValue)> = bone_timelines
+        .into_iter()
+        .enumerate()
+        .filter(|(_, tl)| !tl.is_empty())
+        .filter_map(|(bi, tl)| {
+            let bname = skel.bones.get(bi)?.name.clone();
+            Some((bname, JsonValue::Object(tl)))
+        })
+        .collect();
+    if !bone_entries.is_empty() {
+        anim_obj.push(("bones".into(), JsonValue::Object(bone_entries)));
     }
 
     // 2. Slots (color / two-color rgba2 / attachment)
-    let mut slot_timelines: HashMap<usize, Vec<(String, JsonValue)>> = HashMap::new();
+    let mut slot_timelines: Vec<Vec<(String, JsonValue)>> = vec![Vec::new(); skel.slots.len()];
+    let push_stl = |map: &mut Vec<Vec<(String, JsonValue)>>, si: usize, k: &str, v: JsonValue| {
+        if let Some(slot) = map.get_mut(si) {
+            slot.push((k.into(), v));
+        }
+    };
     for tl in &clip.slot_color {
         let keys: Vec<JsonValue> = tl
             .frames
@@ -815,10 +810,12 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                 JsonValue::obj(e)
             })
             .collect();
-        slot_timelines
-            .entry(tl.slot_index)
-            .or_default()
-            .push((if v38 { "color" } else { "rgba" }.into(), JsonValue::Array(keys)));
+        push_stl(
+            &mut slot_timelines,
+            tl.slot_index,
+            if v38 { "color" } else { "rgba" },
+            JsonValue::Array(keys),
+        );
     }
     for tl in &clip.slot_two_color {
         let keys: Vec<JsonValue> = tl
@@ -841,10 +838,12 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                 JsonValue::obj(e)
             })
             .collect();
-        slot_timelines
-            .entry(tl.slot_index)
-            .or_default()
-            .push((if v38 { "twoColor" } else { "rgba2" }.into(), JsonValue::Array(keys)));
+        push_stl(
+            &mut slot_timelines,
+            tl.slot_index,
+            if v38 { "twoColor" } else { "rgba2" },
+            JsonValue::Array(keys),
+        );
     }
     for tl in &clip.slot_attachment {
         let keys: Vec<JsonValue> = tl
@@ -858,28 +857,35 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                 JsonValue::obj(vec![("time", JsonValue::num(k.time)), ("name", name_v)])
             })
             .collect();
-        slot_timelines
-            .entry(tl.slot_index)
-            .or_default()
-            .push(("attachment".into(), JsonValue::Array(keys)));
+        push_stl(
+            &mut slot_timelines,
+            tl.slot_index,
+            "attachment",
+            JsonValue::Array(keys),
+        );
     }
-    if !slot_timelines.is_empty() {
-        let mut s_indices: Vec<usize> = slot_timelines.keys().copied().collect();
-        crate::math::compact_sort(&mut s_indices);
-        let entries: Vec<(String, JsonValue)> = s_indices
-            .into_iter()
-            .filter_map(|si| {
-                let sname = skel.slots[si].name.clone();
-                slot_timelines
-                    .remove(&si)
-                    .map(|tl| (sname, JsonValue::Object(tl)))
-            })
-            .collect();
-        anim_obj.push(("slots".into(), JsonValue::Object(entries)));
+    let slot_entries_anim: Vec<(String, JsonValue)> = slot_timelines
+        .into_iter()
+        .enumerate()
+        .filter(|(_, tl)| !tl.is_empty())
+        .filter_map(|(si, tl)| {
+            let sname = skel.slots.get(si)?.name.clone();
+            Some((sname, JsonValue::Object(tl)))
+        })
+        .collect();
+    if !slot_entries_anim.is_empty() {
+        anim_obj.push(("slots".into(), JsonValue::Object(slot_entries_anim)));
     }
 
     // 3. Attachments deform timelines (bake BlendShape timelines + FFD deforms to Spine 4.2 deform!)
-    let mut deform_slots: HashMap<(String, String), Vec<JsonValue>> = HashMap::new();
+    let mut deform_slots: Vec<((String, String), Vec<JsonValue>)> = Vec::new();
+    let set_deform = |dst: &mut Vec<((String, String), Vec<JsonValue>)>, k: (String, String), v: Vec<JsonValue>| {
+        if let Some((_, existing)) = dst.iter_mut().find(|(ek, _)| *ek == k) {
+            *existing = v;
+        } else {
+            dst.push((k, v));
+        }
+    };
     for tl in &clip.deforms {
         let keys: Vec<JsonValue> = tl
             .frames
@@ -896,17 +902,19 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                 ])
             })
             .collect();
-        deform_slots.insert((tl.slot_name.clone(), tl.attachment_name.clone()), keys);
+        set_deform(&mut deform_slots, (tl.slot_name.clone(), tl.attachment_name.clone()), keys);
     }
 
     // Group blendshapes by (slot, att) and sample at their union keyframe timestamps
-    let mut bs_groups: HashMap<(String, String), Vec<&crate::animation::BlendShapeTimeline>> =
-        HashMap::new();
+    let mut bs_groups: Vec<((String, String), Vec<&crate::animation::BlendShapeTimeline>)> =
+        Vec::new();
     for tl in &clip.blendshapes {
-        bs_groups
-            .entry((tl.slot_name.clone(), tl.attachment_name.clone()))
-            .or_default()
-            .push(tl);
+        let key = (tl.slot_name.clone(), tl.attachment_name.clone());
+        if let Some((_, list)) = bs_groups.iter_mut().find(|(k, _)| *k == key) {
+            list.push(tl);
+        } else {
+            bs_groups.push((key, vec![tl]));
+        }
     }
     for ((sname, aname), group) in bs_groups {
         let (v_count, shapes) = match skel.default_skin.get(&sname, &aname) {
@@ -943,18 +951,22 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                 ("vertices", JsonValue::Array(verts)),
             ]));
         }
-        deform_slots.insert((sname, aname), keys);
+        set_deform(&mut deform_slots, (sname, aname), keys);
     }
 
     if !deform_slots.is_empty() {
-        let mut by_slot: HashMap<String, Vec<(String, JsonValue)>> = HashMap::new();
+        let mut by_slot: Vec<(String, Vec<(String, JsonValue)>)> = Vec::new();
         for ((sname, aname), keys) in deform_slots {
             let val = if v38 {
                 JsonValue::Array(keys)
             } else {
                 JsonValue::obj(vec![("deform", JsonValue::Array(keys))])
             };
-            by_slot.entry(sname).or_default().push((aname, val));
+            if let Some((_, list)) = by_slot.iter_mut().find(|(s, _)| *s == sname) {
+                list.push((aname, val));
+            } else {
+                by_slot.push((sname, vec![(aname, val)]));
+            }
         }
         let mut slot_entries: Vec<(String, JsonValue)> = by_slot
             .into_iter()
@@ -1256,20 +1268,20 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
     if bones.is_empty() {
         return Err("skeleton has 0 bones".into());
     }
-    let mut bone_names: HashSet<String> = HashSet::new();
+    let mut bone_names: Vec<&str> = Vec::with_capacity(bones.len());
     for (i, b) in bones.iter().enumerate() {
         let name = b
             .get("name")
             .and_then(|v| v.as_str())
             .ok_or(format!("bone[{i}] missing name"))?;
         if let Some(parent) = b.get("parent").and_then(|v| v.as_str())
-            && !bone_names.contains(parent)
+            && !bone_names.contains(&parent)
         {
             return Err(format!(
                 "bone '{name}' references unknown or non-preceding parent '{parent}'"
             ));
         }
-        bone_names.insert(name.to_string());
+        bone_names.push(name);
     }
 
     // Validate slots
@@ -1277,7 +1289,7 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
         .get("slots")
         .and_then(|v| v.as_array())
         .ok_or("missing 'slots' array")?;
-    let mut slot_names: HashSet<String> = HashSet::new();
+    let mut slot_names: Vec<&str> = Vec::with_capacity(slots.len());
     for (i, s) in slots.iter().enumerate() {
         let sname = s
             .get("name")
@@ -1287,10 +1299,10 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
             .get("bone")
             .and_then(|v| v.as_str())
             .ok_or(format!("slot '{sname}' missing bone"))?;
-        if !bone_names.contains(bname) {
+        if !bone_names.contains(&bname) {
             return Err(format!("slot '{sname}' references missing bone '{bname}'"));
         }
-        slot_names.insert(sname.to_string());
+        slot_names.push(sname);
     }
 
     // Validate skins & weighted mesh packets
@@ -1306,7 +1318,7 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
             continue;
         };
         for (sname, slot_obj) in atts {
-            if !slot_names.contains(sname) {
+            if !slot_names.contains(&sname.as_str()) {
                 return Err(format!("skin references unknown slot '{sname}'"));
             }
             let Some(att_list) = slot_obj.as_object() else {

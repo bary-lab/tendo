@@ -5,8 +5,6 @@
 //! parameter updates (`set_param`), multi-track cross-fading (`set_animation`), and zero-copy
 //! linear-memory framebuffer access.
 
-use std::collections::HashMap;
-
 use crate::animation::{
     AnimationState, ApplyParams, BoneMask, EventKeyframe, MixBlend, RigAsset, TrackEntry,
     blend_poses_masked,
@@ -15,7 +13,7 @@ use crate::atlas::TextureAtlas;
 use crate::constraints::ConstraintRig;
 use crate::eval::inspect_rig_with_atlas;
 use crate::json::JsonValue;
-use crate::math::Vec2;
+use crate::math::{SmallMap, Vec2};
 use crate::physics::PhysicsWorld;
 use crate::renderer::{RenderConfig, render_frame};
 use crate::skeleton::SkeletonPose;
@@ -30,7 +28,7 @@ pub struct WasmSession {
     pub pose: SkeletonPose,
     pub constraints: ConstraintRig,
     pub physics: PhysicsWorld,
-    pub params: HashMap<String, f32>,
+    pub params: SmallMap<String, f32>,
     pub render_cfg: RenderConfig,
     framebuffer: Vec<u8>,
 }
@@ -57,7 +55,7 @@ impl WasmSession {
             background: [0, 0, 0, 0],
             ground_shadow: None,
         };
-        let mut params = HashMap::new();
+        let mut params = SmallMap::new();
         for p in &rig.skeleton.param_rig.params {
             params.insert(p.name.clone(), p.default);
         }

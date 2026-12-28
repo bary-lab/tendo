@@ -199,7 +199,10 @@ pub fn solve_ik_1bone(
     if mix <= 0.0 {
         return;
     }
-    let origin = pose.bones[bone_idx].world_origin();
+    let (Some(bdata), Some(bpose)) = (skel.bones.get(bone_idx), pose.bones.get_mut(bone_idx)) else {
+        return;
+    };
+    let origin = bpose.world_origin();
     let dir = target_world - origin;
     let dist = dir.length();
     if dist < 1e-6 {
@@ -207,16 +210,16 @@ pub fn solve_ik_1bone(
     }
 
     let desired_world_deg = dir.angle() * RAD_TO_DEG;
-    let current_world_deg = pose.bones[bone_idx].world.world_rotation_x_deg();
+    let current_world_deg = bpose.world.world_rotation_x_deg();
     let delta = shortest_angle_delta_deg(current_world_deg, desired_world_deg) * mix.clamp(0.0, 1.0);
-    pose.bones[bone_idx].rotation = wrap_angle_deg(pose.bones[bone_idx].rotation + delta);
+    bpose.rotation = wrap_angle_deg(bpose.rotation + delta);
 
-    let len = skel.bones[bone_idx].length;
+    let len = bdata.length;
     if len > 1e-5 {
-        let cur_len = pose.bones[bone_idx].world.world_scale_x() * len;
+        let cur_len = bpose.world.world_scale_x() * len;
         if (compress && dist < cur_len) || (stretch && dist > cur_len) {
             let ratio = dist / cur_len.max(1e-5);
-            pose.bones[bone_idx].scale_x *= 1.0 + (ratio - 1.0) * mix;
+            bpose.scale_x *= 1.0 + (ratio - 1.0) * mix;
         }
     }
     pose.update_subtree_world_transforms(skel, bone_idx);
@@ -229,30 +232,37 @@ pub fn solve_ik_2bone(
     c: &IkConstraintData,
     target_world: Vec2,
 ) {
-    if c.mix <= 0.0 || c.bones.is_empty() {
+    if c.mix <= 0.0 {
         return;
     }
-    if c.bones.len() == 1 {
+    let Some(&parent_idx) = c.bones.first() else {
+        return;
+    };
+    let Some(&child_idx) = c.bones.get(1) else {
         solve_ik_1bone(
             skel,
             pose,
-            c.bones[0],
+            parent_idx,
             target_world,
             c.mix,
             c.compress,
             c.stretch,
         );
         return;
-    }
-
-    let parent_idx = c.bones[0];
-    let child_idx = c.bones[1];
+    };
     let mix = c.mix.clamp(0.0, 1.0);
 
-    let p_origin = pose.bones[parent_idx].world_origin();
-    let c_origin = pose.bones[child_idx].world_origin();
+    let (Some(p_pose), Some(c_pose), Some(c_data)) = (
+        pose.bones.get(parent_idx),
+        pose.bones.get(child_idx),
+        skel.bones.get(child_idx),
+    ) else {
+        return;
+    };
+    let p_origin = p_pose.world_origin();
+    let c_origin = c_pose.world_origin();
     let l1 = p_origin.distance(c_origin);
-    let l2 = skel.bones[child_idx].length * pose.bones[child_idx].world.world_scale_x();
+    let l2 = c_data.length * c_pose.world.world_scale_x();
     if l1 < 1e-5 || l2 < 1e-5 {
         solve_ik_1bone(skel, pose, parent_idx, target_world, mix, c.compress, c.stretch);
         return;
@@ -308,20 +318,26 @@ pub fn solve_ik_2bone(
     let desired_c_world_deg = (target_angle - bend_sign * alpha + bend_sign * (PI - beta)) * RAD_TO_DEG;
 
     // Apply parent rotation delta
-    let cur_p_world_deg = pose.bones[parent_idx].world.world_rotation_x_deg();
-    let dp = shortest_angle_delta_deg(cur_p_world_deg, desired_p_world_deg) * mix;
-    pose.bones[parent_idx].rotation = wrap_angle_deg(pose.bones[parent_idx].rotation + dp);
-    if (scale_factor - 1.0).abs() > 1e-5 {
-        let s = 1.0 + (scale_factor - 1.0) * mix;
-        pose.bones[parent_idx].scale_x *= s;
-        pose.bones[child_idx].scale_x *= s;
+    if let Some(pp) = pose.bones.get_mut(parent_idx) {
+        let cur_p_world_deg = pp.world.world_rotation_x_deg();
+        let dp = shortest_angle_delta_deg(cur_p_world_deg, desired_p_world_deg) * mix;
+        pp.rotation = wrap_angle_deg(pp.rotation + dp);
+        if (scale_factor - 1.0).abs() > 1e-5 {
+            let s = 1.0 + (scale_factor - 1.0) * mix;
+            pp.scale_x *= s;
+            if let Some(cp) = pose.bones.get_mut(child_idx) {
+                cp.scale_x *= s;
+            }
+        }
     }
     pose.update_subtree_world_transforms(skel, parent_idx);
 
     // Apply child rotation delta
-    let cur_c_world_deg = pose.bones[child_idx].world.world_rotation_x_deg();
-    let dc = shortest_angle_delta_deg(cur_c_world_deg, desired_c_world_deg) * mix;
-    pose.bones[child_idx].rotation = wrap_angle_deg(pose.bones[child_idx].rotation + dc);
+    if let Some(cp) = pose.bones.get_mut(child_idx) {
+        let cur_c_world_deg = cp.world.world_rotation_x_deg();
+        let dc = shortest_angle_delta_deg(cur_c_world_deg, desired_c_world_deg) * mix;
+        cp.rotation = wrap_angle_deg(cp.rotation + dc);
+    }
     pose.update_subtree_world_transforms(skel, child_idx);
 }
 
@@ -337,51 +353,62 @@ pub fn solve_fabrik(
     if n < 2 || c.mix <= 0.0 {
         return 0.0;
     }
+    let Some(&last_bone) = c.bones.last() else {
+        return 0.0;
+    };
     let mix = c.mix.clamp(0.0, 1.0);
 
     // Build joint positions P[0..=n] where P[i] = origin of bones[i], P[n] = tip of bones[n-1]
     let mut joints = Vec::with_capacity(n + 1);
     for &b in &c.bones {
-        joints.push(pose.bones[b].world_origin());
+        let Some(bp) = pose.bones.get(b) else {
+            return 0.0;
+        };
+        joints.push(bp.world_origin());
     }
-    let last_bone = c.bones[n - 1];
-    joints.push(pose.bones[last_bone].world_tip(skel.bones[last_bone].length));
+    let (Some(lb_pose), Some(lb_data)) = (pose.bones.get(last_bone), skel.bones.get(last_bone)) else {
+        return 0.0;
+    };
+    joints.push(lb_pose.world_tip(lb_data.length));
 
     let mut lengths = Vec::with_capacity(n);
     let mut total_len = 0.0f32;
-    for i in 0..n {
-        let l = joints[i].distance(joints[i + 1]).max(1e-5);
-        lengths.push(l);
-        total_len += l;
+    for pair in joints.windows(2) {
+        if let [a, b] = *pair {
+            let l = a.distance(b).max(1e-5);
+            lengths.push(l);
+            total_len += l;
+        }
     }
 
-    let root = joints[0];
+    let root = joints.first().copied().unwrap_or(Vec2::ZERO);
     let root_to_target = target_world - root;
     let dist_to_target = root_to_target.length();
 
     if dist_to_target >= total_len {
-        // Target unreachable: stretch smoothly toward target
         let dir = if dist_to_target > 1e-6 {
             root_to_target / dist_to_target
         } else {
             Vec2::UNIT_X
         };
         let mut cur = root;
-        for i in 0..n {
-            joints[i] = cur;
-            cur += dir * lengths[i];
+        for (j, &len) in joints.iter_mut().zip(lengths.iter()) {
+            *j = cur;
+            cur += dir * len;
         }
-        joints[n] = cur;
+        if let Some(last) = joints.last_mut() {
+            *last = cur;
+        }
     } else {
-        // If joints are strictly collinear with target, apply tiny perpendicular perturbation
-        // so FABRIK folds cleanly instead of stagnating in a 1D line singularity.
         let target_dir = if dist_to_target > 1e-6 {
             root_to_target / dist_to_target
         } else {
             Vec2::UNIT_X
         };
         let perp = target_dir.perp();
-        let max_dev = joints[1..n]
+        let max_dev = joints
+            .get(1..n)
+            .unwrap_or(&[])
             .iter()
             .map(|&p| (p - root).cross(target_dir).abs())
             .fold(0.0f32, f32::max);
@@ -396,53 +423,74 @@ pub fn solve_fabrik(
         let max_iters = c.max_iterations.max(64);
 
         for _ in 0..max_iters {
-            if joints[n].distance(target_world) <= c.tolerance {
+            if joints.last().copied().unwrap_or(Vec2::ZERO).distance(target_world) <= c.tolerance {
                 break;
             }
             // Forward pass: pull tip to target
-            joints[n] = target_world;
-            for i in (0..n).rev() {
-                let dir = (joints[i] - joints[i + 1]).normalized();
-                let dir = if dir.length_sq() < 1e-8 { Vec2::UNIT_X } else { dir };
-                joints[i] = joints[i + 1] + dir * lengths[i];
+            if let Some(last) = joints.last_mut() {
+                *last = target_world;
             }
-            // Backward pass: pin root back
-            joints[0] = root;
-            for i in 0..n {
-                let mut dir = (joints[i + 1] - joints[i]).normalized();
-                if dir.length_sq() < 1e-8 {
-                    dir = Vec2::UNIT_X;
-                }
-                if let Some(limit) = max_angle_rad
-                    && i > 0
+            for i in (0..n).rev() {
+                if let (Some(&ji), Some(&jnext), Some(&len)) =
+                    (joints.get(i), joints.get(i + 1), lengths.get(i))
                 {
-                    let prev_dir = (joints[i] - joints[i - 1]).normalized();
-                    let rel = prev_dir.cross(dir).atan2(prev_dir.dot(dir));
-                    if rel.abs() > limit {
-                        dir = prev_dir.rotate(rel.clamp(-limit, limit));
+                    let dir = (ji - jnext).normalized();
+                    let dir = if dir.length_sq() < 1e-8 { Vec2::UNIT_X } else { dir };
+                    if let Some(slot) = joints.get_mut(i) {
+                        *slot = jnext + dir * len;
                     }
                 }
-                joints[i + 1] = joints[i] + dir * lengths[i];
+            }
+            // Backward pass: pin root back
+            if let Some(first) = joints.first_mut() {
+                *first = root;
+            }
+            for i in 0..n {
+                if let (Some(&ji), Some(&jnext), Some(&len)) =
+                    (joints.get(i), joints.get(i + 1), lengths.get(i))
+                {
+                    let mut dir = (jnext - ji).normalized();
+                    if dir.length_sq() < 1e-8 {
+                        dir = Vec2::UNIT_X;
+                    }
+                    if let Some(limit) = max_angle_rad
+                        && let Some(prev_idx) = i.checked_sub(1)
+                        && let Some(&jprev) = joints.get(prev_idx)
+                    {
+                        let prev_dir = (ji - jprev).normalized();
+                        let rel = prev_dir.cross(dir).atan2(prev_dir.dot(dir));
+                        if rel.abs() > limit {
+                            dir = prev_dir.rotate(rel.clamp(-limit, limit));
+                        }
+                    }
+                    if let Some(slot) = joints.get_mut(i + 1) {
+                        *slot = ji + dir * len;
+                    }
+                }
             }
         }
     }
 
     // Apply solved joint angles to skeleton hierarchy with `mix`
-    for i in 0..n {
-        let b = c.bones[i];
-        let seg = joints[i + 1] - joints[i];
+    for (&b, pair) in c.bones.iter().zip(joints.windows(2)) {
+        let [j0, j1] = *pair else { continue };
+        let seg = j1 - j0;
         if seg.length_sq() < 1e-10 {
             continue;
         }
         let desired_world_deg = seg.angle() * RAD_TO_DEG;
-        let cur_world_deg = pose.bones[b].world.world_rotation_x_deg();
-        let delta = shortest_angle_delta_deg(cur_world_deg, desired_world_deg) * mix;
-        pose.bones[b].rotation = wrap_angle_deg(pose.bones[b].rotation + delta);
+        if let Some(bp) = pose.bones.get_mut(b) {
+            let cur_world_deg = bp.world.world_rotation_x_deg();
+            let delta = shortest_angle_delta_deg(cur_world_deg, desired_world_deg) * mix;
+            bp.rotation = wrap_angle_deg(bp.rotation + delta);
+        }
         pose.update_subtree_world_transforms(skel, b);
     }
 
-    let final_tip = pose.bones[last_bone].world_tip(skel.bones[last_bone].length);
-    final_tip.distance(target_world)
+    pose.bones
+        .get(last_bone)
+        .zip(skel.bones.get(last_bone))
+        .map_or(0.0, |(bp, bd)| bp.world_tip(bd.length).distance(target_world))
 }
 
 /// Apply a Transform Constraint copying target TRS+shear onto constrained bones.
@@ -451,7 +499,10 @@ pub fn apply_transform_constraint(
     pose: &mut SkeletonPose,
     c: &TransformConstraintData,
 ) {
-    let tw = pose.bones[c.target_bone].world;
+    let Some(tb_snapshot) = pose.bones.get(c.target_bone).cloned() else {
+        return;
+    };
+    let tw = tb_snapshot.world;
     let t_rot = tw.world_rotation_x_deg();
     let t_pos = tw.translation();
     let t_sx = tw.world_scale_x();
@@ -460,8 +511,10 @@ pub fn apply_transform_constraint(
 
     for &b_idx in &c.bones {
         if c.local {
-            let tb = pose.bones[c.target_bone].clone();
-            let bp = &mut pose.bones[b_idx];
+            let Some(bp) = pose.bones.get_mut(b_idx) else {
+                continue;
+            };
+            let tb = &tb_snapshot;
             if c.rotate_mix > 0.0 {
                 let target_r = if c.relative {
                     bp.rotation + tb.rotation + c.offset_rotation
@@ -496,47 +549,60 @@ pub fn apply_transform_constraint(
         } else {
             // World-space constraint
             if c.translate_mix_x > 0.0 || c.translate_mix_y > 0.0 {
-                let cur_pos = pose.bones[b_idx].world_origin();
+                let cur_pos = match pose.bones.get(b_idx) {
+                    Some(bp) => bp.world_origin(),
+                    None => continue,
+                };
                 let desired_world = Vec2::new(
                     cur_pos.x + (t_pos.x + c.offset_x - cur_pos.x) * c.translate_mix_x,
                     cur_pos.y + (t_pos.y + c.offset_y - cur_pos.y) * c.translate_mix_y,
                 );
-                let local_pos = match skel.bones[b_idx].parent {
-                    Some(p) => pose.bones[p].world_to_local(desired_world),
+                let local_pos = match skel.bones.get(b_idx).and_then(|b| b.parent) {
+                    Some(p) => pose
+                        .bones
+                        .get(p)
+                        .map_or(desired_world, |pp| pp.world_to_local(desired_world)),
                     None => desired_world,
                 };
-                pose.bones[b_idx].x = local_pos.x;
-                pose.bones[b_idx].y = local_pos.y;
+                if let Some(bp) = pose.bones.get_mut(b_idx) {
+                    bp.x = local_pos.x;
+                    bp.y = local_pos.y;
+                }
                 pose.update_subtree_world_transforms(skel, b_idx);
             }
             if c.rotate_mix > 0.0 {
-                let cur_rot = pose.bones[b_idx].world.world_rotation_x_deg();
-                let target_r = if c.relative {
-                    cur_rot + t_rot + c.offset_rotation
-                } else {
-                    t_rot + c.offset_rotation
-                };
-                let delta = shortest_angle_delta_deg(cur_rot, target_r) * c.rotate_mix;
-                pose.bones[b_idx].rotation = wrap_angle_deg(pose.bones[b_idx].rotation + delta);
+                if let Some(bp) = pose.bones.get_mut(b_idx) {
+                    let cur_rot = bp.world.world_rotation_x_deg();
+                    let target_r = if c.relative {
+                        cur_rot + t_rot + c.offset_rotation
+                    } else {
+                        t_rot + c.offset_rotation
+                    };
+                    let delta = shortest_angle_delta_deg(cur_rot, target_r) * c.rotate_mix;
+                    bp.rotation = wrap_angle_deg(bp.rotation + delta);
+                }
                 pose.update_subtree_world_transforms(skel, b_idx);
             }
             if c.scale_mix_x > 0.0 {
-                let cur_sx = pose.bones[b_idx].world.world_scale_x().max(1e-5);
-                let target_sx = (t_sx + c.offset_scale_x).max(1e-5);
-                let factor = 1.0 + (target_sx / cur_sx - 1.0) * c.scale_mix_x;
-                pose.bones[b_idx].scale_x *= factor;
+                if let Some(bp) = pose.bones.get_mut(b_idx) {
+                    let cur_sx = bp.world.world_scale_x().max(1e-5);
+                    let target_sx = (t_sx + c.offset_scale_x).max(1e-5);
+                    bp.scale_x *= 1.0 + (target_sx / cur_sx - 1.0) * c.scale_mix_x;
+                }
                 pose.update_subtree_world_transforms(skel, b_idx);
             }
             if c.scale_mix_y > 0.0 {
-                let cur_sy = pose.bones[b_idx].world.world_scale_y().max(1e-5);
-                let target_sy = (t_sy + c.offset_scale_y).max(1e-5);
-                let factor = 1.0 + (target_sy / cur_sy - 1.0) * c.scale_mix_y;
-                pose.bones[b_idx].scale_y *= factor;
+                if let Some(bp) = pose.bones.get_mut(b_idx) {
+                    let cur_sy = bp.world.world_scale_y().max(1e-5);
+                    let target_sy = (t_sy + c.offset_scale_y).max(1e-5);
+                    bp.scale_y *= 1.0 + (target_sy / cur_sy - 1.0) * c.scale_mix_y;
+                }
                 pose.update_subtree_world_transforms(skel, b_idx);
             }
             if c.shear_mix_y > 0.0 {
-                pose.bones[b_idx].shear_y +=
-                    (t_shear_y + c.offset_shear_y - pose.bones[b_idx].shear_y) * c.shear_mix_y;
+                if let Some(bp) = pose.bones.get_mut(b_idx) {
+                    bp.shear_y += (t_shear_y + c.offset_shear_y - bp.shear_y) * c.shear_mix_y;
+                }
                 pose.update_subtree_world_transforms(skel, b_idx);
             }
         }
@@ -579,10 +645,18 @@ impl PathSampler {
 
         for seg in 0..seg_count {
             let next_knot = (seg + 1) % knots;
-            let p0 = slot_world.transform_point(path.vertices[seg * 3 + 1]);
-            let p1 = slot_world.transform_point(path.vertices[seg * 3 + 2]);
-            let p2 = slot_world.transform_point(path.vertices[next_knot * 3]);
-            let p3 = slot_world.transform_point(path.vertices[next_knot * 3 + 1]);
+            let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
+                path.vertices.get(seg * 3 + 1),
+                path.vertices.get(seg * 3 + 2),
+                path.vertices.get(next_knot * 3),
+                path.vertices.get(next_knot * 3 + 1),
+            ) else {
+                continue;
+            };
+            let p0 = slot_world.transform_point(v0);
+            let p1 = slot_world.transform_point(v1);
+            let p2 = slot_world.transform_point(v2);
+            let p3 = slot_world.transform_point(v3);
 
             let start_s = if seg == 0 { 0 } else { 1 };
             for s in start_s..=steps {
@@ -609,12 +683,11 @@ impl PathSampler {
 
     /// Sample `(world_position, tangent_angle_rad)` at arc-length `dist`.
     pub fn sample_at_distance(&self, mut dist: f32) -> (Vec2, f32) {
-        if self.samples.is_empty() {
+        let Some(&first) = self.samples.first() else {
             return (Vec2::ZERO, 0.0);
-        }
-        if self.total_length <= 1e-6 {
-            let (_, p, t) = self.samples[0];
-            return (p, t.angle());
+        };
+        if self.total_length <= 1e-6 || self.samples.len() < 2 {
+            return (first.1, first.2.angle());
         }
         if self.closed {
             dist = dist.rem_euclid(self.total_length);
@@ -625,8 +698,11 @@ impl PathSampler {
             .samples
             .partition_point(|&(d, _, _)| d < dist)
             .clamp(1, self.samples.len() - 1);
-        let (d0, p0, t0) = self.samples[idx - 1];
-        let (d1, p1, t1) = self.samples[idx];
+        let (Some(&(d0, p0, t0)), Some(&(d1, p1, t1))) =
+            (self.samples.get(idx - 1), self.samples.get(idx))
+        else {
+            return (first.1, first.2.angle());
+        };
         let span = (d1 - d0).max(1e-6);
         let f = ((dist - d0) / span).clamp(0.0, 1.0);
         let pos = p0.lerp(p1, f);
@@ -649,7 +725,7 @@ pub fn apply_path_constraint(
     let Some(slot_idx) = skel.find_slot(&c.target_slot) else {
         return;
     };
-    let Some(att_name) = pose.slots[slot_idx].attachment.clone() else {
+    let Some(att_name) = pose.slots.get(slot_idx).and_then(|s| s.attachment.clone()) else {
         return;
     };
     let Some(Attachment::Path(path)) =
@@ -658,7 +734,14 @@ pub fn apply_path_constraint(
         return;
     };
 
-    let slot_world = pose.bones[skel.slots[slot_idx].bone_index].world;
+    let Some(slot_world) = skel
+        .slots
+        .get(slot_idx)
+        .and_then(|s| pose.bones.get(s.bone_index))
+        .map(|b| b.world)
+    else {
+        return;
+    };
     let sampler = PathSampler::build(path, slot_world, 24);
     if sampler.total_length <= 1e-5 {
         return;
@@ -670,22 +753,34 @@ pub fn apply_path_constraint(
     };
 
     for (i, &b_idx) in c.bones.iter().enumerate() {
-        let len = skel.bones[b_idx].length * pose.bones[b_idx].world.world_scale_x();
+        let len = skel
+            .bones
+            .get(b_idx)
+            .zip(pose.bones.get(b_idx))
+            .map_or(0.0, |(bd, bp)| bd.length * bp.world.world_scale_x());
         let (p0, tan_rad) = sampler.sample_at_distance(dist);
 
         // Translate bone origin onto path
         if c.mix_x > 0.0 || c.mix_y > 0.0 {
-            let cur = pose.bones[b_idx].world_origin();
+            let cur = match pose.bones.get(b_idx) {
+                Some(bp) => bp.world_origin(),
+                None => continue,
+            };
             let desired_world = Vec2::new(
                 cur.x + (p0.x - cur.x) * c.mix_x,
                 cur.y + (p0.y - cur.y) * c.mix_y,
             );
-            let local_pos = match skel.bones[b_idx].parent {
-                Some(p) => pose.bones[p].world_to_local(desired_world),
+            let local_pos = match skel.bones.get(b_idx).and_then(|b| b.parent) {
+                Some(p) => pose
+                    .bones
+                    .get(p)
+                    .map_or(desired_world, |pp| pp.world_to_local(desired_world)),
                 None => desired_world,
             };
-            pose.bones[b_idx].x = local_pos.x;
-            pose.bones[b_idx].y = local_pos.y;
+            if let Some(bp) = pose.bones.get_mut(b_idx) {
+                bp.x = local_pos.x;
+                bp.y = local_pos.y;
+            }
             pose.update_subtree_world_transforms(skel, b_idx);
         }
 
@@ -696,9 +791,12 @@ pub fn apply_path_constraint(
                 RotateMode::Chain | RotateMode::ChainScale => {
                     let (p1, _) = sampler.sample_at_distance(dist + len.max(1.0));
                     let chord = p1 - p0;
-                    if c.rotate_mode == RotateMode::ChainScale && len > 1e-4 {
+                    if c.rotate_mode == RotateMode::ChainScale
+                        && len > 1e-4
+                        && let Some(bp) = pose.bones.get_mut(b_idx)
+                    {
                         let ratio = chord.length() / len;
-                        pose.bones[b_idx].scale_x *= 1.0 + (ratio - 1.0) * c.mix_rotate;
+                        bp.scale_x *= 1.0 + (ratio - 1.0) * c.mix_rotate;
                     }
                     if chord.length_sq() > 1e-8 {
                         chord.angle()
@@ -708,9 +806,11 @@ pub fn apply_path_constraint(
                 }
             };
             let desired_deg = desired_angle_rad * RAD_TO_DEG + c.offset_rotation;
-            let cur_deg = pose.bones[b_idx].world.world_rotation_x_deg();
-            let delta = shortest_angle_delta_deg(cur_deg, desired_deg) * c.mix_rotate;
-            pose.bones[b_idx].rotation = wrap_angle_deg(pose.bones[b_idx].rotation + delta);
+            if let Some(bp) = pose.bones.get_mut(b_idx) {
+                let cur_deg = bp.world.world_rotation_x_deg();
+                let delta = shortest_angle_delta_deg(cur_deg, desired_deg) * c.mix_rotate;
+                bp.rotation = wrap_angle_deg(bp.rotation + delta);
+            }
             pose.update_subtree_world_transforms(skel, b_idx);
         }
 
@@ -764,20 +864,28 @@ impl ConstraintRig {
         for (_, entry) in ordered {
             match entry {
                 Entry::Ik(i) => {
-                    let c = &self.ik[i];
-                    let target = pose.bones[c.target_bone].world_origin();
-                    solve_ik_2bone(skel, pose, c, target);
+                    if let Some(c) = self.ik.get(i)
+                        && let Some(tb) = pose.bones.get(c.target_bone)
+                    {
+                        solve_ik_2bone(skel, pose, c, tb.world_origin());
+                    }
                 }
                 Entry::Fabrik(i) => {
-                    let c = &self.fabrik[i];
-                    let target = pose.bones[c.target_bone].world_origin();
-                    solve_fabrik(skel, pose, c, target);
+                    if let Some(c) = self.fabrik.get(i)
+                        && let Some(tb) = pose.bones.get(c.target_bone)
+                    {
+                        solve_fabrik(skel, pose, c, tb.world_origin());
+                    }
                 }
                 Entry::Transform(i) => {
-                    apply_transform_constraint(skel, pose, &self.transform[i]);
+                    if let Some(c) = self.transform.get(i) {
+                        apply_transform_constraint(skel, pose, c);
+                    }
                 }
                 Entry::Path(i) => {
-                    apply_path_constraint(skel, pose, &self.path[i]);
+                    if let Some(c) = self.path.get(i) {
+                        apply_path_constraint(skel, pose, c);
+                    }
                 }
             }
         }

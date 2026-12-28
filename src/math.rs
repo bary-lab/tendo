@@ -786,6 +786,227 @@ pub fn compact_sort_f32(slice: &mut [f32]) {
     compact_sort_by(slice, f32::total_cmp);
 }
 
+/// Deterministic, cache-friendly small associative map backed by a flat `Vec<(K, V)>`.
+/// Eliminates `hashbrown`/`SipHash`/`RandomState` overhead for small rig tables (bones,
+/// slots, skins, active FFD/warp/blendshape maps, parameter maps) while preserving insertion order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmallMap<K, V>(Vec<(K, V)>);
+
+impl<K, V> Default for SmallMap<K, V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+/// Vacant/occupied entry handle for [`SmallMap::entry`].
+pub struct SmallMapEntry<'a, K, V> {
+    map: &'a mut SmallMap<K, V>,
+    key: K,
+    idx: Option<usize>,
+}
+
+impl<'a, K, V> SmallMapEntry<'a, K, V> {
+    pub fn or_insert(self, default: V) -> &'a mut V {
+        self.or_insert_with(|| default)
+    }
+
+    pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
+        let pos = match self.idx {
+            Some(i) => i,
+            None => {
+                let i = self.map.0.len();
+                self.map.0.push((self.key, default()));
+                i
+            }
+        };
+        &mut self.map.0[pos].1
+    }
+}
+
+/// Borrowing iterator over `(&K, &V)` entries in a [`SmallMap`].
+pub struct SmallMapIter<'a, K, V>(std::slice::Iter<'a, (K, V)>);
+
+impl<'a, K, V> Iterator for SmallMapIter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(k, v)| (k, v))
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+/// Mutable borrowing iterator over `(&K, &mut V)` entries in a [`SmallMap`].
+pub struct SmallMapIterMut<'a, K, V>(std::slice::IterMut<'a, (K, V)>);
+
+impl<'a, K, V> Iterator for SmallMapIterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(k, v)| (&*k, v))
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V> SmallMap<K, V> {
+    #[inline]
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + PartialEq,
+    {
+        self.0.iter().find(|(k, _)| k.borrow() == key).map(|(_, v)| v)
+    }
+
+    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + PartialEq,
+    {
+        self.0
+            .iter_mut()
+            .find(|(k, _)| k.borrow() == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + PartialEq,
+    {
+        self.0.iter().any(|(k, _)| k.borrow() == key)
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> Option<V>
+    where
+        K: PartialEq,
+    {
+        if let Some((_, existing)) = self.0.iter_mut().find(|(k, _)| *k == key) {
+            Some(std::mem::replace(existing, value))
+        } else {
+            self.0.push((key, value));
+            None
+        }
+    }
+
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + PartialEq,
+    {
+        let idx = self.0.iter().position(|(k, _)| k.borrow() == key)?;
+        Some(self.0.remove(idx).1)
+    }
+
+    pub fn entry(&mut self, key: K) -> SmallMapEntry<'_, K, V>
+    where
+        K: PartialEq,
+    {
+        let idx = self.0.iter().position(|(k, _)| *k == key);
+        SmallMapEntry { map: self, key, idx }
+    }
+
+    pub fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&K, &mut V) -> bool,
+    {
+        self.0.retain_mut(|(k, v)| f(k, v));
+    }
+
+    #[inline]
+    pub fn iter(&self) -> SmallMapIter<'_, K, V> {
+        SmallMapIter(self.0.iter())
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> SmallMapIterMut<'_, K, V> {
+        SmallMapIterMut(self.0.iter_mut())
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.0.iter().map(|(k, _)| k)
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.0.iter_mut().map(|(_, v)| v)
+    }
+}
+
+impl<K: PartialEq, V, const N: usize> From<[(K, V); N]> for SmallMap<K, V> {
+    fn from(arr: [(K, V); N]) -> Self {
+        let mut m = Self(Vec::with_capacity(N));
+        for (k, v) in arr {
+            m.insert(k, v);
+        }
+        m
+    }
+}
+
+impl<K: PartialEq, V> FromIterator<(K, V)> for SmallMap<K, V> {
+    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+        let mut m = Self::new();
+        for (k, v) in iter {
+            m.insert(k, v);
+        }
+        m
+    }
+}
+
+impl<K, V> IntoIterator for SmallMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::vec::IntoIter<(K, V)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a SmallMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = SmallMapIter<'a, K, V>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a mut SmallMap<K, V> {
+    type Item = (&'a K, &'a mut V);
+    type IntoIter = SmallMapIterMut<'a, K, V>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,6 @@
 //! Compact Texture Atlas Packer (MaxRects Best-Short-Side-Fit) with edge extrusion padding
 //! to prevent UV bleeding, plus Spine 4.2 `.atlas` serializer & parser.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use crate::image::{LayerImage, RgbaImage};
@@ -58,7 +57,6 @@ pub struct TextureAtlas {
     pub image: RgbaImage,
     pub padding: u32,
     pub regions: Vec<AtlasRegion>,
-    index: HashMap<String, usize>,
 }
 
 impl TextureAtlas {
@@ -68,12 +66,11 @@ impl TextureAtlas {
             image: RgbaImage::new(1, 1),
             regions: Vec::new(),
             padding: 0,
-            index: HashMap::new(),
         }
     }
 
     pub fn get_region(&self, name: &str) -> Option<&AtlasRegion> {
-        self.index.get(name).map(|&i| &self.regions[i])
+        self.regions.iter().find(|r| r.name == name)
     }
 
     /// Fraction of atlas area occupied by actual trimmed pixel data (0.0..=1.0).
@@ -188,7 +185,6 @@ impl TextureAtlas {
 
             let image = load_page(&page_name)?;
             let mut regions = Vec::new();
-            let mut index = HashMap::new();
 
             while let Some(&peek) = lines.peek() {
                 // A blank line ends this page and starts the next page block in Spine `.atlas`!
@@ -302,8 +298,6 @@ impl TextureAtlas {
                     orig_h = h;
                 }
                 let off_y = orig_h.saturating_sub(off_y_bot + h);
-                let idx = regions.len();
-                index.insert(rname.clone(), idx);
                 regions.push(AtlasRegion {
                     name: rname,
                     x,
@@ -325,7 +319,6 @@ impl TextureAtlas {
                 image,
                 padding: 2,
                 regions,
-                index,
             });
         }
 
@@ -417,18 +410,24 @@ pub fn unpack_atlas_pages_to_dir(
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create unpack dir: {e}"))?;
 
     let mut entries = Vec::new();
-    let mut used_paths: HashMap<String, usize> = HashMap::new();
+    let mut used_paths: Vec<(String, usize)> = Vec::new();
 
     for page in pages {
         for r in &page.regions {
             let base = sanitize_region_rel_path(&r.name);
-            let count = used_paths.entry(base.clone()).or_insert(0);
-            let rel_png = if *count == 0 {
+            let count = if let Some((_, c)) = used_paths.iter_mut().find(|(k, _)| k == &base) {
+                let prev = *c;
+                *c += 1;
+                prev
+            } else {
+                used_paths.push((base.clone(), 1));
+                0
+            };
+            let rel_png = if count == 0 {
                 format!("{base}.png")
             } else {
-                format!("{base}_{}.png", *count)
+                format!("{base}_{count}.png")
             };
-            *count += 1;
 
             let img = page.extract_region_image(r, restore_offsets);
             let out_path = out_dir.join(&rel_png);
@@ -750,7 +749,6 @@ pub fn pack_atlas(
 
     let mut atlas_img = RgbaImage::new(final_w, final_h);
     let mut regions = Vec::with_capacity(placements.len());
-    let mut index = HashMap::with_capacity(placements.len());
 
     for (i, px, py, rot) in placements {
         let p = &preps[i];
@@ -802,8 +800,6 @@ pub fn pack_atlas(
             }
         }
 
-        let r_idx = regions.len();
-        index.insert(p.layer.name.clone(), r_idx);
         regions.push(AtlasRegion {
             name: p.layer.name.clone(),
             x: inner_x,
@@ -825,7 +821,6 @@ pub fn pack_atlas(
         image: atlas_img,
         padding: pad,
         regions,
-        index,
     })
 }
 
@@ -841,8 +836,7 @@ pub fn scale_atlas(atlas: &TextureAtlas, factor: f32) -> Result<TextureAtlas, St
     let image = atlas.image.resize_premul(nw, nh);
 
     let mut regions = Vec::with_capacity(atlas.regions.len());
-    let mut index = HashMap::with_capacity(atlas.regions.len());
-    for (i, r) in atlas.regions.iter().enumerate() {
+    for r in &atlas.regions {
         let mut x = ((r.x as f32 * factor).round() as u32).min(nw.saturating_sub(1));
         let mut y = ((r.y as f32 * factor).round() as u32).min(nh.saturating_sub(1));
         let mut width = ((r.width as f32 * factor).round() as u32).max(1);
@@ -876,7 +870,6 @@ pub fn scale_atlas(atlas: &TextureAtlas, factor: f32) -> Result<TextureAtlas, St
             .min(orig_width.saturating_sub(width));
         let offset_y = ((r.offset_y as f32 * factor).round() as u32)
             .min(orig_height.saturating_sub(height));
-        index.insert(r.name.clone(), i);
         regions.push(AtlasRegion {
             name: r.name.clone(),
             x,
@@ -898,7 +891,6 @@ pub fn scale_atlas(atlas: &TextureAtlas, factor: f32) -> Result<TextureAtlas, St
         image,
         padding: (atlas.padding as f32 * factor).round() as u32,
         regions,
-        index,
     })
 }
 
@@ -993,8 +985,6 @@ mod tests {
                 p2_img.set_pixel(rx + sy, ry + (trimmed.width - 1 - sx), px);
             }
         }
-        let mut p2_idx = HashMap::new();
-        p2_idx.insert("rot_banner".into(), 0);
         let p2 = TextureAtlas {
             page_name: "page2.png".into(),
             image: p2_img,
@@ -1013,7 +1003,6 @@ mod tests {
                 canvas_x: off_x as i32,
                 canvas_y: off_y as i32,
             }],
-            index: p2_idx,
         };
         let _ = &mut p1;
 

@@ -7,7 +7,6 @@
 //! each top-level group or named element into an aligned transparent RGBA `LayerImage` using
 //! `tendo`'s anti-aliased cubic Bézier & SDF `VectorCanvas`.
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -52,10 +51,29 @@ pub struct SvgDocument {
 // Minimal Zero-Dep XML DOM Parser (Zero-Panic)
 // ============================================================================
 
+#[derive(Debug, Clone, Default)]
+struct SmallAttrMap(Vec<(String, String)>);
+
+impl SmallAttrMap {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn insert(&mut self, k: String, v: String) {
+        if let Some((_, val)) = self.0.iter_mut().find(|(ek, _)| *ek == k) {
+            *val = v;
+        } else {
+            self.0.push((k, v));
+        }
+    }
+    fn get(&self, k: &str) -> Option<&String> {
+        self.0.iter().find(|(ek, _)| ek == k).map(|(_, v)| v)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct XmlNode {
     tag: String,
-    attrs: HashMap<String, String>,
+    attrs: SmallAttrMap,
     children: Vec<XmlNode>,
 }
 
@@ -204,7 +222,7 @@ impl<'a> XmlCursor<'a> {
             .to_ascii_lowercase();
         self.node_count += 1;
 
-        let mut attrs = HashMap::new();
+        let mut attrs = SmallAttrMap::new();
         let mut self_closing = false;
         while self.pos < self.bytes.len() {
             self.skip_ws();
@@ -541,8 +559,8 @@ fn parse_svg_color(raw: &str) -> Option<Option<Color>> {
     named.map(|(r, g, b)| Some(Color::from_rgba8(r, g, b, 255)))
 }
 
-fn parse_inline_style(style: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+fn parse_inline_style(style: &str) -> SmallAttrMap {
+    let mut map = SmallAttrMap::new();
     for decl in style.split(';') {
         if let Some((k, v)) = decl.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -1230,7 +1248,7 @@ fn render_node(node: &XmlNode, parent_state: &PaintState, canvas: &mut VectorCan
     }
 }
 
-fn sanitize_layer_name(raw: &str, fallback_idx: usize, used: &mut HashSet<String>) -> String {
+fn sanitize_layer_name(raw: &str, fallback_idx: usize, used: &mut Vec<String>) -> String {
     let mut cleaned: String = raw
         .chars()
         .map(|c| {
@@ -1252,10 +1270,11 @@ fn sanitize_layer_name(raw: &str, fallback_idx: usize, used: &mut HashSet<String
     };
     let mut cand = base.clone();
     let mut n = 2usize;
-    while !used.insert(cand.clone()) {
+    while used.contains(&cand) {
         cand = format!("{base}_{n}");
         n += 1;
     }
+    used.push(cand.clone());
     cand
 }
 
@@ -1303,7 +1322,7 @@ pub fn import_svg_layers(svg_text: &str, cfg: &SvgImportConfig) -> Result<SvgDoc
     let view_xform = Affine2D::new(sx, 0.0, 0.0, sy, -vb_x * sx, -vb_y * sy);
     let root_state = PaintState::root(view_xform).derive(&root);
 
-    let mut used_names = HashSet::new();
+    let mut used_names = Vec::new();
     let mut layers = Vec::new();
 
     for (idx, child) in root.children.iter().enumerate() {

@@ -1,9 +1,7 @@
 //! Hierarchical 2D skeleton, Spine 4.2 transform inheritance modes, slots, skins, and attachments.
 
-use std::collections::HashMap;
-
 use crate::deformer::WarpDeformer;
-use crate::math::{Aabb, Affine2D, Color, DEG_TO_RAD, DualQuat2D, RAD_TO_DEG, Vec2};
+use crate::math::{Aabb, Affine2D, Color, DEG_TO_RAD, DualQuat2D, RAD_TO_DEG, SmallMap, Vec2};
 use crate::param_rig::ParamRig;
 
 /// Spine 4.2 bone transform inheritance mode.
@@ -522,7 +520,7 @@ impl Attachment {
 #[derive(Debug, Clone, Default)]
 pub struct Skin {
     pub name: String,
-    pub attachments: HashMap<(String, String), Attachment>,
+    pub attachments: SmallMap<(String, String), Attachment>,
     /// Optional Spine 4.2 skin-required bone names activated by this skin.
     pub bones: Vec<String>,
     /// Optional Spine 4.2 skin-required constraint names (IK/Transform/Path/Physics).
@@ -533,7 +531,7 @@ impl Skin {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            attachments: HashMap::new(),
+            attachments: SmallMap::new(),
             bones: Vec::new(),
             constraints: Vec::new(),
         }
@@ -546,12 +544,16 @@ impl Skin {
 
     pub fn get(&self, slot: &str, att_name: &str) -> Option<&Attachment> {
         self.attachments
-            .get(&(slot.to_string(), att_name.to_string()))
+            .iter()
+            .find(|((s, a), _)| s == slot && a == att_name)
+            .map(|(_, v)| v)
     }
 
     pub fn get_mut(&mut self, slot: &str, att_name: &str) -> Option<&mut Attachment> {
         self.attachments
-            .get_mut(&(slot.to_string(), att_name.to_string()))
+            .iter_mut()
+            .find(|((s, a), _)| s == slot && a == att_name)
+            .map(|(_, v)| v)
     }
 }
 
@@ -715,7 +717,7 @@ impl SkeletonData {
     }
 
     /// Evaluate Live2D-class 2.5D parameter grids onto `pose` for the supplied parameter values.
-    pub fn evaluate_params(&self, pose: &mut SkeletonPose, values: &HashMap<String, f32>) {
+    pub fn evaluate_params(&self, pose: &mut SkeletonPose, values: &SmallMap<String, f32>) {
         self.param_rig.evaluate_params(self, pose, values);
     }
 
@@ -852,11 +854,11 @@ pub struct SkeletonPose {
     /// Runtime draw order (indices into `SkeletonData::slots`).
     pub draw_order: Vec<usize>,
     /// Active FFD vertex offsets keyed by `(slot_name, attachment_name)`.
-    pub ffd_offsets: HashMap<(String, String), Vec<Vec2>>,
+    pub ffd_offsets: SmallMap<(String, String), Vec<Vec2>>,
     /// Active blendshape weights keyed by `(slot_name, attachment_name, shape_name)`.
-    pub blendshape_weights: HashMap<(String, String, String), f32>,
+    pub blendshape_weights: SmallMap<(String, String, String), f32>,
     /// Active `WarpDeformer` lattice control-point offsets keyed by deformer name (`cols * rows`).
-    pub warp_offsets: HashMap<String, Vec<Vec2>>,
+    pub warp_offsets: SmallMap<String, Vec<Vec2>>,
 }
 
 impl SkeletonPose {
@@ -873,9 +875,9 @@ impl SkeletonPose {
             bones,
             slots,
             draw_order,
-            ffd_offsets: HashMap::new(),
-            blendshape_weights: HashMap::new(),
-            warp_offsets: HashMap::new(),
+            ffd_offsets: SmallMap::new(),
+            blendshape_weights: SmallMap::new(),
+            warp_offsets: SmallMap::new(),
         }
     }
 

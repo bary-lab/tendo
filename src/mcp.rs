@@ -7,7 +7,6 @@
 //! 4. `tendo_render_preview`— Render high-res Contact Sheet + bone/CDT wireframe preview PNGs
 //! 5. `tendo_export_assets` — Export Spine 4.2 JSON+atlas, SpriteSheet, APNG, GIF & MP4
 
-use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -22,6 +21,7 @@ use crate::export::{
 };
 use crate::json::{JsonValue, parse_json};
 use crate::lipsync::{LipSyncConfig, generate_lipsync_clip};
+use crate::math::SmallMap;
 use crate::renderer::{
     DebugOverlayConfig, RenderConfig, compose_contact_sheet, render_sequence_parallel,
 };
@@ -31,7 +31,7 @@ use crate::spine_io::export_spine_bundle;
 /// Stateful MCP session holding compiled rigs in memory keyed by `rig_id`.
 #[derive(Default)]
 pub struct McpServer {
-    rigs: HashMap<String, (RigAsset, TextureAtlas)>,
+    rigs: SmallMap<String, (RigAsset, TextureAtlas)>,
 }
 
 impl McpServer {

@@ -1859,7 +1859,7 @@ impl RigAsset {
     pub fn evaluate_params(
         &self,
         pose: &mut SkeletonPose,
-        values: &std::collections::HashMap<String, f32>,
+        values: &crate::math::SmallMap<String, f32>,
     ) {
         self.skeleton.evaluate_params(pose, values);
         pose.update_world_transforms(&self.skeleton);
@@ -5995,6 +5995,191 @@ pub fn concat_clips(
     Ok(out)
 }
 
+/// Evaluate `clip_name` at exact timestamp `time_sec` (including all active IK/FABRIK/Transform/Path
+/// constraints, slot colors, slot attachments, draw order, and blendshapes) and freeze it into a
+/// zero-duration single-frame static Pose [`AnimationClip`] whose `t = 0` world transforms match
+/// the source animation at `t = time_sec` within `< 1e-4`.
+pub fn extract_pose_clip(
+    rig: &RigAsset,
+    clip_name: &str,
+    time_sec: f32,
+    pose_name: &str,
+) -> Result<AnimationClip, String> {
+    use crate::math::{Affine2D, RAD_TO_DEG};
+
+    let idx = rig
+        .find_animation(clip_name)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    let src = rig
+        .animations
+        .get(idx)
+        .ok_or_else(|| format!("animation '{clip_name}' not found"))?;
+    if !time_sec.is_finite() || time_sec < 0.0 {
+        return Err(format!("invalid --time {time_sec} (must be finite and >= 0)"));
+    }
+
+    let skel = &rig.skeleton;
+    let mut pose = SkeletonPose::from_data(skel);
+    let mut constraints = rig.constraints.clone();
+    src.apply(
+        skel,
+        &mut pose,
+        Some(&mut constraints),
+        ApplyParams {
+            time: time_sec,
+            alpha: 1.0,
+            blend: MixBlend::Replace,
+            bone_mask: None,
+        },
+    );
+    pose.update_world_transforms(skel);
+    constraints.apply_all(skel, &mut pose);
+
+    let name = if pose_name.trim().is_empty() {
+        format!("{clip_name}_pose")
+    } else {
+        pose_name.trim().to_string()
+    };
+    let mut out = AnimationClip::new(&name, 0.0, false);
+    out.duration = 0.0;
+
+    // Decompose each constraint-solved world matrix back into exact local TRS+Shear deltas
+    for (bi, bd) in skel.bones.iter().enumerate() {
+        let Some(bp) = pose.bones.get(bi) else {
+            continue;
+        };
+        let parent_world = bd
+            .parent
+            .and_then(|pi| pose.bones.get(pi))
+            .map(|p| p.world)
+            .unwrap_or(Affine2D::IDENTITY);
+        let local_m = parent_world
+            .inverse()
+            .map(|inv| inv * bp.world)
+            .unwrap_or(bp.world);
+
+        let tx = local_m.tx;
+        let ty = local_m.ty;
+        let sx = local_m.a.hypot(local_m.c);
+        let raw_sy = local_m.b.hypot(local_m.d);
+        let rx = if sx > 1e-6 {
+            local_m.c.atan2(local_m.a) * RAD_TO_DEG
+        } else {
+            bp.rotation
+        };
+        let (sy, shear_y) = if raw_sy > 1e-6 {
+            let ry = local_m.d.atan2(local_m.b) * RAD_TO_DEG;
+            if local_m.determinant() < 0.0 {
+                (-raw_sy, wrap_angle_deg(ry + 180.0 - rx - 90.0))
+            } else {
+                (raw_sy, wrap_angle_deg(ry - rx - 90.0))
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let d_rot = wrap_angle_deg(rx - bd.rotation);
+        if d_rot.abs() > 1e-4 {
+            out.add_rotate(bi, vec![ScalarKeyframe::new(0.0, d_rot, Curve::Stepped)]);
+        }
+        let d_tx = tx - bd.x;
+        let d_ty = ty - bd.y;
+        if d_tx.abs() > 1e-4 || d_ty.abs() > 1e-4 {
+            out.add_translate(bi, vec![Vec2Keyframe::new(0.0, d_tx, d_ty, Curve::Stepped)]);
+        }
+        let d_sx = if bd.scale_x.abs() > 1e-5 { sx / bd.scale_x } else { sx };
+        let d_sy = if bd.scale_y.abs() > 1e-5 { sy / bd.scale_y } else { sy };
+        if (d_sx - 1.0).abs() > 1e-4 || (d_sy - 1.0).abs() > 1e-4 {
+            out.add_scale(bi, vec![Vec2Keyframe::new(0.0, d_sx, d_sy, Curve::Stepped)]);
+        }
+        let d_shx = -bd.shear_x;
+        let d_shy = wrap_angle_deg(shear_y - bd.shear_y);
+        if d_shx.abs() > 1e-4 || d_shy.abs() > 1e-4 {
+            out.add_shear(bi, vec![Vec2Keyframe::new(0.0, d_shx, d_shy, Curve::Stepped)]);
+        }
+    }
+
+    // Freeze slot colors, two-color tints, and active attachments
+    for (si, (sd, sp)) in skel.slots.iter().zip(pose.slots.iter()).enumerate() {
+        if let Some(dk) = sp.dark_color {
+            let changed = sd.dark_color.is_none_or(|d0| {
+                (d0.r - dk.r).abs() > 1e-4
+                    || (d0.g - dk.g).abs() > 1e-4
+                    || (d0.b - dk.b).abs() > 1e-4
+            }) || (sd.color.r - sp.color.r).abs() > 1e-4
+                || (sd.color.g - sp.color.g).abs() > 1e-4
+                || (sd.color.b - sp.color.b).abs() > 1e-4
+                || (sd.color.a - sp.color.a).abs() > 1e-4;
+            if changed {
+                out.slot_two_color.push(SlotTwoColorTimeline {
+                    slot_index: si,
+                    frames: vec![TwoColorKeyframe {
+                        time: 0.0,
+                        light: sp.color,
+                        dark: dk,
+                        curve: Curve::Stepped,
+                    }],
+                });
+            }
+        } else if (sd.color.r - sp.color.r).abs() > 1e-4
+            || (sd.color.g - sp.color.g).abs() > 1e-4
+            || (sd.color.b - sp.color.b).abs() > 1e-4
+            || (sd.color.a - sp.color.a).abs() > 1e-4
+        {
+            out.slot_color.push(SlotColorTimeline {
+                slot_index: si,
+                frames: vec![ColorKeyframe {
+                    time: 0.0,
+                    color: sp.color,
+                    curve: Curve::Stepped,
+                }],
+            });
+        }
+        if sp.attachment != sd.attachment {
+            out.add_slot_attachment(
+                si,
+                vec![AttachmentKeyframe {
+                    time: 0.0,
+                    attachment: sp.attachment.clone(),
+                }],
+            );
+        }
+    }
+
+    // Freeze active BlendShape weights, FFD deforms & drawOrder
+    for tl in &src.blendshapes {
+        if let Some(w) = sample_scalar(&tl.frames, time_sec)
+            && w.abs() > 1e-4
+        {
+            out.blendshapes.push(BlendShapeTimeline {
+                slot_name: tl.slot_name.clone(),
+                attachment_name: tl.attachment_name.clone(),
+                shape_name: tl.shape_name.clone(),
+                frames: vec![ScalarKeyframe::new(0.0, w, Curve::Stepped)],
+            });
+        }
+    }
+    for ((sname, aname), offs) in &pose.ffd_offsets {
+        if offs.iter().any(|v| v.length_sq() > 1e-8) {
+            out.deforms.push(DeformTimeline {
+                slot_name: sname.clone(),
+                attachment_name: aname.clone(),
+                frames: vec![DeformKeyframe {
+                    time: 0.0,
+                    offsets: offs.clone(),
+                    curve: Curve::Stepped,
+                }],
+            });
+        }
+    }
+    let default_order = pose.draw_order.iter().enumerate().all(|(i, &s)| i == s);
+    if !default_order && !pose.draw_order.is_empty() {
+        out.add_draw_order(DrawOrderKeyframe::new(0.0, pose.draw_order.clone()));
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6150,7 +6335,10 @@ mod tests {
         assert!((pose.slots[0].color.r - 0.5).abs() < 1e-3);
         assert!((pose.slots[0].color.b - 0.5).abs() < 1e-3);
         // FFD vertex midpoint between (10, 0) and (0, 20) -> (5, 10)
-        let ffd = &pose.ffd_offsets[&("body".to_string(), "body".to_string())];
+        let ffd = pose
+            .ffd_offsets
+            .get(&("body".to_string(), "body".to_string()))
+            .expect("body ffd");
         assert!(ffd[0].distance(Vec2::new(5.0, 10.0)) < 1e-3);
     }
 
@@ -8003,5 +8191,141 @@ mod tests {
         assert!(concat_clips(&rig, &[], 0.0, "empty").is_err());
         assert!(concat_clips(&rig, &["missing"], 0.0, "bad").is_err());
         assert!(concat_clips(&rig, &["pose_pos"], -0.1, "bad").is_err());
+    }
+
+    #[test]
+    fn extract_pose_clip_matches_world_transforms_under_1e4_including_ik_and_slot_state() {
+        use crate::constraints::IkConstraintData;
+        use crate::skeleton::SlotData;
+
+        let mut s = SkeletonData::new("ik_pose_hero");
+        let root = s.add_bone(BoneData::new("root", None));
+        let upper = s.add_bone(BoneData::new("upper", Some(root)).with_length(40.0));
+        let lower = s.add_bone(BoneData::new("lower", Some(upper)).with_pos(40.0, 0.0).with_length(40.0));
+        let target = s.add_bone(BoneData::new("ik_target", Some(root)).with_pos(55.0, 30.0));
+        s.add_slot(SlotData::new("eye", root));
+        s.compute_bind_poses();
+
+        let mut c = ConstraintRig::default();
+        c.ik.push(IkConstraintData::two_bone("arm_ik", upper, lower, target, true));
+
+        let mut clip = AnimationClip::new("reach", 1.0, false);
+        clip.add_translate(
+            target,
+            vec![
+                Vec2Keyframe::new(0.0, 0.0, 0.0, Curve::EASE_IN_OUT),
+                Vec2Keyframe::new(1.0, -20.0, 25.0, Curve::Linear),
+            ],
+        );
+        clip.add_slot_attachment(
+            0,
+            vec![
+                AttachmentKeyframe::new(0.0, Some("eye_open")),
+                AttachmentKeyframe::new(0.4, Some("eye_wink")),
+            ],
+        );
+        clip.slot_color.push(SlotColorTimeline {
+            slot_index: 0,
+            frames: vec![
+                ColorKeyframe { time: 0.0, color: Color::WHITE, curve: Curve::Linear },
+                ColorKeyframe { time: 1.0, color: Color::new(1.0, 0.5, 0.2, 0.8), curve: Curve::Linear },
+            ],
+        });
+
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: c,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let pose_clip = extract_pose_clip(&rig, "reach", 0.6, "victory_pose").expect("extract_pose_clip");
+        assert_eq!(pose_clip.name, "victory_pose");
+        assert!((pose_clip.duration - 0.0).abs() < 1e-6);
+
+        // Evaluate original at t=0.6 with constraints vs pose_clip at t=0.0 (no constraints needed!)
+        let mut p_orig = SkeletonPose::from_data(&rig.skeleton);
+        let mut c_orig = rig.constraints.clone();
+        rig.animations[0].apply(&rig.skeleton, &mut p_orig, Some(&mut c_orig), ApplyParams { time: 0.6, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p_orig.update_world_transforms(&rig.skeleton);
+        c_orig.apply_all(&rig.skeleton, &mut p_orig);
+
+        let mut p_frozen = SkeletonPose::from_data(&rig.skeleton);
+        pose_clip.apply(&rig.skeleton, &mut p_frozen, None, ApplyParams { time: 0.0, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p_frozen.update_world_transforms(&rig.skeleton);
+
+        for bi in 0..rig.skeleton.bones.len() {
+            let dp = p_orig.bones[bi].world_origin().distance(p_frozen.bones[bi].world_origin());
+            let dr = shortest_angle_delta_deg(
+                p_orig.bones[bi].world.world_rotation_x_deg(),
+                p_frozen.bones[bi].world.world_rotation_x_deg(),
+            ).abs();
+            assert!(dp < 1e-4, "bone {bi} pos mismatch: {dp}");
+            assert!(dr < 1e-4, "bone {bi} rot mismatch: {dr}");
+        }
+        assert_eq!(p_frozen.slots[0].attachment.as_deref(), Some("eye_wink"));
+        assert!((p_frozen.slots[0].color.g - p_orig.slots[0].color.g).abs() < 1e-4);
+    }
+
+    #[test]
+    fn extract_pose_clip_roundtrips_through_spine_json_and_skel_and_rejects_missing() {
+        use crate::spine_io::{export_spine_json_value, import_spine_json};
+        use crate::spine_skel::{export_spine_skel, import_spine_skel};
+
+        let mut s = SkeletonData::new("card");
+        let root = s.add_bone(BoneData::new("root", None));
+        let head = s.add_bone(BoneData::new("head", Some(root)).with_pos(0.0, 30.0));
+        s.compute_bind_poses();
+        let mut c = AnimationClip::new("nod", 1.0, false);
+        c.add_rotate(head, vec![ScalarKeyframe::new(0.0, 0.0, Curve::Linear), ScalarKeyframe::new(1.0, 40.0, Curve::Linear)]);
+        let mut rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![c],
+        };
+        assert!(extract_pose_clip(&rig, "missing", 0.5, "p").is_err());
+        assert!(extract_pose_clip(&rig, "nod", -0.1, "p").is_err());
+
+        let pose_clip = extract_pose_clip(&rig, "nod", 0.5, "nod_mid").unwrap();
+        rig.animations = vec![pose_clip];
+        let rt_j = import_spine_json(&export_spine_json_value(&rig).to_json_string(false), "j").unwrap();
+        let rt_s = import_spine_skel(&export_spine_skel(&rig), "s").unwrap();
+        for rt in [&rt_j, &rt_s] {
+            assert_eq!(rt.animations[0].name, "nod_mid");
+            let mut p = SkeletonPose::from_data(&rt.skeleton);
+            rt.animations[0].apply(&rt.skeleton, &mut p, None, ApplyParams { time: 0.0, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            assert!((p.bones[head].rotation - 20.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn extract_pose_clip_supports_reflected_and_sheared_bones_exact_decomposition() {
+        let mut s = SkeletonData::new("shear_flip");
+        let root = s.add_bone(BoneData::new("root", None));
+        let wing = s.add_bone(BoneData::new("wing", Some(root)).with_pos(10.0, 15.0));
+        s.compute_bind_poses();
+        let mut c = AnimationClip::new("flap", 1.0, false);
+        c.add_rotate(wing, vec![ScalarKeyframe::new(0.0, 35.0, Curve::Linear)]);
+        c.add_scale(wing, vec![Vec2Keyframe::new(0.0, 1.2, -0.85, Curve::Linear)]);
+        c.add_shear(wing, vec![Vec2Keyframe::new(0.0, 0.0, 18.0, Curve::Linear)]);
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![c],
+        };
+
+        let pose_clip = extract_pose_clip(&rig, "flap", 0.0, "flap_0").unwrap();
+        let mut pa = SkeletonPose::from_data(&rig.skeleton);
+        let mut pb = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[0].apply(&rig.skeleton, &mut pa, None, ApplyParams { time: 0.0, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        pose_clip.apply(&rig.skeleton, &mut pb, None, ApplyParams { time: 0.0, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        pa.update_world_transforms(&rig.skeleton);
+        pb.update_world_transforms(&rig.skeleton);
+        let probe = Vec2::new(25.0, -13.0);
+        assert!(
+            pa.bones[wing].world.transform_point(probe).distance(pb.bones[wing].world.transform_point(probe)) < 1e-4
+        );
     }
 }

@@ -4,9 +4,7 @@
 //! Maps continuous 1D or 2D parameter coordinates onto grids of bone transform deltas and
 //! FFD mesh vertex offsets using exact bilinear interpolation across the 4 bracketing keyforms.
 
-use std::collections::HashMap;
-
-use crate::math::{Vec2, wrap_angle_deg};
+use crate::math::{SmallMap, Vec2, wrap_angle_deg};
 use crate::skeleton::{Attachment, SkeletonData, SkeletonPose};
 
 /// Continuous parameter definition (e.g. `ParamAngleX` in `[-30, 30]`, default `0`).
@@ -136,7 +134,7 @@ impl ParamGrid2D {
         &self,
         skel: &SkeletonData,
         pose: &mut SkeletonPose,
-        values: &HashMap<String, f32>,
+        values: &SmallMap<String, f32>,
     ) {
         let nx = self.x_keys.len();
         let ny = self.y_keys.len();
@@ -307,7 +305,7 @@ impl ParamRig {
         &self,
         skel: &SkeletonData,
         pose: &mut SkeletonPose,
-        values: &HashMap<String, f32>,
+        values: &SmallMap<String, f32>,
     ) {
         for grid in &self.grids {
             grid.evaluate(skel, pose, values);
@@ -486,7 +484,7 @@ mod tests {
         assert_eq!(param_rig.params.len(), 6);
 
         let mut pose = SkeletonPose::from_data(&skel);
-        let vals = HashMap::from([
+        let vals = SmallMap::from([
             ("ParamAngleX".into(), 15.0),     // half right -> dx = +5, drot = -4.5, ffd.x = +3
             ("ParamAngleY".into(), -15.0),    // half down  -> dy = -3.5, ffd.y = -2.25
             ("ParamBodyAngleX".into(), 10.0), // full right -> body.dx = +4, drot = -6
@@ -504,7 +502,10 @@ mod tests {
         assert!((pose.bones[iris_l].x - (-9.5)).abs() < 1e-3);
         assert!((pose.bones[iris_l].y - 1.5).abs() < 1e-3);
 
-        let ffd = &pose.ffd_offsets[&("face".to_string(), "face".to_string())];
+        let ffd = pose
+            .ffd_offsets
+            .get(&("face".to_string(), "face".to_string()))
+            .expect("face ffd");
         assert_eq!(ffd.len(), 3);
         assert!(ffd[0].distance(Vec2::new(3.0, -2.25)) < 1e-3);
     }

@@ -270,19 +270,33 @@ impl PhysicsWorld {
             if n == 0 || chain.mix <= 0.0 {
                 continue;
             }
-            let state = &mut self.states[ci];
+            let Some(state) = self.states.get_mut(ci) else {
+                continue;
+            };
+            let Some(&first_bone) = chain.bones.first() else {
+                continue;
+            };
+            let Some(first_bp) = pose.bones.get(first_bone) else {
+                continue;
+            };
 
             // Compute desired animated target positions for each joint along the chain
             let mut rest_pts = Vec::with_capacity(n + 1);
             let mut lengths = Vec::with_capacity(n);
-            rest_pts.push(pose.bones[chain.bones[0]].world_origin());
+            rest_pts.push(first_bp.world_origin());
             for &b in &chain.bones {
-                let o = pose.bones[b].world_origin();
-                let len = (skel.bones[b].length * pose.bones[b].world.world_scale_x()).max(1.0);
-                let tip = pose.bones[b].world_tip(skel.bones[b].length.max(1.0));
+                let (Some(bp), Some(bd)) = (pose.bones.get(b), skel.bones.get(b)) else {
+                    continue;
+                };
+                let o = bp.world_origin();
+                let len = (bd.length * bp.world.world_scale_x()).max(1.0);
+                let tip = bp.world_tip(bd.length.max(1.0));
                 let seg_len = o.distance(tip).max(len).max(1.0);
                 lengths.push(seg_len);
                 rest_pts.push(tip);
+            }
+            if rest_pts.len() != n + 1 {
+                continue;
             }
 
             if !state.initialized || state.pos.len() != n + 1 {
@@ -313,10 +327,15 @@ impl PhysicsWorld {
             for _ in 0..substeps {
                 state.time += sub_dt;
                 // Anchor root particle to animated parent root
-                let old_root = state.pos[0];
-                state.pos[0] = rest_pts[0];
-                state.prev_pos[0] = rest_pts[0];
-                let root_disp = rest_pts[0] - old_root;
+                let rest0 = rest_pts.first().copied().unwrap_or(Vec2::ZERO);
+                let old_root = state.pos.first().copied().unwrap_or(rest0);
+                if let Some(p0) = state.pos.first_mut() {
+                    *p0 = rest0;
+                }
+                if let Some(pp0) = state.prev_pos.first_mut() {
+                    *pp0 = rest0;
+                }
+                let root_disp = rest0 - old_root;
 
                 match chain.solver {
                     PhysicsSolver::Verlet => {
@@ -385,10 +404,20 @@ impl PhysicsWorld {
                 // Distance + body-capsule collision + angular cone constraint projection (4 iterations)
                 let max_rad = chain.max_angle_deg.clamp(5.0, 175.0) * crate::math::DEG_TO_RAD;
                 for _iter in 0..4 {
-                    state.pos[0] = rest_pts[0];
+                    if let Some(p0) = state.pos.first_mut() {
+                        *p0 = rest0;
+                    }
                     for i in 0..n {
-                        let a = state.pos[i];
-                        let mut b = state.pos[i + 1];
+                        let (Some(&a), Some(&mut_b), Some(&ra), Some(&rb), Some(&seg_len)) = (
+                            state.pos.get(i),
+                            state.pos.get(i + 1),
+                            rest_pts.get(i),
+                            rest_pts.get(i + 1),
+                            lengths.get(i),
+                        ) else {
+                            break;
+                        };
+                        let mut b = mut_b;
 
                         // Smoothly push particle outside any body collision capsule
                         for &(ca, cb, rad) in &world_caps {
@@ -407,7 +436,7 @@ impl PhysicsWorld {
                                     diff / dist
                                 } else {
                                     // Fallback perpendicular outward normal toward rest pose
-                                    let fb = rest_pts[i + 1] - closest;
+                                    let fb = rb - closest;
                                     if fb.length_sq() > 1e-6 {
                                         fb.normalized()
                                     } else {
@@ -420,38 +449,47 @@ impl PhysicsWorld {
 
                         let mut dir = b - a;
                         let dist = dir.length();
+                        let rest_dir = (rb - ra).normalized();
                         if dist > 1e-6 {
                             dir = dir / dist;
+                        } else if rest_dir.length_sq() >= 1e-8 {
+                            dir = rest_dir;
                         } else {
-                            dir = (rest_pts[i + 1] - rest_pts[i]).normalized();
-                            if dir.length_sq() < 1e-8 {
-                                dir = Vec2::new(0.0, -1.0);
-                            }
+                            dir = Vec2::new(0.0, -1.0);
                         }
 
                         // Clamp angular deviation relative to animated rest direction
-                        let rest_dir = (rest_pts[i + 1] - rest_pts[i]).normalized();
                         if rest_dir.length_sq() > 1e-6 {
                             let rel = rest_dir.cross(dir).atan2(rest_dir.dot(dir));
                             if rel.abs() > max_rad {
                                 dir = rest_dir.rotate(rel.clamp(-max_rad, max_rad));
                             }
                         }
-                        state.pos[i + 1] = a + dir * lengths[i];
+                        if let Some(dst) = state.pos.get_mut(i + 1) {
+                            *dst = a + dir * seg_len;
+                        }
                     }
                 }
 
                 // Sync Spring velocity with post-constraint position to prevent artificial energy build-up
                 if chain.solver == PhysicsSolver::Spring {
                     let inv_dt = 1.0 / sub_dt.max(1e-5);
-                    for i in 1..=n {
-                        state.vel[i] = (state.pos[i] - state.prev_pos[i]) * inv_dt;
+                    for ((v, &p), &pp) in state
+                        .vel
+                        .iter_mut()
+                        .zip(state.pos.iter())
+                        .zip(state.prev_pos.iter())
+                        .skip(1)
+                    {
+                        *v = (p - pp) * inv_dt;
                     }
                 }
             }
 
-            if self.record_trails {
-                state.tip_trail.push(state.pos[n]);
+            if self.record_trails
+                && let Some(&tip) = state.pos.last()
+            {
+                state.tip_trail.push(tip);
                 if state.tip_trail.len() > 240 {
                     state.tip_trail.remove(0);
                 }
@@ -459,16 +497,18 @@ impl PhysicsWorld {
 
             // Write back solved chain rotations to the skeleton pose
             let mix = chain.mix.clamp(0.0, 1.0);
-            for i in 0..n {
-                let b_idx = chain.bones[i];
-                let seg = state.pos[i + 1] - state.pos[i];
+            for (&b_idx, pair) in chain.bones.iter().zip(state.pos.windows(2)) {
+                let [p0, p1] = *pair else { continue };
+                let seg = p1 - p0;
                 if seg.length_sq() < 1e-8 {
                     continue;
                 }
                 let desired_deg = seg.angle() * RAD_TO_DEG;
-                let cur_deg = pose.bones[b_idx].world.world_rotation_x_deg();
-                let delta = shortest_angle_delta_deg(cur_deg, desired_deg) * mix;
-                pose.bones[b_idx].rotation = wrap_angle_deg(pose.bones[b_idx].rotation + delta);
+                if let Some(bp) = pose.bones.get_mut(b_idx) {
+                    let cur_deg = bp.world.world_rotation_x_deg();
+                    let delta = shortest_angle_delta_deg(cur_deg, desired_deg) * mix;
+                    bp.rotation = wrap_angle_deg(bp.rotation + delta);
+                }
                 pose.update_subtree_world_transforms(skel, b_idx);
             }
         }

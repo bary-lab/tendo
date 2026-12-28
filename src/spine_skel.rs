@@ -11,7 +11,6 @@
 //!
 //! Typical `.skel` payloads are **3×–5× smaller** and **5×–10× faster** to parse than Spine JSON.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use crate::animation::{
@@ -69,7 +68,6 @@ const CURVE_BEZIER: u8 = 2;
 
 struct SkelWriter {
     buf: Vec<u8>,
-    string_map: HashMap<String, usize>,
     strings: Vec<String>,
 }
 
@@ -77,18 +75,16 @@ impl SkelWriter {
     fn new() -> Self {
         Self {
             buf: Vec::with_capacity(8192),
-            string_map: HashMap::new(),
             strings: Vec::new(),
         }
     }
 
     fn intern(&mut self, s: &str) -> usize {
-        if let Some(&idx) = self.string_map.get(s) {
+        if let Some(idx) = self.strings.iter().position(|x| x == s) {
             return idx;
         }
         let idx = self.strings.len();
         self.strings.push(s.to_string());
-        self.string_map.insert(s.to_string(), idx);
         idx
     }
 
@@ -920,30 +916,40 @@ fn write_animation(
     let skel = &rig.skeleton;
     w.write_string(Some(&clip.name));
 
-    // 1. Slot timelines grouped by slot_index
+    // 1. Slot timelines grouped by slot_index (direct O(1) Vec indexing — zero HashMap!)
     type SlotGroup<'a> = (
         Option<&'a SlotAttachmentTimeline>,
         Option<&'a SlotColorTimeline>,
         Option<&'a SlotTwoColorTimeline>,
     );
-    let mut slot_groups: HashMap<usize, SlotGroup<'_>> = HashMap::new();
+    let mut slot_groups: Vec<SlotGroup<'_>> = vec![(None, None, None); skel.slots.len()];
     for tl in &clip.slot_attachment {
-        slot_groups.entry(tl.slot_index).or_default().0 = Some(tl);
+        if let Some(g) = slot_groups.get_mut(tl.slot_index) {
+            g.0 = Some(tl);
+        }
     }
     for tl in &clip.slot_color {
-        slot_groups.entry(tl.slot_index).or_default().1 = Some(tl);
+        if let Some(g) = slot_groups.get_mut(tl.slot_index) {
+            g.1 = Some(tl);
+        }
     }
     for tl in &clip.slot_two_color {
-        slot_groups.entry(tl.slot_index).or_default().2 = Some(tl);
+        if let Some(g) = slot_groups.get_mut(tl.slot_index) {
+            g.2 = Some(tl);
+        }
     }
-    let mut s_idxs: Vec<usize> = slot_groups.keys().copied().collect();
-    crate::math::compact_sort(&mut s_idxs);
-    w.write_varint(s_idxs.len() as i32, true);
-    for si in s_idxs {
-        let (att_tl, col_tl, col2_tl) = slot_groups[&si];
+    let active_slots = slot_groups
+        .iter()
+        .filter(|(a, b, c)| a.is_some() || b.is_some() || c.is_some())
+        .count();
+    w.write_varint(active_slots as i32, true);
+    for (si, (att_tl, col_tl, col2_tl)) in slot_groups.into_iter().enumerate() {
         let tl_cnt = usize::from(att_tl.is_some())
             + usize::from(col_tl.is_some())
             + usize::from(col2_tl.is_some());
+        if tl_cnt == 0 {
+            continue;
+        }
         w.write_varint(si as i32, true);
         w.write_varint(tl_cnt as i32, true);
         if let Some(tl) = att_tl {
@@ -973,35 +979,47 @@ fn write_animation(
         }
     }
 
-    // 2. Bone timelines grouped by bone_index
+    // 2. Bone timelines grouped by bone_index (direct O(1) Vec indexing — zero HashMap!)
     type BoneGroup<'a> = (
         Option<&'a crate::animation::BoneRotateTimeline>,
         Option<&'a crate::animation::BoneTranslateTimeline>,
         Option<&'a crate::animation::BoneScaleTimeline>,
         Option<&'a crate::animation::BoneShearTimeline>,
     );
-    let mut bone_groups: HashMap<usize, BoneGroup<'_>> = HashMap::new();
+    let mut bone_groups: Vec<BoneGroup<'_>> = vec![(None, None, None, None); skel.bones.len()];
     for tl in &clip.bone_rotate {
-        bone_groups.entry(tl.bone_index).or_default().0 = Some(tl);
+        if let Some(g) = bone_groups.get_mut(tl.bone_index) {
+            g.0 = Some(tl);
+        }
     }
     for tl in &clip.bone_translate {
-        bone_groups.entry(tl.bone_index).or_default().1 = Some(tl);
+        if let Some(g) = bone_groups.get_mut(tl.bone_index) {
+            g.1 = Some(tl);
+        }
     }
     for tl in &clip.bone_scale {
-        bone_groups.entry(tl.bone_index).or_default().2 = Some(tl);
+        if let Some(g) = bone_groups.get_mut(tl.bone_index) {
+            g.2 = Some(tl);
+        }
     }
     for tl in &clip.bone_shear {
-        bone_groups.entry(tl.bone_index).or_default().3 = Some(tl);
+        if let Some(g) = bone_groups.get_mut(tl.bone_index) {
+            g.3 = Some(tl);
+        }
     }
-    let mut b_idxs: Vec<usize> = bone_groups.keys().copied().collect();
-    crate::math::compact_sort(&mut b_idxs);
-    w.write_varint(b_idxs.len() as i32, true);
-    for bi in b_idxs {
-        let (rot, tr, sc, sh) = bone_groups[&bi];
+    let active_bones = bone_groups
+        .iter()
+        .filter(|(a, b, c, d)| a.is_some() || b.is_some() || c.is_some() || d.is_some())
+        .count();
+    w.write_varint(active_bones as i32, true);
+    for (bi, (rot, tr, sc, sh)) in bone_groups.into_iter().enumerate() {
         let tl_cnt = usize::from(rot.is_some())
             + usize::from(tr.is_some())
             + usize::from(sc.is_some())
             + usize::from(sh.is_some());
+        if tl_cnt == 0 {
+            continue;
+        }
         w.write_varint(bi as i32, true);
         w.write_varint(tl_cnt as i32, true);
 
@@ -1165,17 +1183,18 @@ fn write_animation(
             baked_deforms.push((si, tl.attachment_name.clone(), frames));
         }
     }
-    let mut bs_groups: HashMap<(String, String), Vec<&crate::animation::BlendShapeTimeline>> =
-        HashMap::new();
+    let mut bs_groups: Vec<((String, String), Vec<&crate::animation::BlendShapeTimeline>)> =
+        Vec::new();
     for tl in &clip.blendshapes {
-        bs_groups
-            .entry((tl.slot_name.clone(), tl.attachment_name.clone()))
-            .or_default()
-            .push(tl);
+        let key = (tl.slot_name.clone(), tl.attachment_name.clone());
+        if let Some((_, list)) = bs_groups.iter_mut().find(|(k, _)| *k == key) {
+            list.push(tl);
+        } else {
+            bs_groups.push((key, vec![tl]));
+        }
     }
-    let mut bs_keys: Vec<(String, String)> = bs_groups.keys().cloned().collect();
-    crate::math::compact_sort(&mut bs_keys);
-    for (sname, aname) in bs_keys {
+    crate::math::compact_sort_by(&mut bs_groups, |a, b| a.0.cmp(&b.0));
+    for ((sname, aname), group) in bs_groups {
         let Some(si) = skel.find_slot(&sname) else {
             continue;
         };
@@ -1184,7 +1203,6 @@ fn write_animation(
             Some(Attachment::Clipping(clip)) => (clip.vertices.len(), &clip.blendshapes),
             _ => continue,
         };
-        let group = &bs_groups[&(sname.clone(), aname.clone())];
         let mut times: Vec<f32> = group
             .iter()
             .flat_map(|g| g.frames.iter().map(|f| f.time))
@@ -1195,7 +1213,7 @@ fn write_animation(
         let mut frames = Vec::with_capacity(times.len());
         for &t in &times {
             let mut sum_deltas = vec![Vec2::ZERO; v_count];
-            for g in group {
+            for g in &group {
                 if let Some(wt) = sample_scalar(&g.frames, t)
                     && let Some(shape) = shapes.iter().find(|s| s.name == g.shape_name)
                 {

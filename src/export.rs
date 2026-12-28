@@ -6,7 +6,6 @@
 //! - Pure-Rust transparent animated GIF89a (median-cut 255-color quantizer + LZW)
 //! - MP4 / WebM video via system `ffmpeg` (auto-detected)
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(feature = "mp4")]
 use std::io::Write;
@@ -932,17 +931,19 @@ pub fn extract_html_frame_overlay(
             continue;
         };
         let deformed = deform_mesh_vertices(skel, pose, &slot.name, slot.bone_index, mesh);
-        let mut seen = HashSet::with_capacity(mesh.triangles.len() * 2);
+        let mut edges: Vec<(u32, u32)> = Vec::with_capacity(mesh.triangles.len() * 3);
         for &[a, b, c] in &mesh.triangles {
             for (u, v) in [(a, b), (b, c), (c, a)] {
-                let key = if u < v { (u, v) } else { (v, u) };
-                if seen.insert(key)
-                    && let (Some(&va), Some(&vb)) = (deformed.get(u as usize), deformed.get(v as usize))
-                {
-                    let pa = to_px(va);
-                    let pb = to_px(vb);
-                    mesh_edges.push([pa[0], pa[1], pb[0], pb[1]]);
-                }
+                edges.push(if u < v { (u, v) } else { (v, u) });
+            }
+        }
+        crate::math::compact_sort(&mut edges);
+        edges.dedup();
+        for (u, v) in edges {
+            if let (Some(&va), Some(&vb)) = (deformed.get(u as usize), deformed.get(v as usize)) {
+                let pa = to_px(va);
+                let pb = to_px(vb);
+                mesh_edges.push([pa[0], pa[1], pb[0], pb[1]]);
             }
         }
     }
@@ -1182,7 +1183,7 @@ pub fn build_html_inspector_bundle(
                             + (grid.param_x.max - grid.param_x.min)
                                 * (ix as f32 / (sx - 1) as f32);
                         let mut p = SkeletonPose::from_data(&rig.skeleton);
-                        let vals = HashMap::from([
+                        let vals = crate::math::SmallMap::from([
                             (grid.param_x.name.clone(), vx),
                             (py.name.clone(), vy),
                         ]);
@@ -1210,7 +1211,7 @@ pub fn build_html_inspector_bundle(
                     let vx = grid.param_x.min
                         + (grid.param_x.max - grid.param_x.min) * (i as f32 / (steps - 1) as f32);
                     let mut p = SkeletonPose::from_data(&rig.skeleton);
-                    let vals = HashMap::from([(grid.param_x.name.clone(), vx)]);
+                    let vals = crate::math::SmallMap::from([(grid.param_x.name.clone(), vx)]);
                     rig.evaluate_params(&mut p, &vals);
                     sample_poses.push(p);
                 }
@@ -1486,42 +1487,7 @@ pub fn generate_html_preview_with_params(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{safe_title} — Tendo HTML5 Preview</title>
-<style>
-*{{box-sizing:border-box;margin:0;padding:0}}
-body{{background:#0f1219;color:#e4ebf7;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;min-height:100vh}}
-header{{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:#171c28;border-bottom:1px solid #283146;gap:12px;flex-wrap:wrap}}
-header h1{{font-size:15px;font-weight:600;letter-spacing:.3px}}
-.hdr-right{{display:flex;align-items:center;gap:12px;flex-wrap:wrap}}
-.badge{{font-size:12px;color:#8fa6cc;font-family:ui-monospace,SFMono-Regular,monospace}}
-select{{background:#232b3e;color:#e4ebf7;border:1px solid #35425e;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer}}
-main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:24px;gap:20px;flex-wrap:wrap}}
-.stage{{position:relative;border-radius:10px;overflow:hidden;box-shadow:0 14px 40px rgba(0,0,0,.45);border:1px solid #2a344a}}
-.stage.bg-checker{{background-color:#262c3a;background-image:linear-gradient(45deg,#333b4e 25%,transparent 25%),linear-gradient(-45deg,#333b4e 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#333b4e 75%),linear-gradient(-45deg,transparent 75%,#333b4e 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}}
-.stage.bg-dark{{background:#121620}}
-.stage.bg-light{{background:#f0f3f8}}
-canvas{{display:block;image-rendering:auto}}
-.evt-toast{{position:absolute;top:10px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(20,27,42,.92);color:#ffd479;border:1px solid #f59e0b;border-radius:999px;padding:4px 12px;font-size:12px;font-family:ui-monospace,SFMono-Regular,monospace;pointer-events:none;opacity:0;transition:opacity .18s,transform .18s;white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,.4)}}
-.evt-toast.show{{opacity:1;transform:translateX(-50%) translateY(0)}}
-.inspector-col{{display:flex;flex-direction:column;gap:14px}}
-.param-panel,.evt-panel{{display:none;flex-direction:column;gap:10px;background:#171c28;border:1px solid #283146;border-radius:10px;padding:14px 16px;min-width:250px;max-width:300px}}
-.param-panel.visible,.evt-panel.visible{{display:flex}}
-.param-panel h2,.evt-panel h2{{font-size:12px;color:#9bb3d9;text-transform:uppercase;letter-spacing:.7px;display:flex;justify-content:space-between;align-items:center}}
-.param-row{{display:flex;flex-direction:column;gap:4px}}
-.param-row label{{font-size:12px;display:flex;justify-content:space-between;font-family:ui-monospace,SFMono-Regular,monospace;color:#cddcf5}}
-.param-row input{{width:100%;accent-color:#58a6ff;cursor:pointer}}
-.evt-log{{max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;font-family:ui-monospace,SFMono-Regular,monospace;font-size:11px}}
-.evt-row{{background:#1f2738;border-left:2px solid #f59e0b;padding:4px 7px;border-radius:4px;color:#dbe7fa;cursor:pointer}}
-.evt-row .t{{color:#8fa6cc;margin-right:6px}}
-footer{{background:#171c28;border-top:1px solid #283146;padding:12px 18px;display:flex;flex-direction:column;gap:10px}}
-.row{{display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
-.scrubber{{flex:1;min-width:180px;accent-color:#58a6ff;cursor:pointer}}
-button{{background:#232b3e;color:#e4ebf7;border:1px solid #35425e;border-radius:6px;padding:5px 11px;font-size:12px;cursor:pointer;transition:background .12s}}
-button:hover{{background:#2e3952}}
-button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}
-.grp{{display:flex;align-items:center;gap:4px}}
-.lbl{{font-size:11px;color:#8fa6cc;text-transform:uppercase;letter-spacing:.6px;margin-right:4px}}
-#status{{font-family:ui-monospace,SFMono-Regular,monospace;font-size:12px;color:#b8cae6;min-width:155px;text-align:right}}
-</style></head><body>
+<style>*{{box-sizing:border-box;margin:0;padding:0}}body{{background:#0f1219;color:#e4ebf7;font-family:system-ui,sans-serif;display:flex;flex-direction:column;min-height:100vh}}header{{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:#171c28;border-bottom:1px solid #283146;gap:12px;flex-wrap:wrap}}header h1{{font-size:15px;font-weight:600;letter-spacing:.3px}}.hdr-right,.row{{display:flex;align-items:center;gap:10px;flex-wrap:wrap}}.badge,.evt-toast,.param-row label,.evt-log,#status{{font-family:ui-monospace,monospace}}.badge{{font-size:12px;color:#8fa6cc}}select,button{{background:#232b3e;color:#e4ebf7;border:1px solid #35425e;border-radius:6px;padding:4px 9px;font-size:12px;cursor:pointer}}button:hover{{background:#2e3952}}button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:24px;gap:20px;flex-wrap:wrap}}.stage{{position:relative;border-radius:10px;overflow:hidden;box-shadow:0 14px 40px rgba(0,0,0,.45);border:1px solid #2a344a}}.stage.bg-checker{{background-color:#262c3a;background-image:linear-gradient(45deg,#333b4e 25%,transparent 25%),linear-gradient(-45deg,#333b4e 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#333b4e 75%),linear-gradient(-45deg,transparent 75%,#333b4e 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}}.stage.bg-dark{{background:#121620}}.stage.bg-light{{background:#f0f3f8}}canvas{{display:block}}.evt-toast{{position:absolute;top:10px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(20,27,42,.92);color:#ffd479;border:1px solid #f59e0b;border-radius:999px;padding:4px 12px;font-size:12px;pointer-events:none;opacity:0;transition:opacity .18s,transform .18s;white-space:nowrap}}.evt-toast.show{{opacity:1;transform:translateX(-50%) translateY(0)}}.inspector-col{{display:flex;flex-direction:column;gap:14px}}.param-panel,.evt-panel{{display:none;flex-direction:column;gap:10px;background:#171c28;border:1px solid #283146;border-radius:10px;padding:14px 16px;min-width:250px;max-width:300px}}.param-panel.visible,.evt-panel.visible{{display:flex}}.param-panel h2,.evt-panel h2{{font-size:12px;color:#9bb3d9;text-transform:uppercase;letter-spacing:.7px;display:flex;justify-content:space-between;align-items:center}}.param-row{{display:flex;flex-direction:column;gap:4px}}.param-row label{{font-size:12px;display:flex;justify-content:space-between;color:#cddcf5}}.param-row input,.scrubber{{accent-color:#58a6ff;cursor:pointer}}.param-row input{{width:100%}}.evt-log{{max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;font-size:11px}}.evt-row{{background:#1f2738;border-left:2px solid #f59e0b;padding:4px 7px;border-radius:4px;color:#dbe7fa;cursor:pointer}}.evt-row .t{{color:#8fa6cc;margin-right:6px}}footer{{background:#171c28;border-top:1px solid #283146;padding:12px 18px;display:flex;flex-direction:column;gap:10px}}.scrubber{{flex:1;min-width:180px}}.grp{{display:flex;align-items:center;gap:4px}}.lbl{{font-size:11px;color:#8fa6cc;text-transform:uppercase;letter-spacing:.6px;margin-right:4px}}#status{{font-size:12px;color:#b8cae6;min-width:155px;text-align:right}}</style></head><body>
 <header><h1>{safe_title}</h1><div class="hdr-right">
 <div class="grp" id="anim-grp" style="display:none"><span class="lbl">Anim</span><select id="anim-select"></select></div>
 <div class="grp" id="xf-grp"><span class="lbl">Crossfade</span><select id="xf-select"><option value="0">0ms</option><option value="150">150ms</option><option value="250" selected>250ms</option><option value="400">400ms</option></select></div>

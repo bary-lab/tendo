@@ -8,13 +8,12 @@
 //! - 2-bone secondary physics chains (`spring` on hair, `verlet` on cape/ribbon/tail/cloth)
 //! - Smooth looping breathing `idle` starter animation
 
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::dsl::load_layers_from_source;
 use crate::image::LayerImage;
-use crate::math::{Affine2D, RAD_TO_DEG, Vec2, wrap_angle_deg};
+use crate::math::{Affine2D, RAD_TO_DEG, SmallMap, Vec2, wrap_angle_deg};
 use crate::skeleton::BlendMode;
 
 /// Semantic body-part role inferred from layer name and geometry.
@@ -61,7 +60,7 @@ pub struct AutoRigConfig {
     /// Optional `source=...` path written into the `.tendo` header (forward slashes for portability).
     pub source_hint: Option<String>,
     /// Optional per-layer blend mode overrides (e.g. extracted from PSD `PsdLayerMeta`).
-    pub blend_overrides: HashMap<String, BlendMode>,
+    pub blend_overrides: SmallMap<String, BlendMode>,
 }
 
 impl Default for AutoRigConfig {
@@ -70,7 +69,7 @@ impl Default for AutoRigConfig {
             name: "auto_rig".into(),
             fps: 60.0,
             source_hint: None,
-            blend_overrides: HashMap::new(),
+            blend_overrides: SmallMap::new(),
         }
     }
 }
@@ -109,7 +108,7 @@ impl AnalyzedLayer {
     }
 }
 
-fn sanitize_ident(raw: &str, used: &mut HashSet<String>) -> String {
+fn sanitize_ident(raw: &str, used: &mut Vec<String>) -> String {
     let mut base: String = raw
         .chars()
         .map(|c| {
@@ -131,10 +130,11 @@ fn sanitize_ident(raw: &str, used: &mut HashSet<String>) -> String {
     };
     let mut cand = base.clone();
     let mut n = 2usize;
-    while !used.insert(cand.clone()) {
+    while used.contains(&cand) {
         cand = format!("{base}_{n}");
         n += 1;
     }
+    used.push(cand.clone());
     cand
 }
 
@@ -217,7 +217,6 @@ struct PlannedBone {
 
 fn add_world_bone(
     bones: &mut Vec<PlannedBone>,
-    bone_map: &mut HashMap<String, usize>,
     name: String,
     parent: Option<&str>,
     world_pos: Vec2,
@@ -225,9 +224,8 @@ fn add_world_bone(
     length: f32,
 ) {
     let (local_x, local_y, local_rot) = if let Some(pname) = parent
-        && let Some(&pi) = bone_map.get(pname)
+        && let Some(p) = bones.iter().find(|b| b.name == pname)
     {
-        let p = &bones[pi];
         let inv = p.world_xform.inverse().unwrap_or(Affine2D::IDENTITY);
         let lp = inv.transform_point(world_pos);
         (lp.x, lp.y, wrap_angle_deg(world_rot - p.world_rot))
@@ -235,8 +233,6 @@ fn add_world_bone(
         (world_pos.x, world_pos.y, world_rot)
     };
     let world_xform = Affine2D::from_trs_shear(world_pos.x, world_pos.y, world_rot, 1.0, 1.0, 0.0, 0.0);
-    let idx = bones.len();
-    bone_map.insert(name.clone(), idx);
     bones.push(PlannedBone {
         name,
         parent: parent.map(String::from),
@@ -343,12 +339,12 @@ pub fn infer_auto_rig(
     let total_h = (all_max.y - all_min.y).max(32.0);
 
     // Pass 2: semantic classification + sanitized identifiers
-    let mut used_ids: HashSet<String> = HashSet::from([
+    let mut used_ids: Vec<String> = vec![
         "root".into(),
         "hips".into(),
         "chest".into(),
         "head".into(),
-    ]);
+    ];
     let mut analyzed = Vec::with_capacity(raw_stats.len());
     for rs in raw_stats {
         let role = classify_role(&rs.layer.name, rs.centroid.x, global_center_x);
@@ -403,13 +399,11 @@ pub fn infer_auto_rig(
 
     // Build core spine hierarchy: root -> hips -> chest -> head
     let mut bones: Vec<PlannedBone> = Vec::new();
-    let mut bone_map: HashMap<String, usize> = HashMap::new();
 
-    add_world_bone(&mut bones, &mut bone_map, "root".into(), None, root_pos, 0.0, 20.0);
+    add_world_bone(&mut bones, "root".into(), None, root_pos, 0.0, 20.0);
     let hips_len = hips_pos.distance(chest_pos).max(18.0);
     add_world_bone(
         &mut bones,
-        &mut bone_map,
         "hips".into(),
         Some("root"),
         hips_pos,
@@ -418,7 +412,6 @@ pub fn infer_auto_rig(
     );
     add_world_bone(
         &mut bones,
-        &mut bone_map,
         "chest".into(),
         Some("hips"),
         chest_pos,
@@ -427,7 +420,6 @@ pub fn infer_auto_rig(
     );
     add_world_bone(
         &mut bones,
-        &mut bone_map,
         "head".into(),
         Some("chest"),
         head_pos,
@@ -478,7 +470,6 @@ pub fn infer_auto_rig(
                 let bname = format!("b_{}", al.id);
                 add_world_bone(
                     &mut bones,
-                    &mut bone_map,
                     bname.clone(),
                     Some("head"),
                     al.centroid,
@@ -511,7 +502,6 @@ pub fn infer_auto_rig(
                 let len = dir.length().max(20.0);
                 add_world_bone(
                     &mut bones,
-                    &mut bone_map,
                     bname.clone(),
                     Some("chest"),
                     pivot,
@@ -528,7 +518,6 @@ pub fn infer_auto_rig(
                 let len = (al.height * 0.8).max(20.0);
                 add_world_bone(
                     &mut bones,
-                    &mut bone_map,
                     bname.clone(),
                     Some("hips"),
                     pivot,
@@ -553,7 +542,6 @@ pub fn infer_auto_rig(
                 let angle = dir.y.atan2(dir.x) * RAD_TO_DEG;
                 add_world_bone(
                     &mut bones,
-                    &mut bone_map,
                     bname.clone(),
                     Some("chest"),
                     pivot,
@@ -581,7 +569,6 @@ pub fn infer_auto_rig(
                 };
                 add_world_bone(
                     &mut bones,
-                    &mut bone_map,
                     b0.clone(),
                     Some(parent_bone),
                     start,
@@ -590,7 +577,6 @@ pub fn infer_auto_rig(
                 );
                 add_world_bone(
                     &mut bones,
-                    &mut bone_map,
                     b1.clone(),
                     Some(&b0),
                     mid,
@@ -633,7 +619,6 @@ pub fn infer_auto_rig(
                 let angle = if al.height >= al.width { 90.0 } else { 0.0 };
                 add_world_bone(
                     &mut bones,
-                    &mut bone_map,
                     bname.clone(),
                     Some(parent_bone),
                     al.centroid,
@@ -651,15 +636,14 @@ pub fn infer_auto_rig(
                     .iter()
                     .copied()
                     .min_by(|&a, &b| {
-                        let da = al.centroid.distance(bones[bone_map[a]].world_pos);
-                        let db = al.centroid.distance(bones[bone_map[b]].world_pos);
-                        da.total_cmp(&db)
+                        let pa = bones.iter().find(|x| x.name == a).map_or(Vec2::ZERO, |x| x.world_pos);
+                        let pb = bones.iter().find(|x| x.name == b).map_or(Vec2::ZERO, |x| x.world_pos);
+                        al.centroid.distance(pa).total_cmp(&al.centroid.distance(pb))
                     })
                     .unwrap_or("chest");
                 let bname = format!("b_{}", al.id);
                 add_world_bone(
                     &mut bones,
-                    &mut bone_map,
                     bname.clone(),
                     Some(parent_bone),
                     al.centroid,
@@ -813,12 +797,12 @@ pub fn infer_auto_rig_from_path(
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("auto_rig");
-                let mut tmp = HashSet::new();
+                let mut tmp = Vec::new();
                 sanitize_ident(stem, &mut tmp)
             }),
         fps,
         source_hint: Some(source.to_string_lossy().replace('\\', "/")),
-        blend_overrides: HashMap::new(),
+        blend_overrides: SmallMap::new(),
     };
 
     #[cfg(feature = "psd")]

@@ -15,10 +15,12 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
+    #[inline(never)]
     pub fn obj(entries: Vec<(impl Into<String>, JsonValue)>) -> Self {
         Self::Object(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 
+    #[inline(never)]
     pub fn num(v: f32) -> Self {
         let clean = if v.abs() < 1e-6 { 0.0 } else { v as f64 };
         Self::Number((clean * 10_000.0).round() / 10_000.0)
@@ -28,6 +30,7 @@ impl JsonValue {
         Self::Number(v as f64)
     }
 
+    #[inline(never)]
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         match self {
             Self::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
