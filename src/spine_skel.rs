@@ -16,9 +16,9 @@ use std::path::Path;
 
 use crate::animation::{
     AnimationClip, AttachmentKeyframe, ColorKeyframe, Curve, DeformKeyframe, DeformTimeline,
-    DrawOrderKeyframe, EventKeyframe, IkMixTimeline, PathMixKeyframe, RigAsset, ScalarKeyframe,
-    SlotAttachmentTimeline, SlotColorTimeline, SlotTwoColorTimeline, TwoColorKeyframe,
-    Vec2Keyframe, sample_scalar,
+    DrawOrderKeyframe, EventKeyframe, IkMixTimeline, PathMixKeyframe, PhysicsProperty, RigAsset,
+    ScalarKeyframe, SlotAttachmentTimeline, SlotColorTimeline, SlotTwoColorTimeline,
+    TwoColorKeyframe, Vec2Keyframe, sample_scalar,
 };
 use crate::atlas::TextureAtlas;
 use crate::constraints::{
@@ -804,6 +804,67 @@ fn write_curve_1d(w: &mut SkelWriter, curve: Curve, t0: f32, t1: f32, v0: f32, v
     }
 }
 
+/// Shared 1D scalar timeline writer (`frame_count` + `(time, value, curve_1d)`), reused across
+/// bone rotate, path position/spacing, and all Spine 4.2 scalar physics timelines.
+fn write_scalar_frames_1d(w: &mut SkelWriter, frames: &[ScalarKeyframe]) {
+    w.write_varint(frames.len() as i32, true);
+    for (i, k) in frames.iter().enumerate() {
+        w.write_f32(k.time);
+        w.write_f32(k.value);
+        if let Some(nxt) = frames.get(i + 1) {
+            write_curve_1d(w, k.curve, k.time, nxt.time, k.value, nxt.value);
+        }
+    }
+}
+
+/// Shared 1D scalar timeline reader (`frame_cnt` already read) matching `write_scalar_frames_1d`.
+fn read_scalar_frames_1d(
+    r: &mut SkelReader<'_>,
+    frame_cnt: usize,
+    duration: &mut f32,
+) -> Result<Vec<ScalarKeyframe>, String> {
+    let mut raw: Vec<(f32, f32, Option<[f32; 4]>, bool)> = Vec::with_capacity(frame_cnt.min(1024));
+    for i in 0..frame_cnt {
+        let t = r.read_f32()?;
+        let v = r.read_f32()?;
+        *duration = duration.max(t);
+        let mut bez = None;
+        let mut stepped = false;
+        if i + 1 < frame_cnt {
+            match r.read_u8()? {
+                CURVE_STEPPED => stepped = true,
+                CURVE_BEZIER => {
+                    bez = Some([r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+                }
+                _ => {}
+            }
+        }
+        raw.push((t, v, bez, stepped));
+    }
+    let mut frames = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let (t0, v0, bez, stepped) = raw[i];
+        let curve = if stepped {
+            Curve::Stepped
+        } else if let (Some(c), Some(&(t1, v1, _, _))) = (bez, raw.get(i + 1)) {
+            let dt = (t1 - t0).max(1e-5);
+            let dv = v1 - v0;
+            let cx1 = ((c[0] - t0) / dt).clamp(0.0, 1.0);
+            let cx2 = ((c[2] - t0) / dt).clamp(0.0, 1.0);
+            let (cy1, cy2) = if dv.abs() > 1e-5 {
+                ((c[1] - v0) / dv, (c[3] - v0) / dv)
+            } else {
+                (cx1, cx2)
+            };
+            Curve::Bezier(cx1, cy1, cx2, cy2)
+        } else {
+            Curve::Linear
+        };
+        frames.push(ScalarKeyframe::new(t0, v0, curve));
+    }
+    Ok(frames)
+}
+
 fn write_curve_2d(w: &mut SkelWriter, curve: Curve, t0: f32, t1: f32, p0: Vec2, p1: Vec2) {
     match curve {
         Curve::Linear => w.write_u8(CURVE_LINEAR),
@@ -946,14 +1007,7 @@ fn write_animation(
 
         if let Some(tl) = rot {
             w.write_u8(BONE_ROTATE);
-            w.write_varint(tl.frames.len() as i32, true);
-            for (i, k) in tl.frames.iter().enumerate() {
-                w.write_f32(k.time);
-                w.write_f32(k.value);
-                if let Some(nxt) = tl.frames.get(i + 1) {
-                    write_curve_1d(w, k.curve, k.time, nxt.time, k.value, nxt.value);
-                }
-            }
+            write_scalar_frames_1d(w, &tl.frames);
         }
         if let Some(tl) = tr {
             w.write_u8(BONE_TRANSLATE);
@@ -1047,25 +1101,11 @@ fn write_animation(
         w.write_varint(tl_cnt as i32, true);
         if let Some(tl) = pos {
             w.write_u8(PATH_POSITION);
-            w.write_varint(tl.frames.len() as i32, true);
-            for (i, k) in tl.frames.iter().enumerate() {
-                w.write_f32(k.time);
-                w.write_f32(k.value);
-                if let Some(nxt) = tl.frames.get(i + 1) {
-                    write_curve_1d(w, k.curve, k.time, nxt.time, k.value, nxt.value);
-                }
-            }
+            write_scalar_frames_1d(w, &tl.frames);
         }
         if let Some(tl) = sp {
             w.write_u8(PATH_SPACING);
-            w.write_varint(tl.frames.len() as i32, true);
-            for (i, k) in tl.frames.iter().enumerate() {
-                w.write_f32(k.time);
-                w.write_f32(k.value);
-                if let Some(nxt) = tl.frames.get(i + 1) {
-                    write_curve_1d(w, k.curve, k.time, nxt.time, k.value, nxt.value);
-                }
-            }
+            write_scalar_frames_1d(w, &tl.frames);
         }
         if let Some(tl) = mix {
             w.write_u8(PATH_MIX);
@@ -1085,6 +1125,29 @@ fn write_animation(
                         [nxt.mix_rotate, nxt.mix_x, nxt.mix_y],
                     );
                 }
+            }
+        }
+    }
+
+    // 3c. Physics constraint timelines (official Spine 4.2 PHYSICS_RESET=0..PHYSICS_MIX=7)
+    let mut ph_idxs: Vec<usize> = clip.physics.iter().map(|t| t.physics_index).collect();
+    ph_idxs.sort_unstable();
+    ph_idxs.dedup();
+    w.write_varint(ph_idxs.len() as i32, true);
+    for pi in ph_idxs {
+        let tracks: Vec<&crate::animation::PhysicsTimeline> =
+            clip.physics.iter().filter(|t| t.physics_index == pi).collect();
+        w.write_varint(pi as i32, true);
+        w.write_varint(tracks.len() as i32, true);
+        for tl in tracks {
+            w.write_u8(tl.property as u8);
+            if tl.property == PhysicsProperty::Reset {
+                w.write_varint(tl.frames.len() as i32, true);
+                for k in &tl.frames {
+                    w.write_f32(k.time);
+                }
+            } else {
+                write_scalar_frames_1d(w, &tl.frames);
             }
         }
     }
@@ -1829,59 +1892,7 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
             let frame_cnt = r.read_count(65_536, "bone frames")?;
             match tag {
                 BONE_ROTATE => {
-                    let mut raw: Vec<(f32, f32, Option<[f32; 4]>, bool)> =
-                        Vec::with_capacity(frame_cnt);
-                    for i in 0..frame_cnt {
-                        let t = r.read_f32()?;
-                        let v = r.read_f32()?;
-                        duration = duration.max(t);
-                        let mut bez = None;
-                        let mut stepped = false;
-                        if i + 1 < frame_cnt {
-                            match r.read_u8()? {
-                                CURVE_STEPPED => stepped = true,
-                                CURVE_BEZIER => {
-                                    bez = Some([
-                                        r.read_f32()?,
-                                        r.read_f32()?,
-                                        r.read_f32()?,
-                                        r.read_f32()?,
-                                    ]);
-                                }
-                                _ => {}
-                            }
-                        }
-                        raw.push((t, v, bez, stepped));
-                    }
-                    let mut frames = Vec::with_capacity(frame_cnt);
-                    for i in 0..raw.len() {
-                        let (t0, v0, bez, stepped) = raw[i];
-                        let curve = if stepped {
-                            Curve::Stepped
-                        } else if let (Some(c), Some(&(t1, v1, _, _))) = (bez, raw.get(i + 1)) {
-                            let dt = (t1 - t0).max(1e-5);
-                            let dv = v1 - v0;
-                            let cy1 = if dv.abs() > 1e-5 {
-                                (c[1] - v0) / dv
-                            } else {
-                                0.0
-                            };
-                            let cy2 = if dv.abs() > 1e-5 {
-                                (c[3] - v0) / dv
-                            } else {
-                                1.0
-                            };
-                            Curve::Bezier(
-                                ((c[0] - t0) / dt).clamp(0.0, 1.0),
-                                cy1,
-                                ((c[2] - t0) / dt).clamp(0.0, 1.0),
-                                cy2,
-                            )
-                        } else {
-                            Curve::Linear
-                        };
-                        frames.push(ScalarKeyframe::new(t0, v0, curve));
-                    }
+                    let frames = read_scalar_frames_1d(r, frame_cnt, &mut duration)?;
                     clip.add_rotate(bi, frames);
                 }
                 BONE_TRANSLATE | BONE_SCALE | BONE_SHEAR => {
@@ -1977,51 +1988,7 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
             let frame_cnt = r.read_count(65_536, "path frames")?;
             match tag {
                 PATH_POSITION | PATH_SPACING => {
-                    let mut raw: Vec<(f32, f32, Option<[f32; 4]>, bool)> =
-                        Vec::with_capacity(frame_cnt.min(1024));
-                    for i in 0..frame_cnt {
-                        let t = r.read_f32()?;
-                        let v = r.read_f32()?;
-                        duration = duration.max(t);
-                        let mut bez = None;
-                        let mut stepped = false;
-                        if i + 1 < frame_cnt {
-                            match r.read_u8()? {
-                                CURVE_STEPPED => stepped = true,
-                                CURVE_BEZIER => {
-                                    bez = Some([
-                                        r.read_f32()?,
-                                        r.read_f32()?,
-                                        r.read_f32()?,
-                                        r.read_f32()?,
-                                    ]);
-                                }
-                                _ => {}
-                            }
-                        }
-                        raw.push((t, v, bez, stepped));
-                    }
-                    let mut frames = Vec::with_capacity(raw.len());
-                    for i in 0..raw.len() {
-                        let (t0, v0, bez, stepped) = raw[i];
-                        let curve = if stepped {
-                            Curve::Stepped
-                        } else if let (Some(c), Some(&(t1, v1, _, _))) = (bez, raw.get(i + 1)) {
-                            let dt = (t1 - t0).max(1e-5);
-                            let dv = v1 - v0;
-                            let cx1 = ((c[0] - t0) / dt).clamp(0.0, 1.0);
-                            let cx2 = ((c[2] - t0) / dt).clamp(0.0, 1.0);
-                            let (cy1, cy2) = if dv.abs() > 1e-5 {
-                                ((c[1] - v0) / dv, (c[3] - v0) / dv)
-                            } else {
-                                (cx1, cx2)
-                            };
-                            Curve::Bezier(cx1, cy1, cx2, cy2)
-                        } else {
-                            Curve::Linear
-                        };
-                        frames.push(ScalarKeyframe::new(t0, v0, curve));
-                    }
+                    let frames = read_scalar_frames_1d(r, frame_cnt, &mut duration)?;
                     if tag == PATH_POSITION {
                         clip.add_path_position(pi, frames);
                     } else {
@@ -2083,6 +2050,31 @@ fn read_animation(r: &mut SkelReader<'_>, skel: &SkeletonData) -> Result<Animati
                 }
                 other => return Err(format!("unknown path timeline tag {other} in .skel")),
             }
+        }
+    }
+
+    // 3c. Physics constraint timelines (official Spine 4.2 PHYSICS_RESET=0..PHYSICS_MIX=7)
+    let phys_tl_cnt = r.read_count(1024, "physics timelines")?;
+    for _ in 0..phys_tl_cnt {
+        let pi = r.read_count(1024, "physics timeline index")?;
+        let tl_cnt = r.read_count(16, "physics timeline tracks")?;
+        for _ in 0..tl_cnt {
+            let tag = r.read_u8()?;
+            let prop = PhysicsProperty::from_u8(tag)
+                .ok_or_else(|| format!("unknown physics timeline tag {tag} in .skel"))?;
+            let frame_cnt = r.read_count(65_536, "physics frames")?;
+            let frames = if prop == PhysicsProperty::Reset {
+                let mut rf = Vec::with_capacity(frame_cnt.min(1024));
+                for _ in 0..frame_cnt {
+                    let t = r.read_f32()?;
+                    duration = duration.max(t);
+                    rf.push(ScalarKeyframe::new(t, 0.0, Curve::Stepped));
+                }
+                rf
+            } else {
+                read_scalar_frames_1d(r, frame_cnt, &mut duration)?
+            };
+            clip.add_physics(pi, prop, frames);
         }
     }
 
@@ -2824,5 +2816,74 @@ mod tests {
         } else {
             panic!("expected Bezier curve on path_mix frame 0");
         }
+    }
+
+    #[test]
+    fn test_spine_skel_physics_timelines_roundtrip() {
+        let mut skel = SkeletonData::new("hair_skel");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let strand = skel.add_bone(BoneData::new("strand", Some(root)).with_length(30.0));
+        skel.compute_bind_poses();
+
+        let mut constraints = ConstraintRig::default();
+        constraints
+            .physics
+            .push(PhysicsConstraintData::new("hair_phys", strand));
+
+        let mut clip = AnimationClip::new("dash", 1.0, false);
+        clip.add_physics(
+            0,
+            PhysicsProperty::Wind,
+            vec![
+                ScalarKeyframe::new(0.0, -2.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.5, 14.0, Curve::Linear),
+                ScalarKeyframe::new(1.0, 0.0, Curve::Linear),
+            ],
+        );
+        clip.add_physics(
+            0,
+            PhysicsProperty::Strength,
+            vec![
+                ScalarKeyframe::new(0.0, 80.0, Curve::Stepped),
+                ScalarKeyframe::new(0.4, 25.0, Curve::Linear),
+            ],
+        );
+        clip.add_physics(
+            0,
+            PhysicsProperty::Damping,
+            vec![
+                ScalarKeyframe::new(0.0, 0.85, Curve::Linear),
+                ScalarKeyframe::new(1.0, 0.30, Curve::Linear),
+            ],
+        );
+        clip.add_physics(
+            0,
+            PhysicsProperty::Reset,
+            vec![
+                ScalarKeyframe::new(0.25, 0.0, Curve::Stepped),
+                ScalarKeyframe::new(0.75, 0.0, Curve::Stepped),
+            ],
+        );
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let bytes = export_spine_skel(&rig);
+        let rt = import_spine_skel(&bytes, "hair_rt").expect("import physics skel");
+        let rc = &rt.animations[0];
+        assert_eq!(rc.physics.len(), 4);
+        let wind = rc.physics.iter().find(|t| t.property == PhysicsProperty::Wind).unwrap();
+        assert_eq!(wind.frames.len(), 3);
+        assert!((wind.frames[1].value - 14.0).abs() < 1e-5);
+        assert!(matches!(wind.frames[0].curve, Curve::Bezier(..)));
+        let st = rc.physics.iter().find(|t| t.property == PhysicsProperty::Strength).unwrap();
+        assert_eq!(st.frames[0].curve, Curve::Stepped);
+        let rs = rc.physics.iter().find(|t| t.property == PhysicsProperty::Reset).unwrap();
+        assert_eq!(rs.frames.len(), 2);
+        assert!((rs.frames[0].time - 0.25).abs() < 1e-5 && (rs.frames[1].time - 0.75).abs() < 1e-5);
     }
 }

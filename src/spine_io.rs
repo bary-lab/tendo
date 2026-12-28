@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::animation::{
-    AnimationClip, Curve, DrawOrderKeyframe, PathMixKeyframe, RigAsset, sample_scalar,
+    AnimationClip, Curve, DrawOrderKeyframe, PathMixKeyframe, PhysicsProperty, RigAsset,
+    ScalarKeyframe, sample_scalar,
 };
 use crate::atlas::TextureAtlas;
 use crate::constraints::{PositionMode, RotateMode, SpacingMode};
@@ -575,6 +576,37 @@ fn push_spine_curve(
     }
 }
 
+fn serialize_scalar_keys_json(frames: &[ScalarKeyframe]) -> JsonValue {
+    let mut keys = Vec::with_capacity(frames.len());
+    for (i, k) in frames.iter().enumerate() {
+        let mut e = vec![
+            ("time", JsonValue::num(k.time)),
+            ("value", JsonValue::num(k.value)),
+        ];
+        if let Some(nxt) = frames.get(i + 1) {
+            push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
+        }
+        keys.push(JsonValue::obj(e));
+    }
+    JsonValue::Array(keys)
+}
+
+fn parse_scalar_keys_json(arr: &[JsonValue], alt_key: &str, duration: &mut f32) -> Vec<ScalarKeyframe> {
+    let mut frames = Vec::with_capacity(arr.len());
+    for (i, k) in arr.iter().enumerate() {
+        let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let v = k
+            .get("value")
+            .or_else(|| if alt_key.is_empty() { None } else { k.get(alt_key) })
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        *duration = duration.max(t);
+        let curve = parse_spine_scalar_curve(k, arr.get(i + 1), t, v);
+        frames.push(ScalarKeyframe::new(t, v, curve));
+    }
+    frames
+}
+
 fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
     let skel = &rig.skeleton;
     let mut anim_obj: Vec<(String, JsonValue)> = Vec::new();
@@ -895,32 +927,10 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
             let mix_tl = clip.path_mix.iter().find(|t| t.path_index == pi);
             let mut sub: Vec<(String, JsonValue)> = Vec::new();
             if let Some(tl) = pos_tl {
-                let mut keys = Vec::with_capacity(tl.frames.len());
-                for (i, k) in tl.frames.iter().enumerate() {
-                    let mut e = vec![
-                        ("time", JsonValue::num(k.time)),
-                        ("value", JsonValue::num(k.value)),
-                    ];
-                    if let Some(nxt) = tl.frames.get(i + 1) {
-                        push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
-                    }
-                    keys.push(JsonValue::obj(e));
-                }
-                sub.push(("position".into(), JsonValue::Array(keys)));
+                sub.push(("position".into(), serialize_scalar_keys_json(&tl.frames)));
             }
             if let Some(tl) = sp_tl {
-                let mut keys = Vec::with_capacity(tl.frames.len());
-                for (i, k) in tl.frames.iter().enumerate() {
-                    let mut e = vec![
-                        ("time", JsonValue::num(k.time)),
-                        ("value", JsonValue::num(k.value)),
-                    ];
-                    if let Some(nxt) = tl.frames.get(i + 1) {
-                        push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
-                    }
-                    keys.push(JsonValue::obj(e));
-                }
-                sub.push(("spacing".into(), JsonValue::Array(keys)));
+                sub.push(("spacing".into(), serialize_scalar_keys_json(&tl.frames)));
             }
             if let Some(tl) = mix_tl {
                 let mut keys = Vec::with_capacity(tl.frames.len());
@@ -970,6 +980,41 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip) -> JsonValue {
         }
         if !path_entries.is_empty() {
             anim_obj.push(("path".into(), JsonValue::Object(path_entries)));
+        }
+    }
+
+    // 4c. Physics constraint timelines (Spine 4.2 "physics": { "<name>": { reset, wind, gravity, mix, ... } })
+    if !clip.physics.is_empty() {
+        let mut ph_idxs: Vec<usize> = clip.physics.iter().map(|t| t.physics_index).collect();
+        ph_idxs.sort_unstable();
+        ph_idxs.dedup();
+        let mut phys_entries = Vec::new();
+        for pi in ph_idxs {
+            let Some(ph) = rig.constraints.physics.get(pi) else {
+                continue;
+            };
+            let mut sub: Vec<(String, JsonValue)> = Vec::new();
+            for tl in clip.physics.iter().filter(|t| t.physics_index == pi) {
+                if tl.property == PhysicsProperty::Reset {
+                    let keys: Vec<JsonValue> = tl
+                        .frames
+                        .iter()
+                        .map(|k| JsonValue::obj(vec![("time", JsonValue::num(k.time))]))
+                        .collect();
+                    sub.push(("reset".into(), JsonValue::Array(keys)));
+                } else {
+                    sub.push((
+                        tl.property.as_spine_key().into(),
+                        serialize_scalar_keys_json(&tl.frames),
+                    ));
+                }
+            }
+            if !sub.is_empty() {
+                phys_entries.push((ph.name.clone(), JsonValue::Object(sub)));
+            }
+        }
+        if !phys_entries.is_empty() {
+            anim_obj.push(("physics".into(), JsonValue::Object(phys_entries)));
         }
     }
 
@@ -2005,35 +2050,13 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                         continue;
                     };
                     if let Some(pos_arr) = ptl.get("position").and_then(|v| v.as_array()) {
-                        let mut frames = Vec::with_capacity(pos_arr.len());
-                        for (i, k) in pos_arr.iter().enumerate() {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let v = k
-                                .get("value")
-                                .or_else(|| k.get("position"))
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0) as f32;
-                            duration = duration.max(t);
-                            let curve = parse_spine_scalar_curve(k, pos_arr.get(i + 1), t, v);
-                            frames.push(ScalarKeyframe::new(t, v, curve));
-                        }
+                        let frames = parse_scalar_keys_json(pos_arr, "position", &mut duration);
                         if !frames.is_empty() {
                             clip.add_path_position(pi, frames);
                         }
                     }
                     if let Some(sp_arr) = ptl.get("spacing").and_then(|v| v.as_array()) {
-                        let mut frames = Vec::with_capacity(sp_arr.len());
-                        for (i, k) in sp_arr.iter().enumerate() {
-                            let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                            let v = k
-                                .get("value")
-                                .or_else(|| k.get("spacing"))
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0) as f32;
-                            duration = duration.max(t);
-                            let curve = parse_spine_scalar_curve(k, sp_arr.get(i + 1), t, v);
-                            frames.push(ScalarKeyframe::new(t, v, curve));
-                        }
+                        let frames = parse_scalar_keys_json(sp_arr, "spacing", &mut duration);
                         if !frames.is_empty() {
                             clip.add_path_spacing(pi, frames);
                         }
@@ -2070,6 +2093,34 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                         }
                         if !frames.is_empty() {
                             clip.add_path_mix(pi, frames);
+                        }
+                    }
+                }
+            }
+
+            // Physics constraint timelines (Spine 4.2 "physics": { "<name>": { reset, wind, gravity, ... } })
+            if let Some(phys_obj) = aval.get("physics").and_then(|v| v.as_object()) {
+                for (ph_name, ptl) in phys_obj {
+                    let Some(pi) = constraints.physics.iter().position(|c| c.name == *ph_name) else {
+                        continue;
+                    };
+                    for prop in PhysicsProperty::ALL {
+                        let Some(arr) = ptl.get(prop.as_spine_key()).and_then(|v| v.as_array()) else {
+                            continue;
+                        };
+                        let frames = if prop == PhysicsProperty::Reset {
+                            let mut rf = Vec::with_capacity(arr.len());
+                            for k in arr {
+                                let t = k.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                duration = duration.max(t);
+                                rf.push(ScalarKeyframe::new(t, 0.0, Curve::Stepped));
+                            }
+                            rf
+                        } else {
+                            parse_scalar_keys_json(arr, "", &mut duration)
+                        };
+                        if !frames.is_empty() {
+                            clip.add_physics(pi, prop, frames);
                         }
                     }
                 }
@@ -2832,5 +2883,87 @@ mod tests {
         let x0 = poses[0].bones[seg0].world_origin().x;
         let x4 = poses[4].bones[seg0].world_origin().x;
         assert!(x4 > x0 + 35.0, "expected path bone to slide forward: x0={x0}, x4={x4}");
+    }
+
+    #[test]
+    fn spine_4_2_physics_timelines_json_roundtrip_wind_gust_and_reset() {
+        use crate::animation::{AnimationState, TrackEntry};
+        use crate::constraints::ConstraintRig;
+        use crate::physics::PhysicsConstraintData;
+        use crate::skeleton::BoneData;
+
+        let mut skel = SkeletonData::new("cloak_phys");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let cape = skel.add_bone(BoneData::new("cape", Some(root)).with_rotation(-90.0).with_length(40.0));
+        skel.compute_bind_poses();
+
+        let mut constraints = ConstraintRig::default();
+        let mut pc = PhysicsConstraintData::new("cape_phys", cape);
+        pc.wind = 0.0;
+        pc.gravity = 1.0;
+        pc.strength = 8.0;
+        pc.damping = 0.2;
+        constraints.physics.push(pc);
+
+        let mut clip = AnimationClip::new("gust", 1.0, false);
+        clip.add_physics(
+            0,
+            PhysicsProperty::Wind,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::Linear),
+                ScalarKeyframe::new(0.3, 18.0, Curve::EASE_OUT),
+                ScalarKeyframe::new(1.0, 0.0, Curve::Linear),
+            ],
+        );
+        clip.add_physics(
+            0,
+            PhysicsProperty::Gravity,
+            vec![
+                ScalarKeyframe::new(0.0, 1.0, Curve::Linear),
+                ScalarKeyframe::new(0.5, 0.2, Curve::Linear),
+            ],
+        );
+        clip.add_physics(
+            0,
+            PhysicsProperty::Mix,
+            vec![
+                ScalarKeyframe::new(0.0, 1.0, Curve::Stepped),
+                ScalarKeyframe::new(0.8, 0.5, Curve::Linear),
+            ],
+        );
+        clip.add_physics(
+            0,
+            PhysicsProperty::Reset,
+            vec![ScalarKeyframe::new(0.6, 0.0, Curve::Stepped)],
+        );
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints,
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let json_str = export_spine_json_value(&rig).to_json_string(true);
+        assert!(json_str.contains("\"physics\""));
+        assert!(json_str.contains("\"wind\""));
+        assert!(json_str.contains("\"reset\""));
+        validate_spine_json(&json_str).expect("validate physics timeline json");
+
+        let rt = import_spine_json(&json_str, "cloak_rt").expect("import physics timeline json");
+        assert_eq!(rt.animations[0].physics.len(), 4);
+
+        // Runtime verify: wind gust pushes cape tip significantly +X before t=0.60 reset snaps it back!
+        // With 21 frames over 1.0s (dt = 1/21): frame 12 is t=0.571s (pre-reset), frame 13 is t=0.619s (post-reset).
+        let mut st = AnimationState::default();
+        st.set_track(TrackEntry::new(0, 0));
+        let (poses, _) = rt.bake_sequence(&st, 1.0, 21, 0, false);
+        let tip_x_pre = poses[12].bones[cape].world_tip(40.0).x;
+        let tip_x_post = poses[13].bones[cape].world_tip(40.0).x;
+        assert!(tip_x_pre > 12.0, "wind gust should deflect cape +X, got {tip_x_pre:.2}");
+        assert!(
+            tip_x_post.abs() < tip_x_pre.abs() * 0.4,
+            "reset pulse at t=0.60 should snap cape back: pre={tip_x_pre:.2}, post={tip_x_post:.2}"
+        );
     }
 }

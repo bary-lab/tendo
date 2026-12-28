@@ -264,6 +264,11 @@ pub enum DslKeyTrack {
         constraint: String,
         frames: Vec<crate::animation::PathMixKeyframe>,
     },
+    Physics {
+        constraint: String,
+        property: crate::animation::PhysicsProperty,
+        frames: Vec<ScalarKeyframe>,
+    },
 }
 
 /// Parse a declarative `.tendo` DSL script into a typed `DslRigSpec`.
@@ -1090,6 +1095,43 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                         constraint: obj.to_string(),
                         frames,
                     });
+                } else if let Some(prop_phys) = crate::animation::PhysicsProperty::from_spine_key(prop) {
+                    let mut frames = Vec::new();
+                    for tok in key_tokens {
+                        if let Some((ts, vs)) = tok.split_once('=') {
+                            let (t_str, v_val) = if prop_phys == crate::animation::PhysicsProperty::Reset
+                                && (ts == "t" || ts == "time")
+                            {
+                                (vs, 0.0)
+                            } else {
+                                (ts, parse_f32(vs, line_no)?)
+                            };
+                            frames.push(ScalarKeyframe::new(
+                                parse_f32(t_str, line_no)?,
+                                v_val,
+                                if prop_phys == crate::animation::PhysicsProperty::Reset {
+                                    Curve::Stepped
+                                } else {
+                                    curve
+                                },
+                            ));
+                        } else if prop_phys == crate::animation::PhysicsProperty::Reset {
+                            frames.push(ScalarKeyframe::new(
+                                parse_f32(tok, line_no)?,
+                                0.0,
+                                Curve::Stepped,
+                            ));
+                        } else {
+                            return Err(format!(
+                                "line {line_no}: expected time=value keyframe, got '{tok}'"
+                            ));
+                        }
+                    }
+                    anim.keys.push(DslKeyTrack::Physics {
+                        constraint: obj.to_string(),
+                        property: prop_phys,
+                        frames,
+                    });
                 } else {
                     return Err(format!("line {line_no}: unknown key property '{prop}'"));
                 }
@@ -1848,12 +1890,39 @@ pub fn compile_dsl(
                 DslKeyTrack::PathMix { constraint, frames } => {
                     if let Some(pi) = constraints.path.iter().position(|c| c.name == *constraint) {
                         clip.add_path_mix(pi, frames.clone());
+                    } else if let Some(pi) = ensure_physics_constraint(
+                        constraint,
+                        &mut constraints.physics,
+                        &physics_chains,
+                    ) {
+                        let s_frames: Vec<ScalarKeyframe> = frames
+                            .iter()
+                            .map(|k| ScalarKeyframe::new(k.time, k.mix_rotate, k.curve))
+                            .collect();
+                        clip.add_physics(pi, crate::animation::PhysicsProperty::Mix, s_frames);
                     } else {
                         return Err(format!(
-                            "anim '{}' references unknown path constraint '{}'",
+                            "anim '{}' references unknown path/physics constraint '{}'",
                             da.name, constraint
                         ));
                     }
+                }
+                DslKeyTrack::Physics {
+                    constraint,
+                    property,
+                    frames,
+                } => {
+                    let Some(pi) = ensure_physics_constraint(
+                        constraint,
+                        &mut constraints.physics,
+                        &physics_chains,
+                    ) else {
+                        return Err(format!(
+                            "anim '{}' references unknown physics constraint '{}'",
+                            da.name, constraint
+                        ));
+                    };
+                    clip.add_physics(pi, *property, frames.clone());
                 }
             }
         }
@@ -1986,6 +2055,30 @@ pub fn compile_dsl(
         },
         atlas,
     ))
+}
+
+fn ensure_physics_constraint(
+    name: &str,
+    phys_constraints: &mut Vec<crate::physics::PhysicsConstraintData>,
+    chains: &[PhysicsChainData],
+) -> Option<usize> {
+    if let Some(idx) = phys_constraints.iter().position(|c| c.name == name) {
+        return Some(idx);
+    }
+    let ch = chains.iter().find(|c| c.name == name)?;
+    let bidx = ch.bones.first().copied().unwrap_or(0);
+    let mut pc = crate::physics::PhysicsConstraintData::new(&ch.name, bidx);
+    pc.order = ch.order;
+    pc.inertia = ch.inertia;
+    pc.strength = ch.stiffness;
+    pc.damping = ch.damping;
+    pc.mass_inverse = 1.0 / ch.mass.max(1e-4);
+    pc.wind = ch.wind_x / 100.0;
+    pc.gravity = ch.gravity / 220.0;
+    pc.mix = ch.mix;
+    let idx = phys_constraints.len();
+    phys_constraints.push(pc);
+    Some(idx)
 }
 
 /// Load artwork layers referenced by a `.tendo` DSL file's `source=` (PNG folder or `.psd` file).

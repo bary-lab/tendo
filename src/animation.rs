@@ -246,6 +246,83 @@ pub struct PathMixTimeline {
     pub frames: Vec<PathMixKeyframe>,
 }
 
+/// Spine 4.2 Physics Constraint timeline property selector (official `.skel` ordinal values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PhysicsProperty {
+    Reset = 0,
+    Inertia = 1,
+    Strength = 2,
+    Damping = 3,
+    Mass = 4,
+    Wind = 5,
+    Gravity = 6,
+    Mix = 7,
+}
+
+impl PhysicsProperty {
+    pub const ALL: [Self; 8] = [
+        Self::Reset,
+        Self::Inertia,
+        Self::Strength,
+        Self::Damping,
+        Self::Mass,
+        Self::Wind,
+        Self::Gravity,
+        Self::Mix,
+    ];
+
+    pub const fn as_spine_key(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::Inertia => "inertia",
+            Self::Strength => "strength",
+            Self::Damping => "damping",
+            Self::Mass => "mass",
+            Self::Wind => "wind",
+            Self::Gravity => "gravity",
+            Self::Mix => "mix",
+        }
+    }
+
+    pub fn from_spine_key(s: &str) -> Option<Self> {
+        match s {
+            "reset" => Some(Self::Reset),
+            "inertia" => Some(Self::Inertia),
+            "strength" => Some(Self::Strength),
+            "damping" => Some(Self::Damping),
+            "mass" => Some(Self::Mass),
+            "wind" => Some(Self::Wind),
+            "gravity" => Some(Self::Gravity),
+            "mix" => Some(Self::Mix),
+            _ => None,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Reset),
+            1 => Some(Self::Inertia),
+            2 => Some(Self::Strength),
+            3 => Some(Self::Damping),
+            4 => Some(Self::Mass),
+            5 => Some(Self::Wind),
+            6 => Some(Self::Gravity),
+            7 => Some(Self::Mix),
+            _ => None,
+        }
+    }
+}
+
+/// Spine 4.2 Physics Constraint animation timeline (`reset`, `inertia`, `strength`, `damping`,
+/// `mass`, `wind`, `gravity`, `mix`).
+#[derive(Debug, Clone)]
+pub struct PhysicsTimeline {
+    pub physics_index: usize,
+    pub property: PhysicsProperty,
+    pub frames: Vec<ScalarKeyframe>,
+}
+
 /// Spine 4.2 animated slot draw-order keyframe (discrete step timeline).
 ///
 /// `order` is either `None` (reset to setup slot order `0..slots.len()`) or `Some(Vec<usize>)`
@@ -393,6 +470,7 @@ pub struct AnimationClip {
     pub path_position: Vec<PathPositionTimeline>,
     pub path_spacing: Vec<PathSpacingTimeline>,
     pub path_mix: Vec<PathMixTimeline>,
+    pub physics: Vec<PhysicsTimeline>,
     pub draw_order: Vec<DrawOrderKeyframe>,
     pub events: Vec<EventKeyframe>,
 }
@@ -425,8 +503,62 @@ impl AnimationClip {
             path_position: Vec::new(),
             path_spacing: Vec::new(),
             path_mix: Vec::new(),
+            physics: Vec::new(),
             draw_order: Vec::new(),
             events: Vec::new(),
+        }
+    }
+
+    pub fn add_physics(
+        &mut self,
+        physics_index: usize,
+        property: PhysicsProperty,
+        mut frames: Vec<ScalarKeyframe>,
+    ) {
+        frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        self.physics.push(PhysicsTimeline {
+            physics_index,
+            property,
+            frames,
+        });
+    }
+
+    pub fn physics_timeline_count(&self) -> usize {
+        self.physics.len()
+    }
+
+    /// Collect `physics_index` entries whose `PhysicsProperty::Reset` pulse fires in `(prev_time, cur_time]`.
+    pub fn collect_physics_resets(&self, prev_time: f32, cur_time: f32, out: &mut Vec<usize>) {
+        if self.physics.is_empty() || cur_time < prev_time {
+            return;
+        }
+        let eps = 1e-6;
+        for tl in &self.physics {
+            if tl.property != PhysicsProperty::Reset {
+                continue;
+            }
+            for kf in &tl.frames {
+                let fired = if self.looped && self.duration > 1e-5 {
+                    if prev_time < 0.0 {
+                        kf.time <= cur_time.rem_euclid(self.duration) + eps
+                    } else {
+                        let p = prev_time.rem_euclid(self.duration);
+                        let c = cur_time.rem_euclid(self.duration);
+                        if c >= p {
+                            kf.time > p + eps && kf.time <= c + eps
+                        } else {
+                            kf.time > p + eps || kf.time <= c + eps
+                        }
+                    }
+                } else if prev_time < 0.0 {
+                    kf.time >= -eps && kf.time <= cur_time + eps
+                } else {
+                    kf.time > prev_time + eps && kf.time <= cur_time + eps
+                };
+                if fired && !out.contains(&tl.physics_index) {
+                    out.push(tl.physics_index);
+                }
+            }
         }
     }
 
@@ -796,6 +928,32 @@ impl AnimationClip {
                     pc.mix_rotate = lerp_f32(pc.mix_rotate, mr, a);
                     pc.mix_x = lerp_f32(pc.mix_x, mx, a);
                     pc.mix_y = lerp_f32(pc.mix_y, my, a);
+                }
+            }
+            for tl in &self.physics {
+                if tl.property == PhysicsProperty::Reset {
+                    continue;
+                }
+                if let Some(ph) = rig.physics.get_mut(tl.physics_index)
+                    && let Some(v) = sample_scalar(&tl.frames, t)
+                {
+                    let blend_val = |cur: f32| match blend {
+                        MixBlend::Replace => lerp_f32(cur, v, a),
+                        MixBlend::Add => cur + v * a,
+                    };
+                    match tl.property {
+                        PhysicsProperty::Reset => {}
+                        PhysicsProperty::Inertia => ph.inertia = blend_val(ph.inertia),
+                        PhysicsProperty::Strength => ph.strength = blend_val(ph.strength),
+                        PhysicsProperty::Damping => ph.damping = blend_val(ph.damping),
+                        PhysicsProperty::Mass => {
+                            let inv = if v.abs() > 1e-6 { 1.0 / v } else { 1.0 };
+                            ph.mass_inverse = lerp_f32(ph.mass_inverse, inv, a);
+                        }
+                        PhysicsProperty::Wind => ph.wind = blend_val(ph.wind),
+                        PhysicsProperty::Gravity => ph.gravity = blend_val(ph.gravity),
+                        PhysicsProperty::Mix => ph.mix = blend_val(ph.mix).clamp(0.0, 1.0),
+                    }
                 }
             }
         }
@@ -1331,7 +1489,16 @@ impl RigAsset {
         };
 
         let mut state = initial_state.clone();
-        let mut physics = PhysicsWorld::new(self.physics_chains.clone());
+        let initial_chains = if !self.physics_chains.is_empty() {
+            self.physics_chains.clone()
+        } else {
+            self.constraints
+                .physics
+                .iter()
+                .map(|p| p.to_chain())
+                .collect()
+        };
+        let mut physics = PhysicsWorld::new(initial_chains);
         let mut rig_constraints = self.constraints.clone();
         let mut pose = SkeletonPose::from_data(&self.skeleton);
 
@@ -1346,20 +1513,58 @@ impl RigAsset {
                 d.mix_x = s.mix_x;
                 d.mix_y = s.mix_y;
             }
+            for (d, s) in dst.physics.iter_mut().zip(src.physics.iter()) {
+                d.inertia = s.inertia;
+                d.strength = s.strength;
+                d.damping = s.damping;
+                d.mass_inverse = s.mass_inverse;
+                d.wind = s.wind;
+                d.gravity = s.gravity;
+                d.mix = s.mix;
+            }
+        };
+
+        let fire_resets = |st: &AnimationState,
+                           prev_times: &[f32],
+                           clips: &[AnimationClip],
+                           phys_world: &mut PhysicsWorld,
+                           phys_constraints: &[crate::physics::PhysicsConstraintData]| {
+            let mut reset_idxs = Vec::new();
+            for (ti, tr) in st.tracks.iter().enumerate() {
+                if let Some(clip) = clips.get(tr.clip_index) {
+                    let pt = prev_times.get(ti).copied().unwrap_or(-1.0);
+                    clip.collect_physics_resets(pt, tr.time, &mut reset_idxs);
+                }
+            }
+            for pi in reset_idxs {
+                let ci = phys_constraints
+                    .get(pi)
+                    .and_then(|pc| phys_world.chains.iter().position(|c| c.name == pc.name))
+                    .unwrap_or(pi);
+                phys_world.reset_chain(ci);
+            }
         };
 
         // Adaptive periodic warm-up: run up to `max_cycles` cycles until physics tip orbit converges
         // below 0.35 world units between consecutive cycle seams (mathematically pop-free loops!)
-        if warmup_cycles > 0 && !self.physics_chains.is_empty() {
+        if warmup_cycles > 0 && !physics.chains.is_empty() {
             let max_cycles = warmup_cycles.max(4);
             let mut prev_tips: Option<Vec<Vec2>> = None;
             for cycle in 0..max_cycles {
+                let mut prev_times = vec![-1.0f32; state.tracks.len()];
                 for _ in 0..frames {
                     pose.set_to_setup_pose(&self.skeleton);
                     reset_constraints(&mut rig_constraints, &self.constraints);
                     state.apply(&self.skeleton, &self.animations, &mut pose, Some(&mut rig_constraints));
                     pose.update_world_transforms(&self.skeleton);
                     rig_constraints.apply_all(&self.skeleton, &mut pose);
+                    if !rig_constraints.physics.is_empty() {
+                        physics.sync_from_constraints(&rig_constraints.physics);
+                    }
+                    fire_resets(&state, &prev_times, &self.animations, &mut physics, &rig_constraints.physics);
+                    for (pt, tr) in prev_times.iter_mut().zip(state.tracks.iter()) {
+                        *pt = tr.time;
+                    }
                     physics.step(&self.skeleton, &mut pose, dt);
                     state.update(dt);
                 }
@@ -1385,12 +1590,20 @@ impl RigAsset {
         physics.record_trails = record_trails;
 
         let mut out_poses = Vec::with_capacity(frames);
+        let mut prev_times = vec![-1.0f32; state.tracks.len()];
         for _ in 0..frames {
             pose.set_to_setup_pose(&self.skeleton);
             reset_constraints(&mut rig_constraints, &self.constraints);
             state.apply(&self.skeleton, &self.animations, &mut pose, Some(&mut rig_constraints));
             pose.update_world_transforms(&self.skeleton);
             rig_constraints.apply_all(&self.skeleton, &mut pose);
+            if !rig_constraints.physics.is_empty() {
+                physics.sync_from_constraints(&rig_constraints.physics);
+            }
+            fire_resets(&state, &prev_times, &self.animations, &mut physics, &rig_constraints.physics);
+            for (pt, tr) in prev_times.iter_mut().zip(state.tracks.iter()) {
+                *pt = tr.time;
+            }
             physics.step(&self.skeleton, &mut pose, dt);
             out_poses.push(pose.clone());
             state.update(dt);
@@ -1700,9 +1913,354 @@ pub fn mirror_rig_x(rig: &RigAsset) -> RigAsset {
                 }
             }
         }
+        for tl in &mut clip.physics {
+            if tl.property == PhysicsProperty::Wind {
+                for kf in &mut tl.frames {
+                    kf.value = -kf.value;
+                }
+            }
+        }
     }
 
     out
+}
+
+// ============================================================================
+// Lossless Keyframe Decimation Optimizer (`optimize_rig` / `tendo optimize`)
+// ============================================================================
+
+/// Summary statistics produced by `optimize_rig` / `tendo optimize`.
+#[derive(Debug, Clone, Default)]
+pub struct OptimizeReport {
+    pub keyframes_before: usize,
+    pub keyframes_after: usize,
+    pub removed: usize,
+    pub reduction_ratio: f32,
+    pub tolerance: f32,
+}
+
+impl OptimizeReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        JsonValue::obj(vec![
+            ("keyframesBefore", JsonValue::int(self.keyframes_before as i64)),
+            ("keyframesAfter", JsonValue::int(self.keyframes_after as i64)),
+            ("removed", JsonValue::int(self.removed as i64)),
+            ("reductionRatio", JsonValue::num(self.reduction_ratio)),
+            ("tolerance", JsonValue::num(self.tolerance)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "optimized keyframes: {} -> {} (-{} / {:.1}%, tol={:.5})",
+            self.keyframes_before,
+            self.keyframes_after,
+            self.removed,
+            self.reduction_ratio * 100.0,
+            self.tolerance
+        )
+    }
+}
+
+/// Exact recursive Ramer-Douglas-Peucker decimation over a contiguous `Curve::Linear` run `[start..=end]`.
+/// Guarantees every dropped frame `k` has interpolation deviation `<= tol` with zero cumulative drift.
+fn rdp_mark_linear_run(
+    start: usize,
+    end: usize,
+    tol: f32,
+    keep: &mut [bool],
+    err_fn: &dyn Fn(usize, usize, usize) -> f32,
+) {
+    if end <= start + 1 {
+        return;
+    }
+    let mut max_err = 0.0f32;
+    let mut best_k = start;
+    for k in (start + 1)..end {
+        let e = err_fn(k, start, end);
+        if e > max_err {
+            max_err = e;
+            best_k = k;
+        }
+    }
+    if max_err > tol {
+        keep[best_k] = true;
+        rdp_mark_linear_run(start, best_k, tol, keep, err_fn);
+        rdp_mark_linear_run(best_k, end, tol, keep, err_fn);
+    }
+}
+
+/// Non-generic keep-mask builder avoiding 6× monomorphization across keyframe types.
+fn build_decimate_mask(
+    n: usize,
+    tol: f32,
+    curve_at: &dyn Fn(usize) -> Curve,
+    err_fn: &dyn Fn(usize, usize, usize) -> f32,
+) -> Vec<bool> {
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+
+    for i in 0..n {
+        if curve_at(i) != Curve::Linear {
+            keep[i] = true;
+            if i + 1 < n {
+                keep[i + 1] = true;
+            }
+        }
+    }
+
+    let mut i = 0usize;
+    while i + 1 < n {
+        if curve_at(i) != Curve::Linear {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i + 1 < n && curve_at(i) == Curve::Linear {
+            i += 1;
+        }
+        let run_end = i;
+        keep[run_start] = true;
+        keep[run_end] = true;
+        rdp_mark_linear_run(run_start, run_end, tol, &mut keep, err_fn);
+    }
+    keep
+}
+
+/// Decimate redundant collinear keyframes inside maximal `Curve::Linear` spans of `frames`,
+/// strictly preserving endpoints, `Curve::Stepped` frames, and `Curve::Bezier` handles & targets.
+fn decimate_keyframes<T, C, E>(frames: &mut Vec<T>, tol: f32, curve_of: C, err_fn: E)
+where
+    C: Fn(&T) -> Curve,
+    E: Fn(&T, &T, &T) -> f32,
+{
+    let n = frames.len();
+    if n <= 2 {
+        return;
+    }
+    let keep = build_decimate_mask(
+        n,
+        tol,
+        &|i| curve_of(&frames[i]),
+        &|k, a, b| err_fn(&frames[k], &frames[a], &frames[b]),
+    );
+    let mut idx = 0usize;
+    frames.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+}
+
+#[inline]
+fn lin_frac(t: f32, t0: f32, t1: f32) -> f32 {
+    let dt = t1 - t0;
+    if dt.abs() <= 1e-7 {
+        0.0
+    } else {
+        ((t - t0) / dt).clamp(0.0, 1.0)
+    }
+}
+
+fn decimate_scalar_frames(frames: &mut Vec<ScalarKeyframe>, tol: f32) {
+    decimate_keyframes(
+        frames,
+        tol,
+        |k| k.curve,
+        |k, a, b| {
+            let u = lin_frac(k.time, a.time, b.time);
+            (k.value - lerp_f32(a.value, b.value, u)).abs()
+        },
+    );
+}
+
+fn decimate_vec2_frames(frames: &mut Vec<Vec2Keyframe>, tol: f32) {
+    decimate_keyframes(
+        frames,
+        tol,
+        |k| k.curve,
+        |k, a, b| {
+            let u = lin_frac(k.time, a.time, b.time);
+            let ex = (k.x - lerp_f32(a.x, b.x, u)).abs();
+            let ey = (k.y - lerp_f32(a.y, b.y, u)).abs();
+            ex.max(ey)
+        },
+    );
+}
+
+fn count_clip_keyframes(clip: &AnimationClip) -> usize {
+    let mut n = 0usize;
+    n += clip.bone_rotate.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.bone_translate.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.bone_scale.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.bone_shear.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.slot_color.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.slot_two_color.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.slot_attachment.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.blendshapes.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.deforms.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.ik_mix.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.path_position.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.path_spacing.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.path_mix.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.physics.iter().map(|t| t.frames.len()).sum::<usize>();
+    n += clip.draw_order.len();
+    n
+}
+
+/// Losslessly decimate collinear/constant redundant keyframes across all animation tracks in `rig`,
+/// preserving exact endpoints, `Stepped` frames, `Bezier` handles, and every inflection exceeding `tolerance`.
+pub fn optimize_rig(rig: &RigAsset, tolerance: f32) -> (RigAsset, OptimizeReport) {
+    let tol = tolerance.max(0.0);
+    let mut out = rig.clone();
+    let before: usize = out.animations.iter().map(count_clip_keyframes).sum();
+
+    for clip in &mut out.animations {
+        for tl in &mut clip.bone_rotate {
+            decimate_scalar_frames(&mut tl.frames, tol);
+        }
+        for tl in &mut clip.bone_translate {
+            decimate_vec2_frames(&mut tl.frames, tol);
+        }
+        for tl in &mut clip.bone_scale {
+            decimate_vec2_frames(&mut tl.frames, tol);
+        }
+        for tl in &mut clip.bone_shear {
+            decimate_vec2_frames(&mut tl.frames, tol);
+        }
+        for tl in &mut clip.slot_color {
+            decimate_keyframes(
+                &mut tl.frames,
+                tol,
+                |k| k.curve,
+                |k, a, b| {
+                    let u = lin_frac(k.time, a.time, b.time);
+                    let m = a.color.lerp(b.color, u);
+                    (k.color.r - m.r)
+                        .abs()
+                        .max((k.color.g - m.g).abs())
+                        .max((k.color.b - m.b).abs())
+                        .max((k.color.a - m.a).abs())
+                },
+            );
+        }
+        for tl in &mut clip.slot_two_color {
+            decimate_keyframes(
+                &mut tl.frames,
+                tol,
+                |k| k.curve,
+                |k, a, b| {
+                    let u = lin_frac(k.time, a.time, b.time);
+                    let ml = a.light.lerp(b.light, u);
+                    let md = a.dark.lerp(b.dark, u);
+                    (k.light.r - ml.r)
+                        .abs()
+                        .max((k.light.g - ml.g).abs())
+                        .max((k.light.b - ml.b).abs())
+                        .max((k.light.a - ml.a).abs())
+                        .max((k.dark.r - md.r).abs())
+                        .max((k.dark.g - md.g).abs())
+                        .max((k.dark.b - md.b).abs())
+                },
+            );
+        }
+        for tl in &mut clip.slot_attachment {
+            if tl.frames.len() > 2 {
+                let last_idx = tl.frames.len() - 1;
+                let mut kept = Vec::with_capacity(tl.frames.len());
+                for (i, k) in tl.frames.iter().enumerate() {
+                    if i == 0 || i == last_idx || kept.last().is_none_or(|p: &AttachmentKeyframe| p.attachment != k.attachment) {
+                        kept.push(k.clone());
+                    }
+                }
+                tl.frames = kept;
+            }
+        }
+        for tl in &mut clip.blendshapes {
+            decimate_scalar_frames(&mut tl.frames, tol);
+        }
+        for tl in &mut clip.deforms {
+            decimate_keyframes(
+                &mut tl.frames,
+                tol,
+                |k| k.curve,
+                |k, a, b| {
+                    let u = lin_frac(k.time, a.time, b.time);
+                    let m = k.offsets.len().max(a.offsets.len()).max(b.offsets.len());
+                    let mut err = 0.0f32;
+                    for vi in 0..m {
+                        let pk = k.offsets.get(vi).copied().unwrap_or(Vec2::ZERO);
+                        let pa = a.offsets.get(vi).copied().unwrap_or(Vec2::ZERO);
+                        let pb = b.offsets.get(vi).copied().unwrap_or(Vec2::ZERO);
+                        let interp = pa.lerp(pb, u);
+                        err = err.max((pk.x - interp.x).abs()).max((pk.y - interp.y).abs());
+                    }
+                    err
+                },
+            );
+        }
+        for tl in &mut clip.ik_mix {
+            decimate_scalar_frames(&mut tl.frames, tol);
+        }
+        for tl in &mut clip.path_position {
+            decimate_scalar_frames(&mut tl.frames, tol);
+        }
+        for tl in &mut clip.path_spacing {
+            decimate_scalar_frames(&mut tl.frames, tol);
+        }
+        for tl in &mut clip.path_mix {
+            decimate_keyframes(
+                &mut tl.frames,
+                tol,
+                |k| k.curve,
+                |k, a, b| {
+                    let u = lin_frac(k.time, a.time, b.time);
+                    (k.mix_rotate - lerp_f32(a.mix_rotate, b.mix_rotate, u))
+                        .abs()
+                        .max((k.mix_x - lerp_f32(a.mix_x, b.mix_x, u)).abs())
+                        .max((k.mix_y - lerp_f32(a.mix_y, b.mix_y, u)).abs())
+                },
+            );
+        }
+        for tl in &mut clip.physics {
+            if tl.property == PhysicsProperty::Reset {
+                tl.frames
+                    .dedup_by(|a, b| (a.time - b.time).abs() < 1e-6);
+            } else {
+                decimate_scalar_frames(&mut tl.frames, tol);
+            }
+        }
+        if clip.draw_order.len() > 2 {
+            let last_idx = clip.draw_order.len() - 1;
+            let mut kept = Vec::with_capacity(clip.draw_order.len());
+            for (i, k) in clip.draw_order.iter().enumerate() {
+                if i == 0 || i == last_idx || kept.last().is_none_or(|p: &DrawOrderKeyframe| p.order != k.order) {
+                    kept.push(k.clone());
+                }
+            }
+            clip.draw_order = kept;
+        }
+    }
+
+    let after: usize = out.animations.iter().map(count_clip_keyframes).sum();
+    let removed = before.saturating_sub(after);
+    let reduction_ratio = if before > 0 {
+        removed as f32 / before as f32
+    } else {
+        0.0
+    };
+    (
+        out,
+        OptimizeReport {
+            keyframes_before: before,
+            keyframes_after: after,
+            removed,
+            reduction_ratio,
+            tolerance: tol,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -2140,5 +2698,110 @@ mod tests {
             ((cx0 + cx1) - 96.0).abs() < 1.5,
             "mirrored centroid sum should be ~96.0: cx0={cx0:.2}, cx1={cx1:.2}"
         );
+    }
+
+    #[test]
+    fn optimize_rig_decimates_over_50_percent_and_preserves_world_transforms_under_1e3() {
+        let mut skel = SkeletonData::new("dense_baker");
+        let root = skel.add_bone(BoneData::new("root", None).with_length(20.0));
+        let torso = skel.add_bone(BoneData::new("torso", Some(root)).with_pos(20.0, 0.0).with_length(25.0));
+        let hand = skel.add_bone(BoneData::new("hand", Some(torso)).with_pos(25.0, 0.0).with_length(15.0));
+        skel.compute_bind_poses();
+
+        // Synthesize a 61-frame densely baked 60fps clip with:
+        // - piecewise-linear ramp on root translate (30 frames up, 30 frames down)
+        // - constant hold + linear ramp on torso rotate
+        // - Bezier & Stepped section mixed with linear section on hand rotate
+        let mut clip = AnimationClip::new("baked_60fps", 1.0, false);
+        let mut tr_frames = Vec::new();
+        let mut rot_torso = Vec::new();
+        let mut rot_hand = Vec::new();
+        for i in 0..=60 {
+            let t = i as f32 / 60.0;
+            let x = if i <= 30 {
+                (i as f32 / 30.0) * 40.0
+            } else {
+                ((60 - i) as f32 / 30.0) * 40.0
+            };
+            let y = 10.0; // constant Y
+            tr_frames.push(Vec2Keyframe::new(t, x, y, Curve::Linear));
+
+            let torso_deg = if i <= 20 {
+                0.0
+            } else if i <= 40 {
+                ((i - 20) as f32 / 20.0) * 60.0
+            } else {
+                60.0
+            };
+            rot_torso.push(ScalarKeyframe::new(t, torso_deg, Curve::Linear));
+
+            if i <= 30 {
+                rot_hand.push(ScalarKeyframe::new(t, (i as f32 / 30.0) * 30.0, Curve::Linear));
+            } else if i == 31 {
+                rot_hand.push(ScalarKeyframe::new(t, 30.0, Curve::EASE_IN_OUT));
+            } else if i == 45 {
+                rot_hand.push(ScalarKeyframe::new(t, 75.0, Curve::Stepped));
+            } else if i == 60 {
+                rot_hand.push(ScalarKeyframe::new(t, 0.0, Curve::Linear));
+            }
+        }
+        clip.add_translate(root, tr_frames);
+        clip.add_rotate(torso, rot_torso);
+        clip.add_rotate(hand, rot_hand);
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+
+        let (opt, report) = optimize_rig(&rig, 1e-3);
+        assert!(
+            report.reduction_ratio >= 0.85,
+            "expected >= 85% keyframe reduction on collinear 60fps bake, got {:.1}% ({} -> {})",
+            report.reduction_ratio * 100.0,
+            report.keyframes_before,
+            report.keyframes_after
+        );
+        // Verify Bezier & Stepped frames on hand are strictly preserved!
+        let hand_frames = &opt.animations[0].bone_rotate[1].frames;
+        assert!(hand_frames.iter().any(|k| matches!(k.curve, Curve::Bezier(..))));
+        assert!(hand_frames.iter().any(|k| k.curve == Curve::Stepped));
+
+        // Sample 101 dense timestamps across [0.0, 1.0] and assert max world-matrix deviation < 1e-3!
+        let mut p_orig = SkeletonPose::from_data(&rig.skeleton);
+        let mut p_opt = SkeletonPose::from_data(&opt.skeleton);
+        let mut max_err = 0.0f32;
+        for step in 0..=100 {
+            let t = step as f32 / 100.0;
+            p_orig.set_to_setup_pose(&rig.skeleton);
+            p_opt.set_to_setup_pose(&opt.skeleton);
+            let params = ApplyParams {
+                time: t,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            };
+            rig.animations[0].apply(&rig.skeleton, &mut p_orig, None, params);
+            opt.animations[0].apply(&opt.skeleton, &mut p_opt, None, params);
+            p_orig.update_world_transforms(&rig.skeleton);
+            p_opt.update_world_transforms(&opt.skeleton);
+            for bi in 0..rig.skeleton.bones.len() {
+                let m0 = p_orig.bones[bi].world;
+                let m1 = p_opt.bones[bi].world;
+                for (a, b) in [
+                    (m0.a, m1.a),
+                    (m0.b, m1.b),
+                    (m0.c, m1.c),
+                    (m0.d, m1.d),
+                    (m0.tx, m1.tx),
+                    (m0.ty, m1.ty),
+                ] {
+                    max_err = max_err.max((a - b).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-3, "max world matrix error after optimize_rig={max_err}");
     }
 }

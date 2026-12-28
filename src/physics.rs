@@ -211,6 +211,37 @@ impl PhysicsWorld {
         }
     }
 
+    /// Reset a single physics chain's instantaneous position/velocity memory (eliminates teleport whip/streaking).
+    pub fn reset_chain(&mut self, chain_index: usize) {
+        if let Some(s) = self.states.get_mut(chain_index) {
+            s.initialized = false;
+            s.vel.fill(Vec2::ZERO);
+        }
+    }
+
+    /// Synchronize animated Spine 4.2 `PhysicsConstraintData` parameters (`wind`, `gravity`,
+    /// `strength`, `damping`, `inertia`, `mass_inverse`, `mix`) into active runtime chains.
+    pub fn sync_from_constraints(&mut self, constraints: &[PhysicsConstraintData]) {
+        for (pi, pc) in constraints.iter().enumerate() {
+            let target = if let Some(ch) = self.chains.iter_mut().find(|c| c.name == pc.name) {
+                Some(ch)
+            } else {
+                self.chains.get_mut(pi)
+            };
+            if let Some(ch) = target {
+                ch.wind_x = pc.wind * 100.0;
+                ch.gravity = pc.gravity * 220.0;
+                ch.stiffness = pc.strength;
+                ch.damping = pc.damping;
+                ch.inertia = pc.inertia;
+                ch.mix = pc.mix;
+                if pc.mass_inverse.abs() > 1e-6 {
+                    ch.mass = 1.0 / pc.mass_inverse;
+                }
+            }
+        }
+    }
+
     pub fn tip_trails(&self) -> Vec<&[Vec2]> {
         self.states.iter().map(|s| s.tip_trail.as_slice()).collect()
     }

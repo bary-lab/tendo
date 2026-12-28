@@ -442,3 +442,15 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **914 KB** (`935,712 B`, `<= 920 KB`), `release` (full): **1,078 KB** (`1,103,632 B`, `<= 1.16 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **107/107 full tests** (86 unit + 12 E2E integration + 9 stress/fuzz) & **86/86 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.8 — Spine 4.2 Physics Constraint Timelines & Lossless Keyframe Optimizer (`tendo optimize`)
+- **Spine 4.2 Physics Constraint Animation Timelines (`src/animation.rs`, `src/physics.rs`, `src/dsl.rs`, `src/spine_io.rs`, `src/spine_skel.rs`, `src/eval.rs`)**:
+  - Added unified `PhysicsProperty` (`Reset=0`, `Inertia=1`, `Strength=2`, `Damping=3`, `Mass=4`, `Wind=5`, `Gravity=6`, `Mix=7`) and `PhysicsTimeline` driving `PhysicsConstraintData` & runtime `PhysicsWorld` (`sync_from_constraints` + instantaneous `reset_chain` teleport-smear clearing on `Reset` pulse keyframes).
+  - Added `.tendo` DSL support (`key <phys>.wind|gravity|mix|strength|damping|inertia|mass|reset`, seamlessly resolving `.mix` across path & physics constraints), bidirectional Spine 4.2 JSON (`animations.<name>.physics.<constraint>`) and official binary `.skel` (`PHYSICS_RESET=0..PHYSICS_MIX=7`) using shared 1D scalar curve read/write helpers, plus `physicsTimelines` / `physicsTimelinesDelta` telemetry in `tendo inspect` & `tendo diff`.
+- **Industrial Lossless Keyframe Decimation Optimizer (`optimize_rig` + `tendo optimize`) (`src/animation.rs`, `src/main.rs`)**:
+  - Implemented `optimize_rig(&RigAsset, tolerance: f32) -> (RigAsset, OptimizeReport)` using non-generic exact recursive Ramer-Douglas-Peucker decimation within maximal `Curve::Linear` runs — strictly preserving endpoints, `Curve::Stepped` frames, `Curve::Bezier` handles & targets, and every inflection exceeding `tolerance` across all bone/slot/blendshape/FFD/IK/Path/Physics/drawOrder timelines.
+  - Wired CLI `tendo optimize <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--json]`; verified `>= 85%–90%` keyframe reduction on densely baked 60fps clips with `< 1e-3` max bone world-transform error across the entire timeline.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **930 KB** (`952,352 B`, `<= 935 KB`), `release` (full): **1,094 KB** (`1,120,272 B`, `<= 1.16 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **111/111 full tests** (89 unit + 13 E2E integration + 9 stress/fuzz) & **89/89 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use tendo::animation::{AnimationState, TrackEntry, mirror_rig_x};
+use tendo::animation::{AnimationState, TrackEntry, mirror_rig_x, optimize_rig};
 use tendo::atlas::unpack_atlas_file;
 use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
@@ -50,6 +50,7 @@ USAGE:
   tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
   tendo diff         <old.tendo|json|skel> <new.tendo|json|skel> [--json]
   tendo mirror       <in.tendo|json|skel> --out <out.json|skel> [--source <layers_or_psd>]
+  tendo optimize     <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--source <layers_or_psd>] [--json]
   tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]
   tendo psd-unpack   <in.psd> --out <dir>
   tendo psd-pack     <png_dir> --out <out.psd>
@@ -771,6 +772,24 @@ fn run_diff(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn write_rig_output(rig: &tendo::animation::RigAsset, out_path: &str) -> Result<usize, String> {
+    let out_p = Path::new(out_path);
+    if let Some(parent) = out_p.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir out: {e}"))?;
+    }
+    if out_path.ends_with(".skel") {
+        let bytes = export_spine_skel(rig);
+        std::fs::write(out_p, &bytes).map_err(|e| format!("write {out_path}: {e}"))?;
+        Ok(bytes.len())
+    } else {
+        let json = export_spine_json_value(rig).to_json_string(true);
+        std::fs::write(out_p, json.as_bytes()).map_err(|e| format!("write {out_path}: {e}"))?;
+        Ok(json.len())
+    }
+}
+
 fn run_mirror(args: &[String]) -> Result<(), String> {
     let input_path = args
         .first()
@@ -779,31 +798,38 @@ fn run_mirror(args: &[String]) -> Result<(), String> {
         .ok_or("missing --out <out.json|skel> argument for `tendo mirror`")?;
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
     let mirrored = mirror_rig_x(&rig);
-    let out_p = Path::new(out_path);
-    if let Some(parent) = out_p.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir mirror out: {e}"))?;
-    }
-    if out_path.ends_with(".skel") {
-        let bytes = export_spine_skel(&mirrored);
-        std::fs::write(out_p, &bytes).map_err(|e| format!("write {out_path}: {e}"))?;
-        println!(
-            "mirror -> {} ({} bones, {} anims, {:.1} KB .skel)",
-            out_path,
-            mirrored.skeleton.bones.len(),
-            mirrored.animations.len(),
-            bytes.len() as f64 / 1024.0
-        );
+    let sz = write_rig_output(&mirrored, out_path)?;
+    println!(
+        "mirror -> {} ({} bones, {} anims, {:.1} KB)",
+        out_path,
+        mirrored.skeleton.bones.len(),
+        mirrored.animations.len(),
+        sz as f64 / 1024.0
+    );
+    Ok(())
+}
+
+fn run_optimize(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo optimize <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--json]")?;
+    let out_path = flag_value(args, "--out")
+        .ok_or("missing --out <out.json|skel> argument for `tendo optimize`")?;
+    let tol: f32 = flag_value(args, "--tolerance")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.001);
+    let as_json = has_flag(args, "--json");
+    let (rig, _) = load_rig_for_inspection(input_path, args)?;
+    let (opt, report) = optimize_rig(&rig, tol);
+    let sz = write_rig_output(&opt, out_path)?;
+    if as_json {
+        println!("{}", report.to_json().to_json_string(true));
     } else {
-        let json = export_spine_json_value(&mirrored).to_json_string(true);
-        std::fs::write(out_p, json.as_bytes()).map_err(|e| format!("write {out_path}: {e}"))?;
         println!(
-            "mirror -> {} ({} bones, {} anims, {:.1} KB .json)",
+            "optimize -> {} ({}, {:.1} KB)",
             out_path,
-            mirrored.skeleton.bones.len(),
-            mirrored.animations.len(),
-            json.len() as f64 / 1024.0
+            report.format_human(),
+            sz as f64 / 1024.0
         );
     }
     Ok(())
@@ -1243,6 +1269,7 @@ fn main() -> ExitCode {
         "inspect" => run_inspect(&args[1..]),
         "diff" => run_diff(&args[1..]),
         "mirror" => run_mirror(&args[1..]),
+        "optimize" => run_optimize(&args[1..]),
         "atlas-unpack" => run_atlas_unpack(&args[1..]),
         #[cfg(feature = "psd")]
         "psd-unpack" => run_psd_unpack(&args[1..]),

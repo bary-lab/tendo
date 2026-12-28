@@ -1093,3 +1093,141 @@ anim glide duration=1.0 loop=false
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_physics_timelines_and_lossless_keyframe_optimizer_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, ApplyParams, Curve, MixBlend, RigAsset, ScalarKeyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::image::RgbaImage;
+    use tendo::json::parse_json;
+    use tendo::skeleton::{BoneData, SkeletonData, SkeletonPose};
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_v458_e2e");
+    let _ = fs::remove_dir_all(&dir);
+    let layers_dir = dir.join("layers");
+    fs::create_dir_all(&layers_dir).unwrap();
+
+    let mut cape_img = RgbaImage::new(24, 48);
+    cape_img.fill([200, 50, 70, 255]);
+    cape_img.save_png(layers_dir.join("cape.png")).unwrap();
+
+    // 1. DSL with physics chain + animated wind/gravity/mix/reset timelines
+    let dsl_base = format!(
+        "rig mage 128x128 fps=30 source={}
+bone root 0,20
+bone cape0 parent=root 0,0 len=24 rot=-90
+bone cape1 parent=cape0 24,0 len=24 rot=0
+slot cape bone=cape0 layer=cape bind=cape0,cape1
+physics cloak bones=cape0,cape1 solver=verlet inertia=0.8 stiffness=10 damping=0.18 gravity=180
+anim cast duration=1.0 loop=false
+  key root.rotate 0=0 1.0=5
+",
+        layers_dir.to_string_lossy().replace('\\', "/")
+    );
+    let dsl_phys = format!(
+        "{dsl_base}  key cloak.wind 0=0.0 0.4=16.0 1.0=0.0 curve=ease_out
+  key cloak.gravity 0=1.0 0.5=0.2 curve=linear
+  key cloak.mix 0=1.0 0.8=0.5 curve=stepped
+  key cloak.reset t=0.65
+"
+    );
+    let p_base = dir.join("mage_v1.tendo");
+    let p_phys = dir.join("mage_v2.tendo");
+    fs::write(&p_base, &dsl_base).unwrap();
+    fs::write(&p_phys, &dsl_phys).unwrap();
+
+    let dist = dir.join("dist");
+    let b = Command::new(bin)
+        .args(["build", p_phys.to_str().unwrap(), "--out", dist.to_str().unwrap(), "--formats", "spine,skel"])
+        .output()
+        .expect("build physics timelines");
+    assert!(b.status.success(), "build failed: {}", String::from_utf8_lossy(&b.stderr));
+
+    let j_path = dist.join("mage.json");
+    let s_path = dist.join("mage.skel");
+    for p in [&j_path, &s_path] {
+        let ins = Command::new(bin)
+            .args(["inspect", p.to_str().unwrap(), "--json"])
+            .output()
+            .expect("inspect");
+        assert!(ins.status.success());
+        let iv = parse_json(&String::from_utf8_lossy(&ins.stdout)).expect("parse inspect");
+        assert_eq!(iv.get("physicsTimelines").and_then(|v| v.as_i64()), Some(4));
+    }
+    let diff = Command::new(bin)
+        .args(["diff", p_base.to_str().unwrap(), s_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("diff");
+    assert!(diff.status.success());
+    let dv = parse_json(&String::from_utf8_lossy(&diff.stdout)).expect("parse diff");
+    assert_eq!(dv.get("physicsTimelinesDelta").and_then(|v| v.as_i64()), Some(4));
+
+    // 2. CLI `tendo optimize` on a dense 60fps baked rig -> shrinks >= 50% with < 1e-3 transform error!
+    let mut skel = SkeletonData::new("dense_cli");
+    let r = skel.add_bone(BoneData::new("root", None).with_length(20.0));
+    let arm = skel.add_bone(BoneData::new("arm", Some(r)).with_pos(20.0, 0.0).with_length(24.0));
+    skel.compute_bind_poses();
+    let mut clip = AnimationClip::new("swing", 1.0, false);
+    let mut r_frames = Vec::new();
+    for i in 0..=60 {
+        let t = i as f32 / 60.0;
+        let deg = if i <= 30 {
+            (i as f32 / 30.0) * 90.0
+        } else {
+            ((60 - i) as f32 / 30.0) * 90.0
+        };
+        r_frames.push(ScalarKeyframe::new(t, deg, Curve::Linear));
+    }
+    clip.add_rotate(arm, r_frames);
+    let dense_rig = RigAsset {
+        skeleton: skel,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![clip],
+    };
+    let dense_skel = dir.join("dense.skel");
+    let opt_skel = dir.join("opt.skel");
+    let raw_bytes = tendo::spine_skel::export_spine_skel(&dense_rig);
+    fs::write(&dense_skel, &raw_bytes).unwrap();
+
+    let opt_out = Command::new(bin)
+        .args([
+            "optimize",
+            dense_skel.to_str().unwrap(),
+            "--out",
+            opt_skel.to_str().unwrap(),
+            "--tolerance",
+            "0.001",
+            "--json",
+        ])
+        .output()
+        .expect("run optimize");
+    assert!(opt_out.status.success(), "optimize failed: {}", String::from_utf8_lossy(&opt_out.stderr));
+    let ov = parse_json(&String::from_utf8_lossy(&opt_out.stdout)).expect("parse optimize json");
+    let ratio = ov.get("reductionRatio").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    assert!(ratio >= 0.90, "expected >= 90% reduction on dense linear bake, got {ratio}");
+    let opt_bytes = fs::read(&opt_skel).unwrap();
+    assert!(opt_bytes.len() < raw_bytes.len(), "optimized .skel must be smaller");
+
+    let opt_rig = tendo::spine_skel::import_spine_skel(&opt_bytes, "opt_rt").unwrap();
+    let mut p0 = SkeletonPose::from_data(&dense_rig.skeleton);
+    let mut p1 = SkeletonPose::from_data(&opt_rig.skeleton);
+    for step in 0..=24 {
+        let t = step as f32 / 24.0;
+        p0.set_to_setup_pose(&dense_rig.skeleton);
+        p1.set_to_setup_pose(&opt_rig.skeleton);
+        let ap = ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None };
+        dense_rig.animations[0].apply(&dense_rig.skeleton, &mut p0, None, ap);
+        opt_rig.animations[0].apply(&opt_rig.skeleton, &mut p1, None, ap);
+        p0.update_world_transforms(&dense_rig.skeleton);
+        p1.update_world_transforms(&opt_rig.skeleton);
+        assert!(
+            p0.bones[arm].world_tip(24.0).distance(p1.bones[arm].world_tip(24.0)) < 1e-3,
+            "transform mismatch at t={t}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
