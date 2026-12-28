@@ -465,6 +465,35 @@ fn segments_intersect_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
         && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
 }
 
+/// Spine 4.2 VFX / Weapon / Camera socket point (`Attachment::Point`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointAttachment {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub rotation: f32,
+}
+
+impl PointAttachment {
+    pub fn new(name: impl Into<String>, x: f32, y: f32, rotation: f32) -> Self {
+        Self {
+            name: name.into(),
+            x,
+            y,
+            rotation,
+        }
+    }
+}
+
+/// World-space evaluated VFX / weapon socket point.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldPoint {
+    pub slot_name: String,
+    pub attachment_name: String,
+    pub position: Vec2,
+    pub rotation: f32,
+}
+
 #[derive(Debug, Clone)]
 pub enum Attachment {
     Region(RegionAttachment),
@@ -472,6 +501,7 @@ pub enum Attachment {
     Path(PathAttachment),
     Clipping(ClippingAttachment),
     BoundingBox(BoundingBoxAttachment),
+    Point(PointAttachment),
 }
 
 impl Attachment {
@@ -482,6 +512,7 @@ impl Attachment {
             Self::Path(p) => &p.name,
             Self::Clipping(c) => &c.name,
             Self::BoundingBox(b) => &b.name,
+            Self::Point(p) => &p.name,
         }
     }
 }
@@ -742,6 +773,40 @@ impl SkeletonData {
                 attachment_name: bb.name.clone(),
                 vertices: world_verts,
                 aabb,
+            });
+        }
+        out
+    }
+
+    /// Evaluate all currently active `Attachment::Point` VFX/weapon sockets in world space.
+    pub fn compute_world_points(&self, pose: &SkeletonPose) -> Vec<WorldPoint> {
+        let mut out = Vec::new();
+        for &si in &pose.draw_order {
+            let (Some(slot), Some(spose)) = (self.slots.get(si), pose.slots.get(si)) else {
+                continue;
+            };
+            let Some(att_name) = spose.attachment.as_deref() else {
+                continue;
+            };
+            let Some(Attachment::Point(pt)) =
+                self.get_attachment(pose.active_skin.as_deref(), &slot.name, att_name)
+            else {
+                continue;
+            };
+            let bone_m = pose
+                .bones
+                .get(slot.bone_index)
+                .map(|b| b.world)
+                .unwrap_or(Affine2D::IDENTITY);
+            let position = bone_m.transform_point(Vec2::new(pt.x, pt.y));
+            let (s, c) = (pt.rotation * DEG_TO_RAD).sin_cos();
+            let dir = bone_m.transform_vector(Vec2::new(c, s));
+            let rotation = dir.y.atan2(dir.x) * RAD_TO_DEG;
+            out.push(WorldPoint {
+                slot_name: slot.name.clone(),
+                attachment_name: pt.name.clone(),
+                position,
+                rotation,
             });
         }
         out
@@ -1122,5 +1187,39 @@ mod tests {
         assert!(!hbs[1].contains_point(Vec2::new(68.0, 0.0)));
         assert!(hbs[0].overlaps_hitbox(&hbs[1]));
         assert!(aabb_overlap(hbs[0].aabb, hbs[1].aabb));
+    }
+
+    #[test]
+    fn point_attachment_world_position_and_rotation_under_transform() {
+        let mut skel = SkeletonData::new("pt_test");
+        let root = skel.add_bone(BoneData::new("root", None).with_pos(10.0, 20.0));
+        let hand = skel.add_bone(
+            BoneData::new("hand", Some(root))
+                .with_pos(30.0, 0.0)
+                .with_rotation(90.0),
+        );
+        skel.add_slot(SlotData::new("muzzle", hand));
+        skel.default_skin.insert(
+            "muzzle",
+            Attachment::Point(PointAttachment::new("muzzle", 10.0, 0.0, 30.0)),
+        );
+        skel.compute_bind_poses();
+
+        let mut pose = SkeletonPose::from_data(&skel);
+        pose.update_world_transforms(&skel);
+        let pts = skel.compute_world_points(&pose);
+        assert_eq!(pts.len(), 1);
+        // root(10,20) + hand(30,0) = (40,20); local (10,0) rotated 90° -> (0,10) => world (40,30)!
+        assert!(pts[0].position.distance(Vec2::new(40.0, 30.0)) < 1e-3, "pos={:?}", pts[0].position);
+        // bone rot 90° + local point rot 30° = 120°
+        assert!((pts[0].rotation - 120.0).abs() < 1e-2, "rot={}", pts[0].rotation);
+
+        // Rotate hand by another +45° -> 135° total, point rot = 165°
+        pose.bones[hand].rotation = 135.0;
+        pose.update_world_transforms(&skel);
+        let pts2 = skel.compute_world_points(&pose);
+        let expected_p = Vec2::new(40.0, 20.0) + Vec2::from_angle(135.0 * DEG_TO_RAD) * 10.0;
+        assert!(pts2[0].position.distance(expected_p) < 1e-3);
+        assert!((pts2[0].rotation - 165.0).abs() < 1e-2, "rot2={}", pts2[0].rotation);
     }
 }

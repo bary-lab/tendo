@@ -14,7 +14,7 @@ use crate::json::{JsonValue, parse_json};
 use crate::math::{Aabb, Color, Vec2};
 use crate::skeleton::{
     Attachment, BlendMode, BoundingBoxAttachment, EventData, InheritMode, MeshAttachment,
-    SkeletonData, Skin,
+    PointAttachment, SkeletonData, Skin,
 };
 
 const SPINE_VERSION: &str = "4.2.36";
@@ -454,6 +454,19 @@ fn serialize_skin(skel: &SkeletonData, skin: &Skin) -> JsonValue {
                         ("vertexCount", JsonValue::int(bb.vertices.len() as i64)),
                         ("vertices", JsonValue::Array(verts)),
                     ])
+                }
+                Attachment::Point(pt) => {
+                    let mut fields = vec![("type", JsonValue::String("point".into()))];
+                    if pt.x.abs() > 1e-5 {
+                        fields.push(("x", JsonValue::num(pt.x)));
+                    }
+                    if pt.y.abs() > 1e-5 {
+                        fields.push(("y", JsonValue::num(pt.y)));
+                    }
+                    if pt.rotation.abs() > 1e-5 {
+                        fields.push(("rotation", JsonValue::num(pt.rotation)));
+                    }
+                    JsonValue::obj(fields)
                 }
             };
             att_entries.push((aname.clone(), att_json));
@@ -1455,6 +1468,21 @@ pub fn import_spine_json(json_str: &str, name: impl Into<String>) -> Result<RigA
                                 }),
                             );
                         }
+                        "point" => {
+                            let x = att.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let y = att.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let rotation =
+                                att.get("rotation").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            parsed_skin.insert(
+                                sname.clone(),
+                                Attachment::Point(PointAttachment {
+                                    name: aname.clone(),
+                                    x,
+                                    y,
+                                    rotation,
+                                }),
+                            );
+                        }
                         "path" => {
                             let verts_raw = att.get("vertices").and_then(|v| v.as_array());
                             let mut vertices = Vec::new();
@@ -2439,6 +2467,39 @@ mod tests {
                 assert!(bb.is_weighted());
             }
             other => panic!("expected weighted BoundingBox, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spine_4_2_point_attachment_json_roundtrip() {
+        use crate::skeleton::{BoneData, SlotData};
+        let mut skel = SkeletonData::new("pt_json");
+        let root = skel.add_bone(BoneData::new("root", None).with_length(20.0));
+        skel.add_slot(SlotData::new("vfx_socket", root));
+        skel.default_skin.insert(
+            "vfx_socket",
+            Attachment::Point(PointAttachment::new("vfx_socket", 18.5, -6.25, 42.0)),
+        );
+        skel.compute_bind_poses();
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: crate::constraints::ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let json_str = export_spine_json_value(&rig).to_json_string(true);
+        assert!(json_str.contains("\"point\""));
+        validate_spine_json(&json_str).expect("validate point json");
+
+        let rt = import_spine_json(&json_str, "pt_json_rt").expect("import point json");
+        match rt.skeleton.default_skin.get("vfx_socket", "vfx_socket") {
+            Some(Attachment::Point(pt)) => {
+                assert!((pt.x - 18.5).abs() < 1e-4);
+                assert!((pt.y - (-6.25)).abs() < 1e-4);
+                assert!((pt.rotation - 42.0).abs() < 1e-4);
+            }
+            other => panic!("expected PointAttachment, got {other:?}"),
         }
     }
 }

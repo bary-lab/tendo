@@ -382,3 +382,14 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **833 KB** (`852,528 B`, `<= 850 KB`), `release` (full): **997 KB** (`1,020,416 B`, `<= 1.09 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **87/87 full tests** (71 unit + 7 E2E integration + 9 stress/fuzz) & **71/71 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.3 — Spine 4.2 VFX/Weapon Socket Points (`Attachment::Point`) & Zero-Render `tendo inspect`
+- **Spine 4.2 VFX / Weapon Socket Points (`Attachment::Point`) (`src/skeleton.rs`, `src/dsl.rs`, `src/spine_io.rs`, `src/spine_skel.rs`, `src/export.rs`, `src/renderer.rs`)**:
+  - Added `PointAttachment { name, x, y, rotation }`, `WorldPoint`, and `SkeletonData::compute_world_points(pose)` evaluating exact world-space socket position and transformed heading rotation (handling bone rotation, non-uniform scale & reflection).
+  - Added bidirectional Spine 4.2 JSON (`"type": "point"`) & compact binary `.skel` (`ATT_POINT = 5`, matching official Spine 4.2 `AttachmentType.point` ordinal alongside `ATT_PATH = 4`), `.tendo` DSL `point <slot> at=(x,y) [rot=deg] [bone=<bone>]`, and a **Points** crosshair + heading vector overlay toggle (`ov-points`) in the zero-CDN HTML5 inspector.
+- **Instant Zero-Render Rig Diagnostics (`tendo inspect`) (`src/eval.rs`, `src/main.rs`)**:
+  - Added `RigInspection`, `AtlasTelemetry`, `inspect_rig(&RigAsset)`, `inspect_rig_with_atlas`, and CLI `tendo inspect <file.tendo|json|skel> [--atlas <file.atlas>] [--source <dir|psd|svg>] [--json]` reporting bone count & max hierarchy depth, slots, meshes/verts/tris, constraints (IK/FABRIK/Transform/Path/Physics/SecondaryPhys), skins, animations & durations, hitboxes, socket points, events, param grids, warp deformers, and atlas utilization in milliseconds without rendering.
+- **Verified Footprint & Tests**:
+  - `release-lite`: **849 KB** (`869,136 B`, `<= 865 KB`), `release` (full): **1,013 KB** (`1,037,040 B`, `<= 1.10 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **93/93 full tests** (76 unit + 8 E2E integration + 9 stress/fuzz) & **76/76 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

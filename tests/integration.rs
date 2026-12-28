@@ -541,3 +541,87 @@ fn slot_attachment_switch_bounding_box_and_html5_hitbox_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn point_attachment_and_cli_inspect_json_across_tendo_json_and_skel() {
+    use std::process::Command;
+
+    let dir = temp_test_dir("inspect_pt_e2e");
+    let dsl_text = r#"
+        rig turret size=128x128 fps=60
+        bone root at 0,0 len=10
+        bone barrel parent=root at 12,8 len=24
+        hitbox hull_hb bone=root pts=[(-10,-10),(10,-10),(10,10),(-10,10)]
+        point muzzle bone=barrel at=(24,0) rot=30
+        anim fire duration=0.8 loop=false
+          key barrel.rotate 0.0=0 0.4=90 0.8=90
+    "#;
+    let dsl_path = dir.join("turret.tendo");
+    fs::write(&dsl_path, dsl_text).unwrap();
+
+    let spec = parse_dsl(dsl_text).expect("parse turret");
+    let (rig, atlas) = compile_dsl(&spec, &[]).expect("compile turret");
+
+    // Verify rotated PointAttachment world coordinates & HTML5 Points overlay
+    let mut pose = tendo::skeleton::SkeletonPose::from_data(&rig.skeleton);
+    rig.animations[0].apply(
+        &rig.skeleton,
+        &mut pose,
+        None,
+        tendo::animation::ApplyParams {
+            time: 0.4,
+            alpha: 1.0,
+            blend: tendo::animation::MixBlend::Replace,
+            bone_mask: None,
+        },
+    );
+    pose.update_world_transforms(&rig.skeleton);
+    let pts = rig.skeleton.compute_world_points(&pose);
+    assert_eq!(pts.len(), 1);
+    assert!(pts[0].position.distance(tendo::math::Vec2::new(12.0, 32.0)) < 1e-3);
+    assert!((pts[0].rotation - 120.0).abs() < 1e-2);
+
+    let cfg = RenderConfig { width: 64, height: 64, ssaa: 1, ..Default::default() };
+    let (frames, panel) =
+        tendo::export::build_html_inspector_bundle(&rig, &atlas, 0, &cfg, 12.0, 1).expect("html");
+    assert!(panel.overlays.iter().all(|ov| ov.points.len() == 1));
+    let html = tendo::export::generate_html_preview_with_params(&frames, 4, 12.0, "Turret", Some(&panel))
+        .expect("gen html");
+    assert!(html.contains("ov-points"));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+
+    // Export Spine 4.2 JSON and binary .skel
+    export_spine_bundle(&rig, &atlas, &dir, "turret").expect("export spine json");
+    tendo::spine_skel::export_spine_skel_bundle(&rig, &atlas, &dir, "turret").expect("export skel");
+
+    // Execute real CLI `tendo inspect <file> --json` on .tendo, .json, and .skel!
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    for file in [
+        dsl_path,
+        dir.join("turret.json"),
+        dir.join("turret.skel"),
+    ] {
+        let out = Command::new(bin)
+            .args(["inspect", file.to_str().unwrap(), "--json"])
+            .output()
+            .expect("run tendo inspect");
+        assert!(
+            out.status.success(),
+            "tendo inspect failed on {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let v = parse_json(&stdout).expect("valid inspect json");
+        assert_eq!(v.get("bones").and_then(|x| x.as_i64()), Some(2));
+        assert_eq!(v.get("maxBoneDepth").and_then(|x| x.as_i64()), Some(2));
+        assert_eq!(v.get("hitboxes").and_then(|x| x.as_i64()), Some(1));
+        assert_eq!(v.get("points").and_then(|x| x.as_i64()), Some(1));
+        assert_eq!(
+            v.get("animations").and_then(|x| x.as_array()).map(|a| a.len()),
+            Some(1)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

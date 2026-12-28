@@ -8,6 +8,8 @@
 //! 5. Texture UV out-of-bounds & insufficient atlas anti-bleed padding
 //! 6. Secondary physics instability / under-damped oscillation
 
+use std::collections::HashSet;
+
 use crate::animation::{
     AnimationState, Curve, RigAsset, ScalarKeyframe, TrackEntry, Vec2Keyframe, sample_scalar,
     sample_vec2,
@@ -584,6 +586,294 @@ pub fn evaluate_and_autofix(
     final_report
 }
 
+// ============================================================================
+// Instant Zero-Render Structural Rig Telemetry (`inspect_rig` / `tendo inspect`)
+// ============================================================================
+
+/// Optional texture atlas utilization telemetry attached to `RigInspection`.
+#[derive(Debug, Clone)]
+pub struct AtlasTelemetry {
+    pub width: u32,
+    pub height: u32,
+    pub region_count: usize,
+    pub fill_ratio: f32,
+}
+
+/// Complete zero-render structural inspection telemetry for a `RigAsset`.
+#[derive(Debug, Clone)]
+pub struct RigInspection {
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+    pub fps: f32,
+    pub bone_count: usize,
+    pub max_bone_depth: usize,
+    pub slot_count: usize,
+    pub mesh_count: usize,
+    pub region_count: usize,
+    pub total_vertices: usize,
+    pub total_triangles: usize,
+    pub clipping_count: usize,
+    pub hitbox_count: usize,
+    pub point_count: usize,
+    pub ik_count: usize,
+    pub fabrik_count: usize,
+    pub transform_count: usize,
+    pub path_count: usize,
+    pub native_physics_count: usize,
+    pub secondary_physics_count: usize,
+    pub skin_names: Vec<String>,
+    pub animations: Vec<(String, f32, bool)>,
+    pub event_count: usize,
+    pub param_grid_count: usize,
+    pub warp_deformer_count: usize,
+    pub atlas: Option<AtlasTelemetry>,
+}
+
+impl RigInspection {
+    pub fn to_json(&self) -> JsonValue {
+        let anims: Vec<JsonValue> = self
+            .animations
+            .iter()
+            .map(|(n, dur, looped)| {
+                JsonValue::obj(vec![
+                    ("name", JsonValue::String(n.clone())),
+                    ("duration", JsonValue::num(*dur)),
+                    ("looped", JsonValue::Bool(*looped)),
+                ])
+            })
+            .collect();
+        let skins: Vec<JsonValue> = self
+            .skin_names
+            .iter()
+            .map(|s| JsonValue::String(s.clone()))
+            .collect();
+        let atlas_val = match &self.atlas {
+            Some(a) => JsonValue::obj(vec![
+                ("width", JsonValue::int(a.width as i64)),
+                ("height", JsonValue::int(a.height as i64)),
+                ("regions", JsonValue::int(a.region_count as i64)),
+                ("fillRatio", JsonValue::num(a.fill_ratio)),
+            ]),
+            None => JsonValue::Null,
+        };
+        JsonValue::obj(vec![
+            ("name", JsonValue::String(self.name.clone())),
+            ("width", JsonValue::num(self.width)),
+            ("height", JsonValue::num(self.height)),
+            ("fps", JsonValue::num(self.fps)),
+            ("bones", JsonValue::int(self.bone_count as i64)),
+            ("maxBoneDepth", JsonValue::int(self.max_bone_depth as i64)),
+            ("slots", JsonValue::int(self.slot_count as i64)),
+            ("meshes", JsonValue::int(self.mesh_count as i64)),
+            ("regions", JsonValue::int(self.region_count as i64)),
+            ("vertices", JsonValue::int(self.total_vertices as i64)),
+            ("triangles", JsonValue::int(self.total_triangles as i64)),
+            ("clippings", JsonValue::int(self.clipping_count as i64)),
+            ("hitboxes", JsonValue::int(self.hitbox_count as i64)),
+            ("points", JsonValue::int(self.point_count as i64)),
+            (
+                "constraints",
+                JsonValue::obj(vec![
+                    ("ik", JsonValue::int(self.ik_count as i64)),
+                    ("fabrik", JsonValue::int(self.fabrik_count as i64)),
+                    ("transform", JsonValue::int(self.transform_count as i64)),
+                    ("path", JsonValue::int(self.path_count as i64)),
+                    ("physics", JsonValue::int(self.native_physics_count as i64)),
+                    (
+                        "secondaryPhysics",
+                        JsonValue::int(self.secondary_physics_count as i64),
+                    ),
+                ]),
+            ),
+            ("skins", JsonValue::Array(skins)),
+            ("animations", JsonValue::Array(anims)),
+            ("events", JsonValue::int(self.event_count as i64)),
+            ("paramGrids", JsonValue::int(self.param_grid_count as i64)),
+            ("warpDeformers", JsonValue::int(self.warp_deformer_count as i64)),
+            ("atlas", atlas_val),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(512);
+        let _ = writeln!(
+            s,
+            "tendo inspect: {} ({:.0}x{:.0} @ {:.0}fps)",
+            self.name, self.width, self.height, self.fps
+        );
+        let _ = writeln!(
+            s,
+            "  skeleton:   {} bones (max depth {}), {} slots",
+            self.bone_count, self.max_bone_depth, self.slot_count
+        );
+        let _ = writeln!(
+            s,
+            "  geometry:   {} meshes ({} verts, {} tris), {} regions, {} clippings",
+            self.mesh_count,
+            self.total_vertices,
+            self.total_triangles,
+            self.region_count,
+            self.clipping_count
+        );
+        let _ = writeln!(
+            s,
+            "  gameplay:   {} hitboxes, {} socket points, {} events",
+            self.hitbox_count, self.point_count, self.event_count
+        );
+        let _ = writeln!(
+            s,
+            "  kinematics: IK={}, FABRIK={}, Transform={}, Path={}, Physics={}, SecondaryPhys={}",
+            self.ik_count,
+            self.fabrik_count,
+            self.transform_count,
+            self.path_count,
+            self.native_physics_count,
+            self.secondary_physics_count
+        );
+        let _ = writeln!(
+            s,
+            "  live2d:     {} param grids, {} warp deformers",
+            self.param_grid_count, self.warp_deformer_count
+        );
+        let _ = writeln!(s, "  skins:      [{}]", self.skin_names.join(", "));
+        if self.animations.is_empty() {
+            let _ = writeln!(s, "  animations: (none)");
+        } else {
+            let anim_desc: Vec<String> = self
+                .animations
+                .iter()
+                .map(|(n, d, l)| format!("{n} ({d:.2}s{})", if *l { " loop" } else { "" }))
+                .collect();
+            let _ = writeln!(s, "  animations: {}", anim_desc.join(", "));
+        }
+        if let Some(a) = &self.atlas {
+            let _ = writeln!(
+                s,
+                "  atlas:      {}x{} ({} regions, {:.1}% fill)",
+                a.width,
+                a.height,
+                a.region_count,
+                a.fill_ratio * 100.0
+            );
+        }
+        s
+    }
+}
+
+/// Instant zero-render structural inspection of a `RigAsset`.
+pub fn inspect_rig(rig: &RigAsset) -> RigInspection {
+    inspect_rig_with_atlas(rig, None)
+}
+
+/// Instant zero-render structural inspection of a `RigAsset` with optional `TextureAtlas` metrics.
+pub fn inspect_rig_with_atlas(rig: &RigAsset, atlas: Option<&TextureAtlas>) -> RigInspection {
+    let skel = &rig.skeleton;
+    let n_bones = skel.bones.len();
+    let mut depths = vec![0usize; n_bones];
+    let mut max_bone_depth = 0usize;
+    for i in 0..n_bones {
+        let mut d = 1usize;
+        let mut cur = skel.bones[i].parent;
+        let mut guard = 0usize;
+        while let Some(pi) = cur {
+            if pi < i {
+                d = depths[pi] + 1;
+                break;
+            }
+            if pi >= n_bones || guard > n_bones {
+                break;
+            }
+            d += 1;
+            guard += 1;
+            cur = skel.bones[pi].parent;
+        }
+        depths[i] = d;
+        max_bone_depth = max_bone_depth.max(d);
+    }
+
+    let mut mesh_count = 0usize;
+    let mut region_count = 0usize;
+    let mut total_vertices = 0usize;
+    let mut total_triangles = 0usize;
+    let mut clipping_count = 0usize;
+    let mut hitbox_count = 0usize;
+    let mut point_count = 0usize;
+
+    let all_skins = std::iter::once(&skel.default_skin).chain(skel.skins.iter());
+    for skin in all_skins {
+        for att in skin.attachments.values() {
+            match att {
+                Attachment::Mesh(m) => {
+                    mesh_count += 1;
+                    total_vertices += m.vertices.len();
+                    total_triangles += m.triangles.len();
+                }
+                Attachment::Region(_) => region_count += 1,
+                Attachment::Clipping(_) => clipping_count += 1,
+                Attachment::BoundingBox(_) => hitbox_count += 1,
+                Attachment::Point(_) => point_count += 1,
+                Attachment::Path(_) => {}
+            }
+        }
+    }
+
+    let mut skin_names = vec![skel.default_skin.name.clone()];
+    for s in &skel.skins {
+        skin_names.push(s.name.clone());
+    }
+
+    let mut unique_events: HashSet<&str> = skel.events.iter().map(|e| e.name.as_str()).collect();
+    for clip in &rig.animations {
+        for ev in &clip.events {
+            unique_events.insert(ev.name.as_str());
+        }
+    }
+
+    let animations = rig
+        .animations
+        .iter()
+        .map(|a| (a.name.clone(), a.duration, a.looped))
+        .collect();
+
+    let atlas_tel = atlas.map(|a| AtlasTelemetry {
+        width: a.image.width,
+        height: a.image.height,
+        region_count: a.regions.len(),
+        fill_ratio: a.fill_ratio(),
+    });
+
+    RigInspection {
+        name: skel.name.clone(),
+        width: skel.width,
+        height: skel.height,
+        fps: skel.fps,
+        bone_count: n_bones,
+        max_bone_depth,
+        slot_count: skel.slots.len(),
+        mesh_count,
+        region_count,
+        total_vertices,
+        total_triangles,
+        clipping_count,
+        hitbox_count,
+        point_count,
+        ik_count: rig.constraints.ik.len(),
+        fabrik_count: rig.constraints.fabrik.len(),
+        transform_count: rig.constraints.transform.len(),
+        path_count: rig.constraints.path.len(),
+        native_physics_count: rig.constraints.physics.len(),
+        secondary_physics_count: rig.physics_chains.len(),
+        skin_names,
+        animations,
+        event_count: unique_events.len(),
+        param_grid_count: skel.param_rig.grids.len(),
+        warp_deformer_count: skel.warp_deformers.len(),
+        atlas: atlas_tel,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +972,64 @@ mod tests {
             "autofix should heal all issues: {after:?}"
         );
         assert!(after.fixes_applied.len() >= 4);
+    }
+
+    #[test]
+    fn inspect_rig_reports_complete_zero_render_telemetry() {
+        use crate::deformer::WarpDeformer;
+        use crate::skeleton::{BoundingBoxAttachment, PointAttachment, Skin};
+
+        let mut skel = SkeletonData::new("hero_inspect");
+        let root = skel.add_bone(BoneData::new("root", None));
+        let torso = skel.add_bone(BoneData::new("torso", Some(root)));
+        let arm = skel.add_bone(BoneData::new("arm", Some(torso)));
+        let hand = skel.add_bone(BoneData::new("hand", Some(arm)));
+        skel.add_slot(SlotData::new("hurtbox", torso));
+        skel.add_slot(SlotData::new("muzzle", hand));
+        skel.default_skin.insert(
+            "hurtbox",
+            Attachment::BoundingBox(BoundingBoxAttachment {
+                name: "hurtbox".into(),
+                vertices: vec![Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(5.0, 10.0)],
+                weights: Vec::new(),
+            }),
+        );
+        skel.default_skin.insert(
+            "muzzle",
+            Attachment::Point(PointAttachment::new("muzzle", 8.0, 0.0, 0.0)),
+        );
+        skel.add_skin(Skin::new("alt_gold"));
+        skel.add_warp_deformer(WarpDeformer::new(
+            "cape_cage",
+            3,
+            3,
+            Vec2::new(-20.0, -20.0),
+            Vec2::new(20.0, 20.0),
+            vec!["hurtbox".into()],
+        ));
+        skel.compute_bind_poses();
+
+        let mut clip = AnimationClip::new("idle", 1.2, true);
+        clip.add_event(crate::animation::EventKeyframe::new(0.6, "step"));
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: crate::constraints::ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+        let info = inspect_rig(&rig);
+        assert_eq!(info.bone_count, 4);
+        assert_eq!(info.max_bone_depth, 4);
+        assert_eq!(info.hitbox_count, 1);
+        assert_eq!(info.point_count, 1);
+        assert_eq!(info.event_count, 1);
+        assert_eq!(info.warp_deformer_count, 1);
+        assert_eq!(info.skin_names, vec!["default", "alt_gold"]);
+        let j = info.to_json();
+        assert_eq!(j.get("maxBoneDepth").and_then(|v| v.as_i64()), Some(4));
+        assert_eq!(j.get("points").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(j.get("hitboxes").and_then(|v| v.as_i64()), Some(1));
+        assert!(info.format_human().contains("hero_inspect"));
     }
 }

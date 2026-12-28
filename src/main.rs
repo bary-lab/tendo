@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use tendo::animation::{AnimationState, TrackEntry};
 use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
-use tendo::eval::{evaluate_and_autofix, evaluate_rig};
+use tendo::eval::{evaluate_and_autofix, evaluate_rig, inspect_rig_with_atlas};
 #[cfg(feature = "apng")]
 use tendo::export::export_apng_file;
 #[cfg(feature = "gif")]
@@ -45,6 +45,7 @@ USAGE:
   tendo render-spine <skel.json|skel.skel> --atlas <file.atlas> --out <dir> [--anim <name>] [--fps 60]
                      [--formats contact,wireframe,sheet,html,apng,gif,mp4] [--autofix]
   tendo eval         <rig.tendo> [--source <layers_or_psd>] [--autofix] [--json]
+  tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
   tendo psd-unpack   <in.psd> --out <dir>
   tendo psd-pack     <png_dir> --out <out.psd>
   tendo showcase     <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
@@ -560,6 +561,69 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn run_inspect(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo inspect <file.tendo|json|skel> [--atlas <file.atlas>] [--source <dir|psd|svg>] [--json]")?;
+    let as_json = has_flag(args, "--json");
+    let p = Path::new(input_path);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("rig");
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (rig, atlas_opt) = match ext.as_str() {
+        "skel" => {
+            let bytes = std::fs::read(p).map_err(|e| format!("read {input_path}: {e}"))?;
+            let rig = import_spine_skel(&bytes, stem)?;
+            let atlas = resolve_inspect_atlas(args, p);
+            (rig, atlas)
+        }
+        "json" => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("read {input_path}: {e}"))?;
+            let rig = tendo::spine_io::import_spine_json(&text, stem)?;
+            let atlas = resolve_inspect_atlas(args, p);
+            (rig, atlas)
+        }
+        _ => {
+            let dsl_text =
+                std::fs::read_to_string(p).map_err(|e| format!("read {input_path}: {e}"))?;
+            let spec = parse_dsl(&dsl_text)?;
+            let src_opt = flag_value(args, "--source").or(spec.source.as_deref());
+            let (layers, has_layers) = if let Some(s) = src_opt
+                && Path::new(s).exists()
+            {
+                (load_layers_from_source(Path::new(s))?, true)
+            } else {
+                (Vec::new(), false)
+            };
+            let (rig, atlas) = compile_dsl(&spec, &layers)?;
+            (rig, has_layers.then_some(atlas))
+        }
+    };
+
+    let info = inspect_rig_with_atlas(&rig, atlas_opt.as_ref());
+    if as_json {
+        println!("{}", info.to_json().to_json_string(true));
+    } else {
+        print!("{}", info.format_human());
+    }
+    Ok(())
+}
+
+fn resolve_inspect_atlas(args: &[String], rig_path: &Path) -> Option<tendo::atlas::TextureAtlas> {
+    if let Some(ap) = flag_value(args, "--atlas") {
+        return tendo::atlas::TextureAtlas::load_spine_atlas(ap).ok();
+    }
+    let sibling = rig_path.with_extension("atlas");
+    if sibling.exists() {
+        return tendo::atlas::TextureAtlas::load_spine_atlas(&sibling).ok();
+    }
+    None
+}
+
 #[cfg(feature = "vector-synth")]
 fn export_one_showcase(
     asset: &tendo::showcase::ShowcaseAsset,
@@ -963,6 +1027,7 @@ fn main() -> ExitCode {
         "lipsync" => run_lipsync(&args[1..]),
         "render-spine" => run_render_spine(&args[1..]),
         "eval" => run_eval(&args[1..]),
+        "inspect" => run_inspect(&args[1..]),
         #[cfg(feature = "psd")]
         "psd-unpack" => run_psd_unpack(&args[1..]),
         #[cfg(feature = "psd")]

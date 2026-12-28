@@ -29,8 +29,8 @@ use crate::math::{Aabb, Color, Vec2};
 use crate::physics::PhysicsConstraintData;
 use crate::skeleton::{
     Attachment, BlendMode, BoneData, BoneWeight, BoundingBoxAttachment, ClippingAttachment,
-    EventData, InheritMode, MeshAttachment, PathAttachment, RegionAttachment, SkeletonData, Skin,
-    SkinningMode, SlotData,
+    EventData, InheritMode, MeshAttachment, PathAttachment, PointAttachment, RegionAttachment,
+    SkeletonData, Skin, SkinningMode, SlotData,
 };
 
 const SPINE_VERSION: &str = "4.2.36";
@@ -40,6 +40,7 @@ const ATT_REGION: u8 = 0;
 const ATT_BOUNDING_BOX: u8 = 1;
 const ATT_MESH: u8 = 2;
 const ATT_PATH: u8 = 4;
+const ATT_POINT: u8 = 5;
 const ATT_CLIPPING: u8 = 6;
 
 // Timeline type tags
@@ -772,6 +773,12 @@ fn write_attachment(w: &mut SkelWriter, key_name: &str, att: &Attachment) {
                     w.write_f32(v.y);
                 }
             }
+        }
+        Attachment::Point(pt) => {
+            w.write_u8(ATT_POINT);
+            w.write_f32(pt.rotation);
+            w.write_f32(pt.x);
+            w.write_f32(pt.y);
         }
     }
 }
@@ -1589,6 +1596,17 @@ fn read_attachment(
                 name: key_name.to_string(),
                 vertices,
                 weights,
+            }))
+        }
+        ATT_POINT => {
+            let rotation = r.read_f32()?;
+            let x = r.read_f32()?;
+            let y = r.read_f32()?;
+            Ok(Attachment::Point(PointAttachment {
+                name: key_name.to_string(),
+                x,
+                y,
+                rotation,
             }))
         }
         ATT_CLIPPING => {
@@ -2479,6 +2497,35 @@ mod tests {
                 assert!(bb.is_weighted());
             }
             other => panic!("expected weighted BoundingBox, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_spine_skel_point_attachment_roundtrip() {
+        let mut skel = SkeletonData::new("pt_skel");
+        let root = skel.add_bone(BoneData::new("root", None).with_length(20.0));
+        skel.add_slot(SlotData::new("muzzle_pt", root));
+        skel.default_skin.insert(
+            "muzzle_pt",
+            Attachment::Point(PointAttachment::new("muzzle_pt", -12.5, 34.25, -75.0)),
+        );
+        skel.compute_bind_poses();
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let bytes = export_spine_skel(&rig);
+        let rt = import_spine_skel(&bytes, "pt_skel_rt").expect("import point skel");
+        match rt.skeleton.default_skin.get("muzzle_pt", "muzzle_pt") {
+            Some(Attachment::Point(pt)) => {
+                assert!((pt.x - (-12.5)).abs() < 1e-5);
+                assert!((pt.y - 34.25).abs() < 1e-5);
+                assert!((pt.rotation - (-75.0)).abs() < 1e-5);
+            }
+            other => panic!("expected PointAttachment, got {other:?}"),
         }
     }
 }

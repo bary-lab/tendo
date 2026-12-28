@@ -25,7 +25,7 @@ use crate::physics::{CollisionCapsule, PhysicsChainData, PhysicsSolver};
 use crate::psd::load_psd;
 use crate::skeleton::{
     Attachment, BlendMode, BoneData, BoneWeight, BoundingBoxAttachment, ClippingAttachment,
-    InheritMode, MeshAttachment, SkeletonData, SkinningMode, SlotData,
+    InheritMode, MeshAttachment, PointAttachment, SkeletonData, SkinningMode, SlotData,
 };
 use crate::skinning::{
     AutoBindConfig, auto_bind_weights, bind_clipping_to_bone, bind_rigid_to_bone,
@@ -48,6 +48,7 @@ pub struct DslRigSpec {
     pub blendshapes: Vec<DslBlendShape>,
     pub clippings: Vec<DslClipping>,
     pub hitboxes: Vec<DslHitbox>,
+    pub points: Vec<DslPoint>,
     pub capsules: Vec<DslCapsule>,
     pub physics: Vec<DslPhysics>,
     pub warp_deformers: Vec<DslWarpDeformer>,
@@ -195,6 +196,16 @@ pub struct DslHitbox {
 }
 
 #[derive(Debug, Clone)]
+pub struct DslPoint {
+    pub slot: String,
+    pub name: String,
+    pub bone: Option<String>,
+    pub x: f32,
+    pub y: f32,
+    pub rotation: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct DslAttachKey {
     pub slot: String,
     pub time: f32,
@@ -261,6 +272,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
         blendshapes: Vec::new(),
         clippings: Vec::new(),
         hitboxes: Vec::new(),
+        points: Vec::new(),
         capsules: Vec::new(),
         physics: Vec::new(),
         warp_deformers: Vec::new(),
@@ -791,6 +803,37 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     bone,
                     bind_bones,
                     vertices: pts,
+                });
+            }
+            "point" => {
+                if tokens.len() < 3 {
+                    return Err(format!(
+                        "line {line_no}: expected `point <slot> at=(x,y) [rot=deg] [bone=<bone>]`"
+                    ));
+                }
+                let slot = tokens[1].to_string();
+                let kv = parse_kv(&tokens[2..]);
+                let name = kv.get("name").copied().unwrap_or(&slot).to_string();
+                let bone = kv.get("bone").map(|s| (*s).to_string());
+                let (x, y) = if let Some(at_s) = kv.get("at") {
+                    let clean = at_s.trim_matches(|c| c == '(' || c == ')');
+                    parse_pair(clean, line_no)?
+                } else {
+                    (0.0, 0.0)
+                };
+                let rotation = kv
+                    .get("rot")
+                    .or_else(|| kv.get("rotation"))
+                    .map(|s| parse_f32(s, line_no))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                spec.points.push(DslPoint {
+                    slot,
+                    name,
+                    bone,
+                    x,
+                    y,
+                    rotation,
                 });
             }
             "anim" => {
@@ -1539,6 +1582,31 @@ pub fn compile_dsl(
         );
     }
 
+    // 4e. Compile Spine 4.2 VFX / weapon socket points (`point <slot> at=(x,y) [rot=deg] [bone=<bone>]`)
+    for dp in &spec.points {
+        let bone_idx = if let Some(bname) = &dp.bone {
+            skel.find_bone(bname)
+                .ok_or_else(|| format!("point '{}' references unknown bone '{bname}'", dp.slot))?
+        } else if let Some(si) = skel.find_slot(&dp.slot) {
+            skel.slots[si].bone_index
+        } else {
+            0
+        };
+        if let Some(si) = skel.find_slot(&dp.slot) {
+            if skel.slots[si].attachment.is_none() {
+                skel.slots[si].attachment = Some(dp.name.clone());
+            }
+        } else {
+            let mut slot = SlotData::new(&dp.slot, bone_idx);
+            slot.attachment = Some(dp.name.clone());
+            skel.add_slot(slot);
+        }
+        skel.default_skin.insert(
+            &dp.slot,
+            Attachment::Point(PointAttachment::new(&dp.name, dp.x, dp.y, dp.rotation)),
+        );
+    }
+
     // 5. Secondary physics chains
     let mut physics_chains = Vec::new();
     for (idx, pc) in spec.physics.iter().enumerate() {
@@ -2199,5 +2267,41 @@ param_grid ParamAngleX(-30..30) {
         assert_eq!(hbs.len(), 1);
         assert!(hbs[0].contains_point(Vec2::new(15.0, 0.0)));
         assert!(!hbs[0].contains_point(Vec2::new(-8.0, 0.0)));
+    }
+
+    #[test]
+    fn dsl_point_attachment_tracks_rotated_bone_in_world_space() {
+        use crate::animation::{ApplyParams, MixBlend};
+        use crate::skeleton::SkeletonPose;
+
+        let dsl = r#"
+            rig gunner size=128x128 fps=60
+            bone root at 0,0 len=10
+            bone arm parent=root at 10,5 len=20
+            point muzzle bone=arm at=(20,0) rot=15
+            anim aim duration=1.0 loop=false
+              key arm.rotate 0.0=0 0.5=90 1.0=90
+        "#;
+        let spec = parse_dsl(dsl).expect("parse point DSL");
+        let (rig, _atlas) = compile_dsl(&spec, &[]).expect("compile point DSL");
+
+        let mut pose = SkeletonPose::from_data(&rig.skeleton);
+        rig.animations[0].apply(
+            &rig.skeleton,
+            &mut pose,
+            None,
+            ApplyParams {
+                time: 0.5,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            },
+        );
+        pose.update_world_transforms(&rig.skeleton);
+        let pts = rig.skeleton.compute_world_points(&pose);
+        assert_eq!(pts.len(), 1);
+        // arm at (10,5) rotated 90° -> local (20,0) becomes world (10, 25), rot = 90 + 15 = 105°
+        assert!(pts[0].position.distance(Vec2::new(10.0, 25.0)) < 1e-3);
+        assert!((pts[0].rotation - 105.0).abs() < 1e-2);
     }
 }
