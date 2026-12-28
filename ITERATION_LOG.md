@@ -594,3 +594,16 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **930 KB** (`951,936 B`, `<= 945 KB`), `release` (full): **1,094 KB** (`1,119,760 B`, `<= 1.12 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **151/151 full tests** (117 unit + 25 E2E integration + 9 stress/fuzz) & **117/117 lite tests** (109 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.20 — Lossless Rig Pruner (`tendo prune`) & 6-Action Procedural Game Library (`run` / `jump` / `attack` + Auto `"hit"` Event)
+- **Lossless Dead-Bone, Empty-Slot & Unused-Event Sweeper (`prune_rig_assets` + `tendo prune`) (`src/animation.rs`, `src/main.rs`)**:
+  - Closes the detect→heal loop with `audit_motion_qa` / `tendo validate --strict`: safely removes unreferenced empty slots (protecting skins, attachment timelines, clipping `end_slot`s, path targets, and warp targets), sweeps unreferenced dead leaf bones (preserving root and full ancestor chains of all slots, weights, constraints, physics colliders, param grids, and timelines), and removes unused `EventData` definitions — remapping every bone, slot, weight, constraint, and `drawOrder` index with **< 1e-5** world-pose parity across all animated frames!
+  - Wired CLI `tendo prune <in.tendo|json|skel> [--keep-dead-bones] [--keep-empty-slots] [--keep-unused-events] [--spine-version 3.8|4.2] --out <out.json|skel> [--json]`.
+- **Expanded 6-Action Procedural Game Animation Library (`idle` / `walk` / `run` / `jump` / `attack` / `sway`) (`src/animation.rs`, `src/main.rs`)**:
+  - **`run`**: seamless-loop sprint with forward torso lean, wide `±42°` 180° antiphase stride, deep knee tuck, counter-swinging arms, and stronger `2ω` airborne bounce (0 `motionQa` loop pops / spikes);
+  - **`jump`**: 3-phase Disney squash-and-stretch (`anticipation crouch` → `airborne stretch apex` → `landing cushion & recovery`);
+  - **`attack`**: 3-phase strike (`windup` → `explosive slash` → `follow-through recovery`) that automatically registers `EventData("hit")` and emits a peak-impact `"hit"` event keyframe consumable directly by `tendo events` and Spine 4.2 JSON/`.skel`!
+- **Verified Footprint & Tests (121+ Lite & 157 Full Tests!)**:
+  - `release-lite`: **946 KB** (`968,480 B`, `<= 960 KB`), `release` (full): **1,094 KB** (`1,119,824 B`, `<= 1.14 MB`, **0 KB growth** vs `v4.5.19`!).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **157/157 full tests** (121 unit + 27 E2E integration + 9 stress/fuzz) & **121/121 lite tests** (113 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

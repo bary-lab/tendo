@@ -2565,3 +2565,156 @@ fn cli_convert_dragonbones_to_skel_and_spine_38_with_optimize_reports_compressio
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_prune_sweeps_dead_bones_empty_slots_unused_events_and_passes_strict_validate_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{AnimationClip, Curve, RigAsset, ScalarKeyframe};
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::math::Color;
+    use tendo::skeleton::{Attachment, BoneData, EventData, RegionAttachment, SkeletonData, SlotData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4520_prune");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("dirty_hero");
+    let root = s.add_bone(BoneData::new("root", None));
+    let _dead = s.add_bone(BoneData::new("dead_helper", Some(root)).with_pos(20.0, 20.0));
+    let body = s.add_bone(BoneData::new("body", Some(root)).with_length(40.0));
+    s.compute_bind_poses();
+    let mut empty = SlotData::new("empty_slot", root);
+    empty.attachment = None;
+    s.add_slot(empty);
+    s.add_slot(SlotData::new("body_slot", body));
+    s.default_skin.insert(
+        "body_slot",
+        Attachment::Region(RegionAttachment {
+            name: "body_slot".into(),
+            region_name: "body_tex".into(),
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 30.0,
+            height: 40.0,
+            color: Color::WHITE,
+        }),
+    );
+    s.events.push(EventData::new("stale_event"));
+
+    let mut clip = AnimationClip::new("idle", 1.0, true);
+    clip.add_rotate(
+        body,
+        vec![
+            ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(0.5, 5.0, Curve::EASE_IN_OUT),
+            ScalarKeyframe::new(1.0, 0.0, Curve::Linear),
+        ],
+    );
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: vec![clip],
+    };
+    let in_p = dir.join("dirty.json");
+    let out_p = dir.join("clean.skel");
+    fs::write(&in_p, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    // Before prune: `validate --strict` fails due to dead_helper + empty_slot
+    let v_before = Command::new(bin)
+        .args(["validate", in_p.to_str().unwrap(), "--strict"])
+        .output()
+        .expect("validate before");
+    assert!(!v_before.status.success(), "dirty rig must fail --strict validate");
+
+    // Run `tendo prune`
+    let pr = Command::new(bin)
+        .args(["prune", in_p.to_str().unwrap(), "--out", out_p.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run prune");
+    assert!(pr.status.success(), "prune failed: {}", String::from_utf8_lossy(&pr.stderr));
+    let jv = parse_json(&String::from_utf8_lossy(&pr.stdout)).unwrap();
+    assert_eq!(jv.get("bonesBefore").and_then(|v| v.as_i64()), Some(3));
+    assert_eq!(jv.get("bonesAfter").and_then(|v| v.as_i64()), Some(2));
+    assert_eq!(jv.get("slotsAfter").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(jv.get("eventsAfter").and_then(|v| v.as_i64()), Some(0));
+
+    // After prune: `validate --strict` passes cleanly!
+    let v_after = Command::new(bin)
+        .args(["validate", out_p.to_str().unwrap(), "--strict"])
+        .output()
+        .expect("validate after");
+    assert!(v_after.status.success(), "pruned rig must pass --strict validate: {}", String::from_utf8_lossy(&v_after.stdout));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_auto_anim_run_jump_attack_emits_hit_cue_and_passes_motion_qa_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::RigAsset;
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::skeleton::{BoneData, SkeletonData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4520_auto_anim_6");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("fighter");
+    let root = s.add_bone(BoneData::new("root", None));
+    let pelvis = s.add_bone(BoneData::new("pelvis", Some(root)).with_pos(0.0, 40.0));
+    let torso = s.add_bone(BoneData::new("torso", Some(pelvis)).with_pos(0.0, 20.0));
+    let _leg_l = s.add_bone(BoneData::new("leg_l", Some(pelvis)).with_length(30.0));
+    let _leg_r = s.add_bone(BoneData::new("leg_r", Some(pelvis)).with_length(30.0));
+    let _arm_l = s.add_bone(BoneData::new("arm_l", Some(torso)).with_length(25.0));
+    let _arm_r = s.add_bone(BoneData::new("arm_r", Some(torso)).with_length(25.0));
+    s.compute_bind_poses();
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    };
+    let p0 = dir.join("f0.json");
+    let p1 = dir.join("f1.skel");
+    let p2 = dir.join("f2.skel");
+    let p3 = dir.join("f3.skel");
+    fs::write(&p0, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    for (src, kind, dst) in [(&p0, "run", &p1), (&p1, "jump", &p2), (&p2, "attack", &p3)] {
+        let o = Command::new(bin)
+            .args(["auto-anim", src.to_str().unwrap(), "--kind", kind, "--out", dst.to_str().unwrap()])
+            .output()
+            .expect("run auto-anim");
+        assert!(o.status.success(), "auto-anim {kind} failed: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    // Export events via `tendo events` and verify automatic "hit" impact cue on attack!
+    let ev = Command::new(bin)
+        .args(["events", p3.to_str().unwrap(), "--clip", "attack", "--fps", "60", "--format", "json"])
+        .output()
+        .expect("run events");
+    assert!(ev.status.success());
+    let ej = parse_json(&String::from_utf8_lossy(&ev.stdout)).unwrap();
+    assert_eq!(ej.get("count").and_then(|v| v.as_i64()), Some(1));
+    let cues = ej.get("events").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(cues[0].get("event").and_then(|v| v.as_str()), Some("hit"));
+
+    // Confirm all 3 procedural clips pass `tendo validate` (0 loop pop, 0 angular spikes)
+    let val = Command::new(bin)
+        .args(["validate", p3.to_str().unwrap()])
+        .output()
+        .expect("validate fighter");
+    assert!(val.status.success(), "validate failed: {}", String::from_utf8_lossy(&val.stdout));
+
+    let _ = fs::remove_dir_all(&dir);
+}

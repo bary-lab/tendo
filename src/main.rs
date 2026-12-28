@@ -4,11 +4,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tendo::animation::{
-    AnimationState, ProceduralAnimConfig, ProceduralAnimKind, TrackEntry, add_procedural_clip,
-    bake_physics_to_keyframes, bake_transition_clip, compose_skins, count_clip_keyframes,
-    event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet, extract_frame_hitboxes,
-    filter_clips, format_event_cue_sheet_csv, heal_loop_seam, merge_clips, mirror_rig_x,
-    optimize_rig, retarget_animation, retime_clip, scale_rig,
+    AnimationState, ProceduralAnimConfig, ProceduralAnimKind, PruneOptions, TrackEntry,
+    add_procedural_clip, bake_physics_to_keyframes, bake_transition_clip, compose_skins,
+    count_clip_keyframes, event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet,
+    extract_frame_hitboxes, filter_clips, format_event_cue_sheet_csv, heal_loop_seam, merge_clips,
+    mirror_rig_x, optimize_rig, prune_rig_assets, retarget_animation, retime_clip, scale_rig,
 };
 use tendo::atlas::{scale_atlas, unpack_atlas_file};
 use tendo::autorig::infer_auto_rig_from_path;
@@ -69,7 +69,8 @@ USAGE:
   tendo bake-physics <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out.json|skel> [--json]
   tendo merge-clips  <base> --from <extra1> [--from <extra2>...] [--overwrite] [--keep <a,b>] [--drop <c>] --out <out.json|skel> [--json]
   tendo auto-weight  <in.tendo|json|skel> --slot <slot> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] --out <out.json|skel> [--json]
-  tendo auto-anim    <in.tendo|json|skel> --kind idle|walk|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out.json|skel> [--json]
+  tendo auto-anim    <in.tendo|json|skel> --kind idle|walk|run|jump|attack|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out.json|skel> [--json]
+  tendo prune        <in.tendo|json|skel> [--keep-dead-bones] [--keep-empty-slots] [--keep-unused-events] --out <out.json|skel> [--json]
   tendo convert      <in.tendo|json|skel> --out <out.json|skel> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
   tendo rig-svg      <in.tendo|json|skel> [--clip <name>] [--time 0.0] --out <rig.svg>
   tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
@@ -1257,12 +1258,18 @@ fn run_auto_weight(args: &[String]) -> Result<(), String> {
 
 fn run_auto_anim(args: &[String]) -> Result<(), String> {
     let input_path = args.first().ok_or(
-        "usage: tendo auto-anim <in> --kind idle|walk|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out> [--json]",
+        "usage: tendo auto-anim <in> --kind idle|walk|run|jump|attack|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out> [--json]",
     )?;
-    let kind_str = flag_value(args, "--kind").ok_or("missing --kind idle|walk|sway")?;
+    let kind_str = flag_value(args, "--kind").ok_or("missing --kind idle|walk|run|jump|attack|sway")?;
     let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
     let kind = ProceduralAnimKind::parse(kind_str)?;
-    let duration = flag_f32(args, "--duration", 1.2);
+    let default_dur = match kind {
+        ProceduralAnimKind::Run => 0.7,
+        ProceduralAnimKind::Attack => 0.8,
+        ProceduralAnimKind::Jump => 0.9,
+        _ => 1.2,
+    };
+    let duration = flag_f32(args, "--duration", default_dur);
     let amplitude = flag_f32(args, "--amplitude", 1.0);
     let clip_name = flag_value(args, "--name").unwrap_or(kind.as_str()).to_string();
     let chain_root = flag_value(args, "--chain").map(String::from);
@@ -1281,6 +1288,30 @@ fn run_auto_anim(args: &[String]) -> Result<(), String> {
         println!("{}", report.to_json().to_json_string(true));
     } else {
         println!("auto-anim -> {out_path} ({}, {sz} B)", report.format_human());
+    }
+    Ok(())
+}
+
+fn run_prune(args: &[String]) -> Result<(), String> {
+    let input_path = args.first().ok_or(
+        "usage: tendo prune <in> [--keep-dead-bones] [--keep-empty-slots] [--keep-unused-events] --out <out> [--json]",
+    )?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let opts = PruneOptions {
+        prune_dead_bones: !has_flag(args, "--keep-dead-bones"),
+        prune_empty_slots: !has_flag(args, "--keep-empty-slots"),
+        prune_unused_events: !has_flag(args, "--keep-unused-events"),
+    };
+    let as_json = has_flag(args, "--json");
+    let v38 = parse_spine_v38(args)?;
+
+    let (rig, _) = load_rig_for_inspection(input_path, args)?;
+    let (pruned, report) = prune_rig_assets(&rig, opts);
+    let sz = write_rig_output_ver(&pruned, out_path, v38)?;
+    if as_json {
+        println!("{}", report.to_json().to_json_string(true));
+    } else {
+        println!("prune -> {out_path} ({}, {sz} B)", report.format_human());
     }
     Ok(())
 }
@@ -1945,6 +1976,7 @@ fn main() -> ExitCode {
         "merge-clips" => run_merge_clips(&args[1..]),
         "auto-weight" => run_auto_weight(&args[1..]),
         "auto-anim" => run_auto_anim(&args[1..]),
+        "prune" => run_prune(&args[1..]),
         "convert" => run_convert(&args[1..]),
         "rig-svg" => run_rig_svg(&args[1..]),
         "events" => run_events(&args[1..]),

@@ -3950,11 +3950,14 @@ pub fn filter_clips(rig: &RigAsset, keep: &[&str], drop: &[&str]) -> Result<RigA
     Ok(out)
 }
 
-/// Kind of zero-manual procedural seamless-loop animation to synthesize.
+/// Kind of zero-manual procedural animation to synthesize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProceduralAnimKind {
     Idle,
     Walk,
+    Run,
+    Jump,
+    Attack,
     Sway,
 }
 
@@ -3964,10 +3967,18 @@ impl ProceduralAnimKind {
             Ok(Self::Idle)
         } else if s.eq_ignore_ascii_case("walk") {
             Ok(Self::Walk)
+        } else if s.eq_ignore_ascii_case("run") {
+            Ok(Self::Run)
+        } else if s.eq_ignore_ascii_case("jump") {
+            Ok(Self::Jump)
+        } else if s.eq_ignore_ascii_case("attack") {
+            Ok(Self::Attack)
         } else if s.eq_ignore_ascii_case("sway") {
             Ok(Self::Sway)
         } else {
-            Err(format!("unknown procedural anim kind '{s}' (expected idle|walk|sway)"))
+            Err(format!(
+                "unknown procedural anim kind '{s}' (expected idle|walk|run|jump|attack|sway)"
+            ))
         }
     }
 
@@ -3975,6 +3986,9 @@ impl ProceduralAnimKind {
         match self {
             Self::Idle => "idle",
             Self::Walk => "walk",
+            Self::Run => "run",
+            Self::Jump => "jump",
+            Self::Attack => "attack",
             Self::Sway => "sway",
         }
     }
@@ -4371,6 +4385,239 @@ pub fn generate_procedural_clip(
                 }
             }
         }
+        ProceduralAnimKind::Run => {
+            // High-energy sprint cycle: forward torso lean, stronger 2ω airborne bounce & wide antiphase stride
+            let pelvis_bi = skel
+                .bones
+                .iter()
+                .position(|b| {
+                    has_any_kw(
+                        &b.name.to_ascii_lowercase(),
+                        &["pelvis", "hip", "torso", "body", "chest"],
+                    )
+                })
+                .unwrap_or(0);
+            clip.add_translate(
+                pelvis_bi,
+                sample_periodic_vec2(duration, steps, |ph| (0.0, 7.5 * amp * (2.0 * ph).sin())),
+            );
+            clip.add_rotate(
+                pelvis_bi,
+                sample_periodic_scalar(duration, steps, |ph| -14.0 * amp + 5.0 * amp * ph.sin()),
+            );
+            push_anim(&mut animated_set, pelvis_bi);
+
+            let mut leg_idx_fb = 0usize;
+            let mut arm_idx_fb = 0usize;
+            for (bi, b) in skel.bones.iter().enumerate() {
+                if bi == pelvis_bi {
+                    continue;
+                }
+                let lower = b.name.to_ascii_lowercase();
+                if has_any_kw(&lower, &["torso", "chest", "spine"]) {
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| -10.0 * amp + 4.0 * amp * ph.sin()),
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["calf", "shin", "knee", "foot", "ankle"]) {
+                    let phase_off = match classify_bone_side(&lower) {
+                        BoneSide::Right => std::f32::consts::PI,
+                        _ => 0.0,
+                    };
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| {
+                            -32.0 * amp * (0.5 - 0.5 * (ph + phase_off - 0.55).cos())
+                        }),
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["leg", "thigh"]) {
+                    let phase_off = match classify_bone_side(&lower) {
+                        BoneSide::Left => 0.0,
+                        BoneSide::Right => std::f32::consts::PI,
+                        BoneSide::Center => {
+                            let off = if leg_idx_fb.is_multiple_of(2) { 0.0 } else { std::f32::consts::PI };
+                            leg_idx_fb += 1;
+                            off
+                        }
+                    };
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| 42.0 * amp * (ph + phase_off).sin()),
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["arm", "shoulder", "hand"]) {
+                    let phase_off = match classify_bone_side(&lower) {
+                        BoneSide::Left => std::f32::consts::PI,
+                        BoneSide::Right => 0.0,
+                        BoneSide::Center => {
+                            let off = if arm_idx_fb.is_multiple_of(2) { std::f32::consts::PI } else { 0.0 };
+                            arm_idx_fb += 1;
+                            off
+                        }
+                    };
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| 36.0 * amp * (ph + phase_off).sin()),
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["head", "neck"]) {
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| 8.0 * amp - 3.0 * amp * ph.sin()),
+                    );
+                    push_anim(&mut animated_set, bi);
+                }
+            }
+        }
+        ProceduralAnimKind::Jump => {
+            // 3-phase Disney squash-and-stretch jump: anticipation crouch -> airborne stretch -> landing cushion
+            clip.looped = false;
+            let pelvis_bi = skel
+                .bones
+                .iter()
+                .position(|b| {
+                    has_any_kw(
+                        &b.name.to_ascii_lowercase(),
+                        &["pelvis", "hip", "torso", "body", "chest"],
+                    )
+                })
+                .unwrap_or(0);
+            let t = |f: f32| duration * f;
+            clip.add_translate(
+                pelvis_bi,
+                vec![
+                    Vec2Keyframe::new(t(0.0), 0.0, 0.0, Curve::EASE_IN_OUT),
+                    Vec2Keyframe::new(t(0.20), 0.0, -10.0 * amp, Curve::EASE_OUT),
+                    Vec2Keyframe::new(t(0.50), 0.0, 32.0 * amp, Curve::EASE_IN),
+                    Vec2Keyframe::new(t(0.78), 0.0, -7.0 * amp, Curve::EASE_OUT),
+                    Vec2Keyframe::new(t(1.0), 0.0, 0.0, Curve::Linear),
+                ],
+            );
+            let sq_x = 1.0 + 0.12 * amp;
+            let sq_y = (1.0 - 0.12 * amp).max(0.65);
+            let st_x = (1.0 - 0.10 * amp).max(0.70);
+            let st_y = 1.0 + 0.14 * amp;
+            let ld_x = 1.0 + 0.08 * amp;
+            let ld_y = (1.0 - 0.08 * amp).max(0.72);
+            clip.add_scale(
+                pelvis_bi,
+                vec![
+                    Vec2Keyframe::new(t(0.0), 1.0, 1.0, Curve::EASE_IN_OUT),
+                    Vec2Keyframe::new(t(0.20), sq_x, sq_y, Curve::EASE_OUT),
+                    Vec2Keyframe::new(t(0.42), st_x, st_y, Curve::EASE_IN_OUT),
+                    Vec2Keyframe::new(t(0.78), ld_x, ld_y, Curve::EASE_OUT),
+                    Vec2Keyframe::new(t(1.0), 1.0, 1.0, Curve::Linear),
+                ],
+            );
+            push_anim(&mut animated_set, pelvis_bi);
+
+            for (bi, b) in skel.bones.iter().enumerate() {
+                if bi == pelvis_bi {
+                    continue;
+                }
+                let lower = b.name.to_ascii_lowercase();
+                if has_any_kw(&lower, &["arm", "shoulder", "hand"]) {
+                    let sign = match classify_bone_side(&lower) {
+                        BoneSide::Right => 1.0,
+                        _ => -1.0,
+                    };
+                    clip.add_rotate(
+                        bi,
+                        vec![
+                            ScalarKeyframe::new(t(0.0), 0.0, Curve::EASE_IN_OUT),
+                            ScalarKeyframe::new(t(0.20), -22.0 * amp * sign, Curve::EASE_OUT),
+                            ScalarKeyframe::new(t(0.50), 48.0 * amp * sign, Curve::EASE_IN_OUT),
+                            ScalarKeyframe::new(t(0.80), -14.0 * amp * sign, Curve::EASE_OUT),
+                            ScalarKeyframe::new(t(1.0), 0.0, Curve::Linear),
+                        ],
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["leg", "thigh", "calf", "shin", "knee"]) {
+                    clip.add_rotate(
+                        bi,
+                        vec![
+                            ScalarKeyframe::new(t(0.0), 0.0, Curve::EASE_IN_OUT),
+                            ScalarKeyframe::new(t(0.20), -24.0 * amp, Curve::EASE_OUT),
+                            ScalarKeyframe::new(t(0.50), 18.0 * amp, Curve::EASE_IN),
+                            ScalarKeyframe::new(t(0.78), -18.0 * amp, Curve::EASE_OUT),
+                            ScalarKeyframe::new(t(1.0), 0.0, Curve::Linear),
+                        ],
+                    );
+                    push_anim(&mut animated_set, bi);
+                }
+            }
+        }
+        ProceduralAnimKind::Attack => {
+            // 3-phase strike: windup anticipation -> explosive slash (+ "hit" event) -> follow-through recovery
+            clip.looped = false;
+            let t = |f: f32| duration * f;
+            let torso_bi = skel
+                .bones
+                .iter()
+                .position(|b| {
+                    has_any_kw(
+                        &b.name.to_ascii_lowercase(),
+                        &["torso", "chest", "body", "spine", "pelvis"],
+                    )
+                })
+                .unwrap_or(0);
+            clip.add_rotate(
+                torso_bi,
+                vec![
+                    ScalarKeyframe::new(t(0.0), 0.0, Curve::EASE_IN_OUT),
+                    ScalarKeyframe::new(t(0.28), 14.0 * amp, Curve::EASE_IN),
+                    ScalarKeyframe::new(t(0.50), -12.0 * amp, Curve::EASE_OUT),
+                    ScalarKeyframe::new(t(0.65), -15.0 * amp, Curve::EASE_IN_OUT),
+                    ScalarKeyframe::new(t(1.0), 0.0, Curve::Linear),
+                ],
+            );
+            clip.add_translate(
+                torso_bi,
+                vec![
+                    Vec2Keyframe::new(t(0.0), 0.0, 0.0, Curve::EASE_IN_OUT),
+                    Vec2Keyframe::new(t(0.28), -5.0 * amp, -1.5 * amp, Curve::EASE_IN),
+                    Vec2Keyframe::new(t(0.50), 9.0 * amp, 1.0 * amp, Curve::EASE_OUT),
+                    Vec2Keyframe::new(t(1.0), 0.0, 0.0, Curve::Linear),
+                ],
+            );
+            push_anim(&mut animated_set, torso_bi);
+
+            let mut strike_bones = Vec::new();
+            for (bi, b) in skel.bones.iter().enumerate() {
+                if bi == torso_bi {
+                    continue;
+                }
+                let lower = b.name.to_ascii_lowercase();
+                if has_any_kw(&lower, &["weapon", "sword", "blade", "axe", "spear", "staff"]) {
+                    strike_bones.push((bi, 1.15f32));
+                } else if has_any_kw(&lower, &["arm", "shoulder", "hand"]) {
+                    let is_primary = classify_bone_side(&lower) != BoneSide::Left;
+                    strike_bones.push((bi, if is_primary { 1.0 } else { -0.45 }));
+                }
+            }
+            if strike_bones.is_empty() && skel.bones.len() > 1 {
+                strike_bones.push((skel.bones.len() - 1, 1.0));
+            }
+            for (bi, mult) in strike_bones {
+                clip.add_rotate(
+                    bi,
+                    vec![
+                        ScalarKeyframe::new(t(0.0), 0.0, Curve::EASE_IN_OUT),
+                        ScalarKeyframe::new(t(0.28), 58.0 * amp * mult, Curve::EASE_IN),
+                        ScalarKeyframe::new(t(0.50), -72.0 * amp * mult, Curve::EASE_OUT),
+                        ScalarKeyframe::new(t(0.64), -82.0 * amp * mult, Curve::EASE_IN_OUT),
+                        ScalarKeyframe::new(t(1.0), 0.0, Curve::Linear),
+                    ],
+                );
+                push_anim(&mut animated_set, bi);
+            }
+            // Emit standard Spine "hit" impact event at strike peak!
+            clip.add_event(
+                EventKeyframe::new(t(0.48), "hit").with_string("attack_impact"),
+            );
+        }
         ProceduralAnimKind::Sway => {
             let roots = if let Some(ref cname) = cfg.chain_root {
                 let bi = skel
@@ -4412,18 +4659,417 @@ pub fn generate_procedural_clip(
     Ok((clip, report))
 }
 
-/// Generate a procedural seamless-loop clip and insert (or replace by name) into `rig.animations`.
+/// Generate a procedural clip and insert (or replace by name) into `rig.animations`,
+/// automatically registering any emitted event definitions (e.g. `"hit"` on `Attack`) on `rig.skeleton.events`.
 pub fn add_procedural_clip(
     rig: &mut RigAsset,
     cfg: &ProceduralAnimConfig,
 ) -> Result<ProceduralAnimReport, String> {
     let (clip, report) = generate_procedural_clip(rig, cfg)?;
+    for ev in &clip.events {
+        if !rig.skeleton.events.iter().any(|d| d.name == ev.name) {
+            rig.skeleton
+                .events
+                .push(crate::skeleton::EventData::new(&ev.name));
+        }
+    }
     if let Some(existing) = rig.animations.iter_mut().find(|a| a.name == clip.name) {
         *existing = clip;
     } else {
         rig.animations.push(clip);
     }
     Ok(report)
+}
+
+/// Options controlling which redundant asset categories [`prune_rig_assets`] sweeps.
+#[derive(Debug, Clone, Copy)]
+pub struct PruneOptions {
+    pub prune_dead_bones: bool,
+    pub prune_empty_slots: bool,
+    pub prune_unused_events: bool,
+}
+
+impl Default for PruneOptions {
+    fn default() -> Self {
+        Self {
+            prune_dead_bones: true,
+            prune_empty_slots: true,
+            prune_unused_events: true,
+        }
+    }
+}
+
+/// Telemetry returned by [`prune_rig_assets`] / `tendo prune`.
+#[derive(Debug, Clone)]
+pub struct PruneReport {
+    pub bones_before: usize,
+    pub bones_after: usize,
+    pub slots_before: usize,
+    pub slots_after: usize,
+    pub events_before: usize,
+    pub events_after: usize,
+    pub removed_bones: Vec<String>,
+    pub removed_slots: Vec<String>,
+    pub removed_events: Vec<String>,
+}
+
+impl PruneReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        let to_arr = |v: &[String]| {
+            JsonValue::Array(v.iter().cloned().map(JsonValue::String).collect())
+        };
+        JsonValue::obj(vec![
+            ("bonesBefore", JsonValue::int(self.bones_before as i64)),
+            ("bonesAfter", JsonValue::int(self.bones_after as i64)),
+            ("slotsBefore", JsonValue::int(self.slots_before as i64)),
+            ("slotsAfter", JsonValue::int(self.slots_after as i64)),
+            ("eventsBefore", JsonValue::int(self.events_before as i64)),
+            ("eventsAfter", JsonValue::int(self.events_after as i64)),
+            ("removedBones", to_arr(&self.removed_bones)),
+            ("removedSlots", to_arr(&self.removed_slots)),
+            ("removedEvents", to_arr(&self.removed_events)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "bones {}->{}, slots {}->{}, events {}->{}",
+            self.bones_before,
+            self.bones_after,
+            self.slots_before,
+            self.slots_after,
+            self.events_before,
+            self.events_after
+        )
+    }
+}
+
+/// Losslessly sweep dead leaf bones (zero references across slots, weights, constraints, physics,
+/// animations, and descendants — never touching root or live ancestor chains), empty slots (zero
+/// attachments across all skins/timelines/clippings/paths/warp targets), and unused `EventData`
+/// definitions, accurately remapping all bone, slot, weight, constraint, and timeline indices.
+pub fn prune_rig_assets(rig: &RigAsset, opts: PruneOptions) -> (RigAsset, PruneReport) {
+    use crate::skeleton::Attachment;
+
+    let mut out = rig.clone();
+    let bones_before = out.skeleton.bones.len();
+    let slots_before = out.skeleton.slots.len();
+    let events_before = out.skeleton.events.len();
+    let mut removed_slots = Vec::new();
+    let mut removed_bones = Vec::new();
+    let mut removed_events = Vec::new();
+
+    // 1. Prune empty slots FIRST so bones referenced exclusively by pruned empty slots also become eligible!
+    if opts.prune_empty_slots && !out.skeleton.slots.is_empty() {
+        let mut keep_slot = vec![false; slots_before];
+        for (si, sd) in out.skeleton.slots.iter().enumerate() {
+            let has_skin_att = std::iter::once(&out.skeleton.default_skin)
+                .chain(out.skeleton.skins.iter())
+                .any(|sk| sk.attachments.keys().any(|(s, _)| s == &sd.name));
+            let has_anim_att = out.animations.iter().any(|c| {
+                c.slot_attachment
+                    .iter()
+                    .any(|tl| tl.slot_index == si && tl.frames.iter().any(|k| k.attachment.is_some()))
+            });
+            let is_clip_end = std::iter::once(&out.skeleton.default_skin)
+                .chain(out.skeleton.skins.iter())
+                .any(|sk| {
+                    sk.attachments.values().any(|att| {
+                        matches!(att, Attachment::Clipping(cl) if cl.end_slot == sd.name)
+                    })
+                });
+            let is_path_target = out
+                .constraints
+                .path
+                .iter()
+                .any(|pc| pc.target_slot == sd.name);
+            let is_warp_target = out
+                .skeleton
+                .warp_deformers
+                .iter()
+                .any(|wd| wd.targets.iter().any(|t| t == &sd.name));
+            let keep = sd.attachment.is_some()
+                || has_skin_att
+                || has_anim_att
+                || is_clip_end
+                || is_path_target
+                || is_warp_target;
+            if let Some(flag) = keep_slot.get_mut(si) {
+                *flag = keep;
+            }
+        }
+
+        let mut slot_remap: Vec<Option<usize>> = vec![None; slots_before];
+        let mut new_slots = Vec::with_capacity(slots_before);
+        for (si, sd) in out.skeleton.slots.into_iter().enumerate() {
+            if keep_slot.get(si).copied().unwrap_or(true) {
+                if let Some(m) = slot_remap.get_mut(si) {
+                    *m = Some(new_slots.len());
+                }
+                new_slots.push(sd);
+            } else {
+                removed_slots.push(sd.name);
+            }
+        }
+        out.skeleton.slots = new_slots;
+
+        if !removed_slots.is_empty() {
+            for clip in &mut out.animations {
+                clip.slot_color.retain_mut(|tl| {
+                    if let Some(ns) = slot_remap.get(tl.slot_index).and_then(|&x| x) {
+                        tl.slot_index = ns;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                clip.slot_two_color.retain_mut(|tl| {
+                    if let Some(ns) = slot_remap.get(tl.slot_index).and_then(|&x| x) {
+                        tl.slot_index = ns;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                clip.slot_attachment.retain_mut(|tl| {
+                    if let Some(ns) = slot_remap.get(tl.slot_index).and_then(|&x| x) {
+                        tl.slot_index = ns;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                for kf in &mut clip.draw_order {
+                    if let Some(ord) = &mut kf.order {
+                        *ord = ord
+                            .iter()
+                            .filter_map(|&old_si| slot_remap.get(old_si).and_then(|&x| x))
+                            .collect();
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Prune dead leaf bones (preserving root, every referenced bone, and all their ancestors)
+    if opts.prune_dead_bones && !out.skeleton.bones.is_empty() {
+        let n = out.skeleton.bones.len();
+        let mut used = vec![false; n];
+        if let Some(r) = used.first_mut() {
+            *r = true;
+        }
+        let mark = |used: &mut [bool], bi: usize| {
+            if let Some(u) = used.get_mut(bi) {
+                *u = true;
+            }
+        };
+
+        for s in &out.skeleton.slots {
+            mark(&mut used, s.bone_index);
+        }
+        for skin in std::iter::once(&out.skeleton.default_skin).chain(out.skeleton.skins.iter()) {
+            for att in skin.attachments.values() {
+                let ws: &[Vec<crate::skeleton::BoneWeight>] = match att {
+                    Attachment::Mesh(m) => &m.weights,
+                    Attachment::BoundingBox(bb) => &bb.weights,
+                    Attachment::Clipping(c) => &c.weights,
+                    _ => &[],
+                };
+                for vw in ws {
+                    for bw in vw {
+                        mark(&mut used, bw.bone_index);
+                    }
+                }
+            }
+        }
+        for ik in &out.constraints.ik {
+            for &bi in &ik.bones {
+                mark(&mut used, bi);
+            }
+            mark(&mut used, ik.target_bone);
+        }
+        for fb in &out.constraints.fabrik {
+            for &bi in &fb.bones {
+                mark(&mut used, bi);
+            }
+            mark(&mut used, fb.target_bone);
+        }
+        for tc in &out.constraints.transform {
+            for &bi in &tc.bones {
+                mark(&mut used, bi);
+            }
+            mark(&mut used, tc.target_bone);
+        }
+        for pc in &out.constraints.path {
+            for &bi in &pc.bones {
+                mark(&mut used, bi);
+            }
+        }
+        for ph in &out.constraints.physics {
+            mark(&mut used, ph.bone_index);
+        }
+        for ch in &out.physics_chains {
+            for &bi in &ch.bones {
+                mark(&mut used, bi);
+            }
+            for cap in &ch.colliders {
+                mark(&mut used, cap.bone_index);
+            }
+        }
+        for g in &out.skeleton.param_rig.grids {
+            for kf in &g.cells {
+                for bd in &kf.bone_deltas {
+                    if let Some(bi) = out.skeleton.find_bone(&bd.bone_name) {
+                        mark(&mut used, bi);
+                    }
+                }
+            }
+        }
+        for clip in &out.animations {
+            for tl in &clip.bone_rotate {
+                mark(&mut used, tl.bone_index);
+            }
+            for tl in &clip.bone_translate {
+                mark(&mut used, tl.bone_index);
+            }
+            for tl in &clip.bone_scale {
+                mark(&mut used, tl.bone_index);
+            }
+            for tl in &clip.bone_shear {
+                mark(&mut used, tl.bone_index);
+            }
+        }
+
+        // Ancestor closure: every kept bone's parent chain must stay alive
+        for bi in (0..n).rev() {
+            if used.get(bi).copied().unwrap_or(false)
+                && let Some(pi) = out.skeleton.bones.get(bi).and_then(|b| b.parent)
+            {
+                mark(&mut used, pi);
+            }
+        }
+
+        let mut bone_remap: Vec<Option<usize>> = vec![None; n];
+        let mut new_bones = Vec::with_capacity(n);
+        for (bi, mut b) in out.skeleton.bones.into_iter().enumerate() {
+            if used.get(bi).copied().unwrap_or(true) {
+                b.parent = b
+                    .parent
+                    .and_then(|pi| bone_remap.get(pi).and_then(|&x| x));
+                if let Some(m) = bone_remap.get_mut(bi) {
+                    *m = Some(new_bones.len());
+                }
+                new_bones.push(b);
+            } else {
+                removed_bones.push(b.name);
+            }
+        }
+        out.skeleton.bones = new_bones;
+
+        if !removed_bones.is_empty() {
+            let map_b = |bi: usize| bone_remap.get(bi).and_then(|&x| x).unwrap_or(0);
+            for s in &mut out.skeleton.slots {
+                s.bone_index = map_b(s.bone_index);
+            }
+            for skin in std::iter::once(&mut out.skeleton.default_skin)
+                .chain(out.skeleton.skins.iter_mut())
+            {
+                for att in skin.attachments.values_mut() {
+                    let ws: &mut [Vec<crate::skeleton::BoneWeight>] = match att {
+                        Attachment::Mesh(m) => &mut m.weights,
+                        Attachment::BoundingBox(bb) => &mut bb.weights,
+                        Attachment::Clipping(c) => &mut c.weights,
+                        _ => &mut [],
+                    };
+                    for vw in ws {
+                        for bw in vw {
+                            bw.bone_index = map_b(bw.bone_index);
+                        }
+                    }
+                }
+            }
+            for ik in &mut out.constraints.ik {
+                for bi in &mut ik.bones {
+                    *bi = map_b(*bi);
+                }
+                ik.target_bone = map_b(ik.target_bone);
+            }
+            for fb in &mut out.constraints.fabrik {
+                for bi in &mut fb.bones {
+                    *bi = map_b(*bi);
+                }
+                fb.target_bone = map_b(fb.target_bone);
+            }
+            for tc in &mut out.constraints.transform {
+                for bi in &mut tc.bones {
+                    *bi = map_b(*bi);
+                }
+                tc.target_bone = map_b(tc.target_bone);
+            }
+            for pc in &mut out.constraints.path {
+                for bi in &mut pc.bones {
+                    *bi = map_b(*bi);
+                }
+            }
+            for ph in &mut out.constraints.physics {
+                ph.bone_index = map_b(ph.bone_index);
+            }
+            for ch in &mut out.physics_chains {
+                for bi in &mut ch.bones {
+                    *bi = map_b(*bi);
+                }
+                for cap in &mut ch.colliders {
+                    cap.bone_index = map_b(cap.bone_index);
+                }
+            }
+            for clip in &mut out.animations {
+                for tl in &mut clip.bone_rotate {
+                    tl.bone_index = map_b(tl.bone_index);
+                }
+                for tl in &mut clip.bone_translate {
+                    tl.bone_index = map_b(tl.bone_index);
+                }
+                for tl in &mut clip.bone_scale {
+                    tl.bone_index = map_b(tl.bone_index);
+                }
+                for tl in &mut clip.bone_shear {
+                    tl.bone_index = map_b(tl.bone_index);
+                }
+            }
+            out.skeleton.compute_bind_poses();
+        }
+    }
+
+    // 3. Prune unused EventData definitions
+    if opts.prune_unused_events && !out.skeleton.events.is_empty() {
+        let mut keep_ev = Vec::with_capacity(out.skeleton.events.len());
+        for ev in out.skeleton.events.drain(..) {
+            let referenced = out
+                .animations
+                .iter()
+                .any(|c| c.events.iter().any(|k| k.name == ev.name));
+            if referenced {
+                keep_ev.push(ev);
+            } else {
+                removed_events.push(ev.name);
+            }
+        }
+        out.skeleton.events = keep_ev;
+    }
+
+    let report = PruneReport {
+        bones_before,
+        bones_after: out.skeleton.bones.len(),
+        slots_before,
+        slots_after: out.skeleton.slots.len(),
+        events_before,
+        events_after: out.skeleton.events.len(),
+        removed_bones,
+        removed_slots,
+        removed_events,
+    };
+    (out, report)
 }
 
 #[cfg(test)]
@@ -6031,5 +6677,182 @@ mod tests {
         let mut bad = ProceduralAnimConfig::new(ProceduralAnimKind::Sway);
         bad.chain_root = Some("no_such_bone".into());
         assert!(generate_procedural_clip(&rig, &bad).is_err());
+    }
+
+    #[test]
+    fn prune_rig_assets_removes_dead_bones_empty_slots_unused_events_with_zero_pose_drift() {
+        use crate::eval::audit_motion_qa;
+        use crate::skeleton::{Attachment, EventData, RegionAttachment, SlotData};
+
+        let mut s = SkeletonData::new("cluttered");
+        let root = s.add_bone(BoneData::new("root", None));
+        let dead_only = s.add_bone(BoneData::new("dead_antenna", Some(root)).with_pos(0.0, 50.0));
+        let torso = s.add_bone(BoneData::new("torso", Some(root)).with_pos(0.0, 20.0).with_length(30.0));
+        let arm = s.add_bone(BoneData::new("arm", Some(torso)).with_pos(15.0, 25.0).with_length(25.0));
+        let dead_leaf = s.add_bone(BoneData::new("dead_leaf", Some(arm)).with_pos(25.0, 0.0));
+        let _ = (dead_only, dead_leaf);
+        s.compute_bind_poses();
+
+        // Empty slot before live slot to force slot index remapping!
+        let mut empty_slot = SlotData::new("unused_fx", root);
+        empty_slot.attachment = None;
+        s.add_slot(empty_slot);
+        s.add_slot(SlotData::new("arm_slot", arm));
+        s.default_skin.insert(
+            "arm_slot",
+            Attachment::Region(RegionAttachment {
+                name: "arm_slot".into(),
+                region_name: "arm_tex".into(),
+                x: 12.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: 24.0,
+                height: 10.0,
+                color: Color::WHITE,
+            }),
+        );
+        s.events.push(EventData::new("used_sfx"));
+        s.events.push(EventData::new("obsolete_sfx"));
+
+        let mut clip = AnimationClip::new("wave", 1.0, true);
+        clip.add_rotate(
+            arm,
+            vec![
+                ScalarKeyframe::new(0.0, 0.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(0.5, 40.0, Curve::EASE_IN_OUT),
+                ScalarKeyframe::new(1.0, 0.0, Curve::Linear),
+            ],
+        );
+        clip.add_event(EventKeyframe::new(0.5, "used_sfx"));
+
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip],
+        };
+        let qa_before = audit_motion_qa(&rig);
+        assert_eq!(qa_before.dead_bones.len(), 2);
+        assert_eq!(qa_before.empty_slots.len(), 1);
+
+        let (pruned, rep) = prune_rig_assets(&rig, PruneOptions::default());
+        assert_eq!(rep.bones_before, 5);
+        assert_eq!(rep.bones_after, 3);
+        assert_eq!(rep.slots_before, 2);
+        assert_eq!(rep.slots_after, 1);
+        assert_eq!(rep.events_before, 2);
+        assert_eq!(rep.events_after, 1);
+        assert_eq!(rep.removed_events, vec!["obsolete_sfx"]);
+
+        let qa_after = audit_motion_qa(&pruned);
+        assert!(qa_after.dead_bones.is_empty(), "dead bones must be 0: {qa_after:?}");
+        assert!(qa_after.empty_slots.is_empty(), "empty slots must be 0: {qa_after:?}");
+
+        // Exact < 1e-5 world pose parity across live bones on sampled frames!
+        for step in 0..=8 {
+            let t = step as f32 / 8.0;
+            let mut pa = SkeletonPose::from_data(&rig.skeleton);
+            let mut pb = SkeletonPose::from_data(&pruned.skeleton);
+            rig.animations[0].apply(&rig.skeleton, &mut pa, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            pruned.animations[0].apply(&pruned.skeleton, &mut pb, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            pa.update_world_transforms(&rig.skeleton);
+            pb.update_world_transforms(&pruned.skeleton);
+            for bname in ["root", "torso", "arm"] {
+                let ia = rig.skeleton.find_bone(bname).unwrap();
+                let ib = pruned.skeleton.find_bone(bname).unwrap();
+                assert!(pa.bones[ia].world_origin().distance(pb.bones[ib].world_origin()) < 1e-5);
+                let dr = shortest_angle_delta_deg(
+                    pa.bones[ia].world.world_rotation_x_deg(),
+                    pb.bones[ib].world.world_rotation_x_deg(),
+                ).abs();
+                assert!(dr < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn procedural_run_is_seamless_loop_with_forward_lean_antiphase_stride_and_zero_qa_issues() {
+        use crate::eval::audit_motion_qa;
+
+        let mut rig = make_biped_with_tail_rig();
+        let mut cfg = ProceduralAnimConfig::new(ProceduralAnimKind::Run);
+        cfg.duration = 0.7;
+        let rep = add_procedural_clip(&mut rig, &cfg).expect("generate run");
+        assert_eq!(rep.kind, "run");
+        assert!(rep.animated_bones.len() >= 6);
+
+        let qa = audit_motion_qa(&rig);
+        assert!(!qa.loop_pop && qa.angular_spikes.is_empty(), "run QA failed: {qa:?}");
+
+        let leg_l = rig.skeleton.find_bone("leg_l").unwrap();
+        let leg_r = rig.skeleton.find_bone("leg_r").unwrap();
+        let pelvis = rig.skeleton.find_bone("pelvis").unwrap();
+        let clip = &rig.animations[0];
+
+        let mut pq = SkeletonPose::from_data(&rig.skeleton);
+        clip.apply(&rig.skeleton, &mut pq, None, ApplyParams { time: clip.duration * 0.25, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        // Wide stride (> 35°) and strict 180° antiphase
+        assert!(pq.bones[leg_l].rotation > 35.0);
+        assert!((pq.bones[leg_l].rotation + pq.bones[leg_r].rotation).abs() < 1e-4);
+        // Forward lean on pelvis (negative mean rotation)
+        assert!(pq.bones[pelvis].rotation < -5.0);
+    }
+
+    #[test]
+    fn procedural_jump_exhibits_squash_stretch_airborne_apex_and_landing_recovery() {
+        use crate::eval::audit_motion_qa;
+
+        let mut rig = make_biped_with_tail_rig();
+        let mut cfg = ProceduralAnimConfig::new(ProceduralAnimKind::Jump);
+        cfg.duration = 1.0;
+        add_procedural_clip(&mut rig, &cfg).expect("generate jump");
+        let qa = audit_motion_qa(&rig);
+        assert!(!qa.loop_pop && qa.angular_spikes.is_empty(), "jump QA failed: {qa:?}");
+
+        let pelvis = rig.skeleton.find_bone("pelvis").unwrap();
+        let clip = &rig.animations[0];
+        let eval_pelvis = |t: f32| {
+            let mut p = SkeletonPose::from_data(&rig.skeleton);
+            clip.apply(&rig.skeleton, &mut p, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            (p.bones[pelvis].y, p.bones[pelvis].scale_x, p.bones[pelvis].scale_y)
+        };
+        let (y_crouch, sx_crouch, sy_crouch) = eval_pelvis(0.20);
+        let (y_apex, sx_apex, sy_apex) = eval_pelvis(0.45);
+        let (y_end, sx_end, sy_end) = eval_pelvis(1.0);
+        assert!(y_crouch < 35.0 && sx_crouch > 1.05 && sy_crouch < 0.95, "must squash on anticipation");
+        assert!(y_apex > 65.0 && sx_apex < 0.96 && sy_apex > 1.05, "must stretch airborne");
+        assert!((y_end - 40.0).abs() < 1e-3 && (sx_end - 1.0).abs() < 1e-3 && (sy_end - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn procedural_attack_performs_windup_slash_recovery_and_emits_hit_event_for_cue_sheet() {
+        use crate::eval::audit_motion_qa;
+
+        let mut rig = make_biped_with_tail_rig();
+        let mut cfg = ProceduralAnimConfig::new(ProceduralAnimKind::Attack);
+        cfg.duration = 0.8;
+        add_procedural_clip(&mut rig, &cfg).expect("generate attack");
+
+        let qa = audit_motion_qa(&rig);
+        assert!(!qa.loop_pop && qa.angular_spikes.is_empty(), "attack QA failed: {qa:?}");
+        assert!(rig.skeleton.events.iter().any(|e| e.name == "hit"));
+
+        let arm_r = rig.skeleton.find_bone("arm_r").unwrap();
+        let clip = &rig.animations[0];
+        let eval_arm = |t: f32| {
+            let mut p = SkeletonPose::from_data(&rig.skeleton);
+            clip.apply(&rig.skeleton, &mut p, None, ApplyParams { time: t, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+            p.bones[arm_r].rotation
+        };
+        assert!(eval_arm(0.8 * 0.28) > 45.0, "windup must coil back");
+        assert!(eval_arm(0.8 * 0.50) < -55.0, "strike must swing decisively forward");
+        assert!(eval_arm(0.8).abs() < 1e-3, "must recover cleanly to rest");
+
+        let cues = extract_event_cue_sheet(&rig, 60.0, Some("attack"));
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].event, "hit");
+        assert!((cues[0].time_sec - 0.8 * 0.48).abs() < 1e-3);
     }
 }
