@@ -2485,7 +2485,7 @@ fn decimate_vec2_frames(frames: &mut Vec<Vec2Keyframe>, tol: f32) {
     );
 }
 
-fn count_clip_keyframes(clip: &AnimationClip) -> usize {
+pub fn count_clip_keyframes(clip: &AnimationClip) -> usize {
     let mut n = 0usize;
     n += clip.bone_rotate.iter().map(|t| t.frames.len()).sum::<usize>();
     n += clip.bone_translate.iter().map(|t| t.frames.len()).sum::<usize>();
@@ -3950,6 +3950,482 @@ pub fn filter_clips(rig: &RigAsset, keep: &[&str], drop: &[&str]) -> Result<RigA
     Ok(out)
 }
 
+/// Kind of zero-manual procedural seamless-loop animation to synthesize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProceduralAnimKind {
+    Idle,
+    Walk,
+    Sway,
+}
+
+impl ProceduralAnimKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        if s.eq_ignore_ascii_case("idle") {
+            Ok(Self::Idle)
+        } else if s.eq_ignore_ascii_case("walk") {
+            Ok(Self::Walk)
+        } else if s.eq_ignore_ascii_case("sway") {
+            Ok(Self::Sway)
+        } else {
+            Err(format!("unknown procedural anim kind '{s}' (expected idle|walk|sway)"))
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Walk => "walk",
+            Self::Sway => "sway",
+        }
+    }
+}
+
+/// Configuration for [`generate_procedural_clip`] / `tendo auto-anim`.
+#[derive(Debug, Clone)]
+pub struct ProceduralAnimConfig {
+    pub kind: ProceduralAnimKind,
+    pub clip_name: String,
+    pub duration: f32,
+    pub amplitude: f32,
+    pub chain_root: Option<String>,
+    pub samples: usize,
+}
+
+impl ProceduralAnimConfig {
+    pub fn new(kind: ProceduralAnimKind) -> Self {
+        Self {
+            kind,
+            clip_name: kind.as_str().to_string(),
+            duration: 1.2,
+            amplitude: 1.0,
+            chain_root: None,
+            samples: 16,
+        }
+    }
+}
+
+/// Telemetry returned by [`generate_procedural_clip`] and [`add_procedural_clip`].
+#[derive(Debug, Clone)]
+pub struct ProceduralAnimReport {
+    pub clip_name: String,
+    pub kind: String,
+    pub duration: f32,
+    pub amplitude: f32,
+    pub animated_bones: Vec<String>,
+    pub keyframe_count: usize,
+}
+
+impl ProceduralAnimReport {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        JsonValue::obj(vec![
+            ("clip", JsonValue::String(self.clip_name.clone())),
+            ("kind", JsonValue::String(self.kind.clone())),
+            ("duration", JsonValue::num(self.duration)),
+            ("amplitude", JsonValue::num(self.amplitude)),
+            ("animatedBoneCount", JsonValue::int(self.animated_bones.len() as i64)),
+            (
+                "animatedBones",
+                JsonValue::Array(
+                    self.animated_bones
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            ),
+            ("keyframes", JsonValue::int(self.keyframe_count as i64)),
+        ])
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "clip={} kind={} dur={:.2}s bones={} keys={}",
+            self.clip_name,
+            self.kind,
+            self.duration,
+            self.animated_bones.len(),
+            self.keyframe_count
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoneSide {
+    Left,
+    Right,
+    Center,
+}
+
+fn classify_bone_side(lower: &str) -> BoneSide {
+    let is_l = lower.ends_with("_l")
+        || lower.ends_with("-l")
+        || lower.starts_with("l_")
+        || lower.starts_with("l-")
+        || lower.contains("left")
+        || lower.contains("_l_");
+    let is_r = lower.ends_with("_r")
+        || lower.ends_with("-r")
+        || lower.starts_with("r_")
+        || lower.starts_with("r-")
+        || lower.contains("right")
+        || lower.contains("_r_");
+    match (is_l, is_r) {
+        (true, false) => BoneSide::Left,
+        (false, true) => BoneSide::Right,
+        _ => BoneSide::Center,
+    }
+}
+
+fn has_any_kw(lower: &str, kws: &[&str]) -> bool {
+    kws.iter().any(|k| lower.contains(k))
+}
+
+fn sample_periodic_scalar<F: Fn(f32) -> f32>(
+    duration: f32,
+    steps: usize,
+    f: F,
+) -> Vec<ScalarKeyframe> {
+    let steps = steps.max(4);
+    let mut frames = Vec::with_capacity(steps + 1);
+    let v0 = f(0.0);
+    for i in 0..=steps {
+        let t = duration * (i as f32 / steps as f32);
+        let val = if i == 0 || i == steps {
+            v0
+        } else {
+            f(std::f32::consts::TAU * (i as f32 / steps as f32))
+        };
+        frames.push(ScalarKeyframe::new(t, val, Curve::Linear));
+    }
+    frames
+}
+
+fn sample_periodic_vec2<F: Fn(f32) -> (f32, f32)>(
+    duration: f32,
+    steps: usize,
+    f: F,
+) -> Vec<Vec2Keyframe> {
+    let steps = steps.max(4);
+    let mut frames = Vec::with_capacity(steps + 1);
+    let (x0, y0) = f(0.0);
+    for i in 0..=steps {
+        let t = duration * (i as f32 / steps as f32);
+        let (x, y) = if i == 0 || i == steps {
+            (x0, y0)
+        } else {
+            f(std::f32::consts::TAU * (i as f32 / steps as f32))
+        };
+        frames.push(Vec2Keyframe::new(t, x, y, Curve::Linear));
+    }
+    frames
+}
+
+/// Collect a bone subtree rooted at `root_bi` as `(bone_index, hop_depth)` pairs in BFS order.
+fn collect_chain_with_depth(skel: &SkeletonData, root_bi: usize) -> Vec<(usize, usize)> {
+    let mut out = vec![(root_bi, 0usize)];
+    let mut head = 0usize;
+    while let Some(&(cur, depth)) = out.get(head) {
+        head += 1;
+        for (bi, b) in skel.bones.iter().enumerate() {
+            if b.parent == Some(cur) {
+                out.push((bi, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// Find the deepest bone chain root in `skel` when no explicit `--chain` or sway keyword exists.
+fn detect_default_sway_roots(skel: &SkeletonData) -> Vec<usize> {
+    const SWAY_KWS: &[&str] = &[
+        "tail", "cape", "ribbon", "hair", "scarf", "tentacle", "cloak", "wing", "ponytail",
+        "tassel", "banner",
+    ];
+    let mut matched = Vec::new();
+    for (bi, b) in skel.bones.iter().enumerate() {
+        let lower = b.name.to_ascii_lowercase();
+        if has_any_kw(&lower, SWAY_KWS) {
+            let parent_also = b
+                .parent
+                .and_then(|pi| skel.bones.get(pi))
+                .is_some_and(|pb| has_any_kw(&pb.name.to_ascii_lowercase(), SWAY_KWS));
+            if !parent_also {
+                matched.push(bi);
+            }
+        }
+    }
+    if !matched.is_empty() {
+        return matched;
+    }
+    // Fallback: pick child of root with deepest subtree (or root if flat)
+    let mut best_bi = 0usize;
+    let mut best_depth = 0usize;
+    for (bi, b) in skel.bones.iter().enumerate() {
+        if b.parent == Some(0) {
+            let max_d = collect_chain_with_depth(skel, bi)
+                .iter()
+                .map(|&(_, d)| d)
+                .max()
+                .unwrap_or(0);
+            if max_d >= best_depth {
+                best_depth = max_d;
+                best_bi = bi;
+            }
+        }
+    }
+    vec![best_bi]
+}
+
+/// Synthesize a seamless-loop procedural [`AnimationClip`] (`idle` breathing, `walk` bipedal
+/// cycle with 180° leg antiphase & 2ω pelvis bounce, or `sway` traveling bone-chain wave) from
+/// bone naming heuristics and hierarchy topology. Guarantees bit-exact `t=0 == t=duration` closure.
+pub fn generate_procedural_clip(
+    rig: &RigAsset,
+    cfg: &ProceduralAnimConfig,
+) -> Result<(AnimationClip, ProceduralAnimReport), String> {
+    let skel = &rig.skeleton;
+    if skel.bones.is_empty() {
+        return Err("cannot generate procedural animation for skeleton with 0 bones".into());
+    }
+    let duration = cfg.duration.max(0.1);
+    let amp = cfg.amplitude.max(0.0);
+    let steps = cfg.samples.clamp(8, 60);
+    let clip_name = if cfg.clip_name.trim().is_empty() {
+        cfg.kind.as_str().to_string()
+    } else {
+        cfg.clip_name.trim().to_string()
+    };
+
+    let mut clip = AnimationClip::new(&clip_name, duration, true);
+    let mut animated_set: Vec<usize> = Vec::new();
+    let push_anim = |set: &mut Vec<usize>, bi: usize| {
+        if !set.contains(&bi) {
+            set.push(bi);
+        }
+    };
+
+    match cfg.kind {
+        ProceduralAnimKind::Idle => {
+            let mut torso_bi: Option<usize> = None;
+            for (bi, b) in skel.bones.iter().enumerate() {
+                let lower = b.name.to_ascii_lowercase();
+                if torso_bi.is_none()
+                    && has_any_kw(&lower, &["torso", "chest", "body", "spine", "pelvis", "hip"])
+                {
+                    torso_bi = Some(bi);
+                }
+            }
+            let breathe_bi = torso_bi.unwrap_or(0);
+            clip.add_translate(
+                breathe_bi,
+                sample_periodic_vec2(duration, steps, |ph| (0.0, 3.0 * amp * ph.sin())),
+            );
+            clip.add_scale(
+                breathe_bi,
+                sample_periodic_vec2(duration, steps, |ph| {
+                    let s = ph.sin();
+                    (1.0 + 0.02 * amp * s, 1.0 - 0.015 * amp * s)
+                }),
+            );
+            clip.add_rotate(
+                breathe_bi,
+                sample_periodic_scalar(duration, steps, |ph| 1.8 * amp * ph.sin()),
+            );
+            push_anim(&mut animated_set, breathe_bi);
+
+            for (bi, b) in skel.bones.iter().enumerate() {
+                if bi == breathe_bi {
+                    continue;
+                }
+                let lower = b.name.to_ascii_lowercase();
+                if has_any_kw(&lower, &["head", "neck"]) {
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| 3.2 * amp * (ph - 0.6).sin()),
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["arm", "shoulder", "hand", "wing"]) {
+                    let sign = match classify_bone_side(&lower) {
+                        BoneSide::Right => -1.0,
+                        _ => 1.0,
+                    };
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| {
+                            sign * 4.0 * amp * (ph - 0.9).sin()
+                        }),
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["hair", "cape", "tail", "ribbon", "scarf"]) {
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| 5.5 * amp * (ph - 1.1).sin()),
+                    );
+                    push_anim(&mut animated_set, bi);
+                }
+            }
+            // If only breathe_bi was matched and skeleton has additional generic bones, sway children softly
+            if animated_set.len() == 1 && skel.bones.len() > 1 {
+                for (bi, _) in skel.bones.iter().enumerate().skip(1) {
+                    let lag = 0.45 * (bi as f32);
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| 3.0 * amp * (ph - lag).sin()),
+                    );
+                    push_anim(&mut animated_set, bi);
+                }
+            }
+        }
+        ProceduralAnimKind::Walk => {
+            // 1. Pelvis / torso / root double-frequency 2ω vertical bounce
+            let pelvis_bi = skel
+                .bones
+                .iter()
+                .position(|b| {
+                    has_any_kw(
+                        &b.name.to_ascii_lowercase(),
+                        &["pelvis", "hip", "torso", "body", "chest"],
+                    )
+                })
+                .unwrap_or(0);
+            clip.add_translate(
+                pelvis_bi,
+                sample_periodic_vec2(duration, steps, |ph| (0.0, 4.0 * amp * (2.0 * ph).sin())),
+            );
+            clip.add_rotate(
+                pelvis_bi,
+                sample_periodic_scalar(duration, steps, |ph| 3.5 * amp * ph.sin()),
+            );
+            push_anim(&mut animated_set, pelvis_bi);
+
+            // 2. Legs (strict 180° antiphase L vs R) & Arms (counter-swing opposite to same-side leg)
+            let mut leg_idx_fallback = 0usize;
+            let mut arm_idx_fallback = 0usize;
+            for (bi, b) in skel.bones.iter().enumerate() {
+                if bi == pelvis_bi {
+                    continue;
+                }
+                let lower = b.name.to_ascii_lowercase();
+                if has_any_kw(&lower, &["calf", "shin", "knee", "foot", "ankle"]) {
+                    let side = classify_bone_side(&lower);
+                    let phase_off = match side {
+                        BoneSide::Right => std::f32::consts::PI,
+                        _ => 0.0,
+                    };
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| {
+                            -16.0 * amp * (0.5 - 0.5 * (ph + phase_off - 0.65).cos())
+                        }),
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["leg", "thigh"]) {
+                    let phase_off = match classify_bone_side(&lower) {
+                        BoneSide::Left => 0.0,
+                        BoneSide::Right => std::f32::consts::PI,
+                        BoneSide::Center => {
+                            let off = if leg_idx_fallback.is_multiple_of(2) {
+                                0.0
+                            } else {
+                                std::f32::consts::PI
+                            };
+                            leg_idx_fallback += 1;
+                            off
+                        }
+                    };
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| {
+                            26.0 * amp * (ph + phase_off).sin()
+                        }),
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["arm", "shoulder", "hand"]) {
+                    let phase_off = match classify_bone_side(&lower) {
+                        BoneSide::Left => std::f32::consts::PI,
+                        BoneSide::Right => 0.0,
+                        BoneSide::Center => {
+                            let off = if arm_idx_fallback.is_multiple_of(2) {
+                                std::f32::consts::PI
+                            } else {
+                                0.0
+                            };
+                            arm_idx_fallback += 1;
+                            off
+                        }
+                    };
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| {
+                            20.0 * amp * (ph + phase_off).sin()
+                        }),
+                    );
+                    push_anim(&mut animated_set, bi);
+                } else if has_any_kw(&lower, &["head", "neck"]) {
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| -2.2 * amp * ph.sin()),
+                    );
+                    push_anim(&mut animated_set, bi);
+                }
+            }
+        }
+        ProceduralAnimKind::Sway => {
+            let roots = if let Some(ref cname) = cfg.chain_root {
+                let bi = skel
+                    .find_bone(cname)
+                    .ok_or_else(|| format!("--chain bone '{cname}' not found in skeleton"))?;
+                vec![bi]
+            } else {
+                detect_default_sway_roots(skel)
+            };
+            let phase_lag = 0.75f32;
+            for rbi in roots {
+                let chain = collect_chain_with_depth(skel, rbi);
+                for (bi, depth) in chain {
+                    let deg = (12.0 * amp * (1.0 + 0.35 * depth as f32)).min(55.0);
+                    let lag = (depth as f32) * phase_lag;
+                    clip.add_rotate(
+                        bi,
+                        sample_periodic_scalar(duration, steps, |ph| deg * (ph - lag).sin()),
+                    );
+                    push_anim(&mut animated_set, bi);
+                }
+            }
+        }
+    }
+
+    let animated_bones: Vec<String> = animated_set
+        .iter()
+        .filter_map(|&bi| skel.bones.get(bi).map(|b| b.name.clone()))
+        .collect();
+    let keyframe_count = count_clip_keyframes(&clip);
+    let report = ProceduralAnimReport {
+        clip_name: clip.name.clone(),
+        kind: cfg.kind.as_str().to_string(),
+        duration,
+        amplitude: amp,
+        animated_bones,
+        keyframe_count,
+    };
+    Ok((clip, report))
+}
+
+/// Generate a procedural seamless-loop clip and insert (or replace by name) into `rig.animations`.
+pub fn add_procedural_clip(
+    rig: &mut RigAsset,
+    cfg: &ProceduralAnimConfig,
+) -> Result<ProceduralAnimReport, String> {
+    let (clip, report) = generate_procedural_clip(rig, cfg)?;
+    if let Some(existing) = rig.animations.iter_mut().find(|a| a.name == clip.name) {
+        *existing = clip;
+    } else {
+        rig.animations.push(clip);
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5400,5 +5876,160 @@ mod tests {
         let names: Vec<&str> = sub.animations.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["idle", "run"]);
         assert!(filter_clips(&rig, &["missing_clip"], &[]).is_err());
+    }
+
+    fn make_biped_with_tail_rig() -> RigAsset {
+        let mut s = SkeletonData::new("biped");
+        let root = s.add_bone(BoneData::new("root", None));
+        let pelvis = s.add_bone(BoneData::new("pelvis", Some(root)).with_pos(0.0, 40.0).with_length(20.0));
+        let torso = s.add_bone(BoneData::new("torso", Some(pelvis)).with_pos(0.0, 20.0).with_length(35.0));
+        let _head = s.add_bone(BoneData::new("head", Some(torso)).with_pos(0.0, 35.0).with_length(22.0));
+        let _arm_l = s.add_bone(BoneData::new("arm_l", Some(torso)).with_pos(-16.0, 30.0).with_length(30.0));
+        let _arm_r = s.add_bone(BoneData::new("arm_r", Some(torso)).with_pos(16.0, 30.0).with_length(30.0));
+        let leg_l = s.add_bone(BoneData::new("leg_l", Some(pelvis)).with_pos(-10.0, 0.0).with_length(28.0));
+        let _calf_l = s.add_bone(BoneData::new("calf_l", Some(leg_l)).with_pos(28.0, 0.0).with_length(26.0));
+        let leg_r = s.add_bone(BoneData::new("leg_r", Some(pelvis)).with_pos(10.0, 0.0).with_length(28.0));
+        let _calf_r = s.add_bone(BoneData::new("calf_r", Some(leg_r)).with_pos(28.0, 0.0).with_length(26.0));
+        let t0 = s.add_bone(BoneData::new("tail_0", Some(pelvis)).with_pos(-12.0, 0.0).with_length(20.0));
+        let t1 = s.add_bone(BoneData::new("tail_1", Some(t0)).with_pos(20.0, 0.0).with_length(20.0));
+        let _t2 = s.add_bone(BoneData::new("tail_2", Some(t1)).with_pos(20.0, 0.0).with_length(20.0));
+        s.compute_bind_poses();
+        RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn procedural_idle_is_seamless_loop_and_passes_motion_qa_with_zero_issues() {
+        use crate::eval::audit_motion_qa;
+
+        let mut rig = make_biped_with_tail_rig();
+        let rep = add_procedural_clip(&mut rig, &ProceduralAnimConfig::new(ProceduralAnimKind::Idle))
+            .expect("generate idle");
+        assert!(rep.animated_bones.len() >= 4);
+        assert!(rep.keyframe_count > 30);
+
+        let qa = audit_motion_qa(&rig);
+        assert!(!qa.loop_pop, "idle must have 0 loop pop: {qa:?}");
+        assert!(qa.loop_seam_issues.is_empty());
+        assert!(qa.angular_spikes.is_empty());
+
+        // Exact t=0 vs t=duration closure (< 1e-4)
+        let mut p0 = SkeletonPose::from_data(&rig.skeleton);
+        let mut p1 = SkeletonPose::from_data(&rig.skeleton);
+        let mut non_loop = rig.animations[0].clone();
+        non_loop.looped = false;
+        non_loop.apply(&rig.skeleton, &mut p0, None, ApplyParams { time: 0.0, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        non_loop.apply(&rig.skeleton, &mut p1, None, ApplyParams { time: non_loop.duration, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        p0.update_world_transforms(&rig.skeleton);
+        p1.update_world_transforms(&rig.skeleton);
+        for bi in 0..rig.skeleton.bones.len() {
+            assert!(p0.bones[bi].world_origin().distance(p1.bones[bi].world_origin()) < 1e-4);
+            let dr = shortest_angle_delta_deg(
+                p0.bones[bi].world.world_rotation_x_deg(),
+                p1.bones[bi].world.world_rotation_x_deg(),
+            ).abs();
+            assert!(dr < 1e-4);
+        }
+    }
+
+    #[test]
+    fn procedural_walk_has_exact_180_deg_leg_antiphase_2w_pelvis_bounce_and_zero_loop_pop() {
+        use crate::eval::audit_motion_qa;
+
+        let mut rig = make_biped_with_tail_rig();
+        let rep = add_procedural_clip(&mut rig, &ProceduralAnimConfig::new(ProceduralAnimKind::Walk))
+            .expect("generate walk");
+        assert!(rep.animated_bones.contains(&"leg_l".to_string()));
+        assert!(rep.animated_bones.contains(&"leg_r".to_string()));
+
+        let qa = audit_motion_qa(&rig);
+        assert!(!qa.loop_pop && qa.angular_spikes.is_empty(), "walk QA failed: {qa:?}");
+
+        let leg_l = rig.skeleton.find_bone("leg_l").unwrap();
+        let leg_r = rig.skeleton.find_bone("leg_r").unwrap();
+        let arm_l = rig.skeleton.find_bone("arm_l").unwrap();
+        let arm_r = rig.skeleton.find_bone("arm_r").unwrap();
+        let pelvis = rig.skeleton.find_bone("pelvis").unwrap();
+        let clip = &rig.animations[0];
+
+        // At t = duration/4: leg_l peaks +26°, leg_r troughs -26° (exact 180° antiphase), arms counter-swing
+        let mut p_q = SkeletonPose::from_data(&rig.skeleton);
+        clip.apply(&rig.skeleton, &mut p_q, None, ApplyParams { time: clip.duration * 0.25, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        assert!((p_q.bones[leg_l].rotation + p_q.bones[leg_r].rotation).abs() < 1e-4);
+        assert!(p_q.bones[leg_l].rotation > 20.0);
+        assert!((p_q.bones[arm_l].rotation + p_q.bones[arm_r].rotation).abs() < 1e-4);
+        assert!(p_q.bones[arm_l].rotation < -15.0, "left arm must counter-swing opposite left leg");
+
+        // Double-frequency 2ω pelvis bounce: t=T/8 and t=5T/8 both peak at identical +Y!
+        let mut p1 = SkeletonPose::from_data(&rig.skeleton);
+        let mut p5 = SkeletonPose::from_data(&rig.skeleton);
+        clip.apply(&rig.skeleton, &mut p1, None, ApplyParams { time: clip.duration * 0.125, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        clip.apply(&rig.skeleton, &mut p5, None, ApplyParams { time: clip.duration * 0.625, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None });
+        assert!(p1.bones[pelvis].y > 43.0);
+        assert!((p1.bones[pelvis].y - p5.bones[pelvis].y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn procedural_sway_generates_progressive_phase_lag_traveling_wave_along_bone_chain() {
+        use crate::eval::audit_motion_qa;
+
+        let mut rig = make_biped_with_tail_rig();
+        let mut cfg = ProceduralAnimConfig::new(ProceduralAnimKind::Sway);
+        cfg.chain_root = Some("tail_0".into());
+        let rep = add_procedural_clip(&mut rig, &cfg).expect("generate sway");
+        assert_eq!(rep.animated_bones, vec!["tail_0", "tail_1", "tail_2"]);
+
+        let qa = audit_motion_qa(&rig);
+        assert!(!qa.loop_pop && qa.angular_spikes.is_empty(), "sway QA failed: {qa:?}");
+
+        let clip = &rig.animations[0];
+        let t0 = rig.skeleton.find_bone("tail_0").unwrap();
+        let t1 = rig.skeleton.find_bone("tail_1").unwrap();
+        let t2 = rig.skeleton.find_bone("tail_2").unwrap();
+
+        let peak_time_and_amp = |bi: usize| -> (f32, f32) {
+            let tl = clip.bone_rotate.iter().find(|r| r.bone_index == bi).unwrap();
+            let mut best_t = 0.0f32;
+            let mut best_v = f32::NEG_INFINITY;
+            for kf in &tl.frames {
+                if kf.value > best_v {
+                    best_v = kf.value;
+                    best_t = kf.time;
+                }
+            }
+            (best_t, best_v)
+        };
+        let (pt0, a0) = peak_time_and_amp(t0);
+        let (pt1, a1) = peak_time_and_amp(t1);
+        let (pt2, a2) = peak_time_and_amp(t2);
+        // Progressive phase delay: peak arrives strictly later down the chain, and amplitude grows!
+        assert!(pt0 < pt1 && pt1 < pt2, "expected traveling phase delay pt0={pt0} < pt1={pt1} < pt2={pt2}");
+        assert!(a0 < a1 && a1 < a2, "expected growing chain amplitude a0={a0} < a1={a1} < a2={a2}");
+    }
+
+    #[test]
+    fn procedural_auto_anim_handles_generic_unnamed_skeleton_and_rejects_unknown_chain() {
+        let mut s = SkeletonData::new("prop");
+        let r = s.add_bone(BoneData::new("b0", None));
+        let _c = s.add_bone(BoneData::new("b1", Some(r)).with_length(25.0));
+        s.compute_bind_poses();
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let (clip, rep) = generate_procedural_clip(&rig, &ProceduralAnimConfig::new(ProceduralAnimKind::Idle))
+            .expect("generic idle");
+        assert_eq!(clip.name, "idle");
+        assert_eq!(rep.animated_bones.len(), 2);
+
+        let mut bad = ProceduralAnimConfig::new(ProceduralAnimKind::Sway);
+        bad.chain_root = Some("no_such_bone".into());
+        assert!(generate_procedural_clip(&rig, &bad).is_err());
     }
 }

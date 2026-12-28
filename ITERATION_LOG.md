@@ -580,3 +580,17 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **913 KB** (`935,328 B`, `<= 930 KB`; `__DATA_CONST` held cleanly at `32,768 B`), `release` (full): **1,077 KB** (`1,103,168 B`, `<= 1.12 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **145/145 full tests** (113 unit + 23 E2E integration + 9 stress/fuzz) & **113/113 lite tests** (105 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.19 — Procedural Seamless-Loop Synthesizer (`tendo auto-anim`) & Universal Converter (`tendo convert`) — **150+ Full Tests Milestone!**
+- **Zero-Manual Procedural Seamless-Loop Animation Generator (`generate_procedural_clip`, `add_procedural_clip` + `tendo auto-anim`) (`src/animation.rs`, `src/main.rs`)**:
+  - Synthesizes bit-exact closed-loop (`t=0 == t=duration`, `< 1e-4` world pose delta, 0 `audit_motion_qa` loop-seam pops & 0 angular velocity spikes) procedural clips automatically from bone hierarchy and semantic names (with graceful fallback on unnamed skeletons):
+    - **`idle`**: smooth torso breathing lift + subtle scale pulse + phase-lagged head, arm & secondary chain sway;
+    - **`walk`**: strict 180° antiphase left/right leg stride, counter-swinging left/right arms, lagged knee/calf flexion, and double-frequency `2ω` pelvis vertical bounce;
+    - **`sway`**: traveling sine wave (`phase_k = ωt - k·lag`) with progressive phase delay and growing amplitude along any explicit `--chain <bone>` or auto-detected tail/cape/ribbon/hair bone chain.
+  - Wired CLI `tendo auto-anim <in.tendo|json|skel> --kind idle|walk|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] [--spine-version 3.8|4.2] --out <out.json|skel> [--json]`.
+- **Universal Cross-Format Rig Converter (`tendo convert`) (`src/main.rs`)**:
+  - One-command conversion across `.tendo` DSL, DragonBones 5.5 `*_ske.json`, Spine 4.2 `.json`, classic Spine 3.8.99 `.json` (`--spine-version 3.8`), and compact binary `.skel` with optional lossless `--optimize <tol>` keyframe decimation and exact input/output format, keyframe count, and byte compression-ratio reporting (`--json` or human summary).
+- **Verified Footprint & Tests (150+ Full Tests Milestone!)**:
+  - `release-lite`: **930 KB** (`951,936 B`, `<= 945 KB`), `release` (full): **1,094 KB** (`1,119,760 B`, `<= 1.12 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **151/151 full tests** (117 unit + 25 E2E integration + 9 stress/fuzz) & **117/117 lite tests** (109 unit + 8 stress/fuzz), `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

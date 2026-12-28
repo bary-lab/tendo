@@ -4,7 +4,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tendo::animation::{
-    AnimationState, TrackEntry, bake_physics_to_keyframes, bake_transition_clip, compose_skins,
+    AnimationState, ProceduralAnimConfig, ProceduralAnimKind, TrackEntry, add_procedural_clip,
+    bake_physics_to_keyframes, bake_transition_clip, compose_skins, count_clip_keyframes,
     event_cue_sheet_to_json, export_hitboxes_json, extract_event_cue_sheet, extract_frame_hitboxes,
     filter_clips, format_event_cue_sheet_csv, heal_loop_seam, merge_clips, mirror_rig_x,
     optimize_rig, retarget_animation, retime_clip, scale_rig,
@@ -68,6 +69,8 @@ USAGE:
   tendo bake-physics <in.tendo|json|skel> [--clip <name>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out.json|skel> [--json]
   tendo merge-clips  <base> --from <extra1> [--from <extra2>...] [--overwrite] [--keep <a,b>] [--drop <c>] --out <out.json|skel> [--json]
   tendo auto-weight  <in.tendo|json|skel> --slot <slot> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] --out <out.json|skel> [--json]
+  tendo auto-anim    <in.tendo|json|skel> --kind idle|walk|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out.json|skel> [--json]
+  tendo convert      <in.tendo|json|skel> --out <out.json|skel> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
   tendo rig-svg      <in.tendo|json|skel> [--clip <name>] [--time 0.0] --out <rig.svg>
   tendo events       <in.tendo|json|skel> [--clip <name>] [--fps 60] [--format json|csv]
   tendo hitboxes     <in.tendo|json|skel> [--clip <name>] [--fps 30] [--out hitboxes.json]
@@ -1252,6 +1255,112 @@ fn run_auto_weight(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_auto_anim(args: &[String]) -> Result<(), String> {
+    let input_path = args.first().ok_or(
+        "usage: tendo auto-anim <in> --kind idle|walk|sway [--name <clip>] [--duration 1.2] [--amplitude 1.0] [--chain <bone>] --out <out> [--json]",
+    )?;
+    let kind_str = flag_value(args, "--kind").ok_or("missing --kind idle|walk|sway")?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let kind = ProceduralAnimKind::parse(kind_str)?;
+    let duration = flag_f32(args, "--duration", 1.2);
+    let amplitude = flag_f32(args, "--amplitude", 1.0);
+    let clip_name = flag_value(args, "--name").unwrap_or(kind.as_str()).to_string();
+    let chain_root = flag_value(args, "--chain").map(String::from);
+    let as_json = has_flag(args, "--json");
+    let v38 = parse_spine_v38(args)?;
+
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let mut cfg = ProceduralAnimConfig::new(kind);
+    cfg.clip_name = clip_name;
+    cfg.duration = duration;
+    cfg.amplitude = amplitude;
+    cfg.chain_root = chain_root;
+    let report = add_procedural_clip(&mut rig, &cfg)?;
+    let sz = write_rig_output_ver(&rig, out_path, v38)?;
+    if as_json {
+        println!("{}", report.to_json().to_json_string(true));
+    } else {
+        println!("auto-anim -> {out_path} ({}, {sz} B)", report.format_human());
+    }
+    Ok(())
+}
+
+fn detect_input_format(path: &str) -> &'static str {
+    let p = Path::new(path);
+    match p.extension().and_then(|e| e.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("tendo") => "tendo-dsl",
+        Some(e) if e.eq_ignore_ascii_case("skel") => "spine-skel",
+        Some(e) if e.eq_ignore_ascii_case("json") => {
+            if std::fs::read_to_string(p)
+                .map(|s| s.contains("\"armature\""))
+                .unwrap_or(false)
+            {
+                "dragonbones-5.5"
+            } else {
+                "spine-json"
+            }
+        }
+        _ => "unknown",
+    }
+}
+
+fn run_convert(args: &[String]) -> Result<(), String> {
+    use tendo::json::JsonValue;
+    let input_path = args.first().ok_or(
+        "usage: tendo convert <in.tendo|json|skel> --out <out.json|skel> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]",
+    )?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out <out>")?;
+    let v38 = parse_spine_v38(args)?;
+    let opt_tol: Option<f32> = flag_value(args, "--optimize").and_then(|s| s.parse().ok());
+    let as_json = has_flag(args, "--json");
+
+    let in_fmt = detect_input_format(input_path);
+    let in_bytes = std::fs::metadata(input_path).map(|m| m.len() as usize).unwrap_or(0);
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let keys_before: usize = rig.animations.iter().map(count_clip_keyframes).sum();
+    if let Some(tol) = opt_tol {
+        let (opt, _) = optimize_rig(&rig, tol);
+        rig = opt;
+    }
+    let keys_after: usize = rig.animations.iter().map(count_clip_keyframes).sum();
+    let out_bytes = write_rig_output_ver(&rig, out_path, v38)?;
+    let out_fmt = if Path::new(out_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("skel"))
+    {
+        "spine-4.2-skel"
+    } else if v38 {
+        "spine-3.8-json"
+    } else {
+        "spine-4.2-json"
+    };
+    let ratio = if in_bytes > 0 {
+        out_bytes as f32 / in_bytes as f32
+    } else {
+        1.0
+    };
+
+    if as_json {
+        let jv = JsonValue::obj(vec![
+            ("inputFormat", JsonValue::String(in_fmt.into())),
+            ("outputFormat", JsonValue::String(out_fmt.into())),
+            ("inputBytes", JsonValue::int(in_bytes as i64)),
+            ("outputBytes", JsonValue::int(out_bytes as i64)),
+            ("sizeRatio", JsonValue::num(ratio)),
+            ("keyframesBefore", JsonValue::int(keys_before as i64)),
+            ("keyframesAfter", JsonValue::int(keys_after as i64)),
+        ]);
+        println!("{}", jv.to_json_string(true));
+    } else {
+        println!(
+            "convert {in_fmt} ({in_bytes} B) -> {out_fmt} ({out_bytes} B, {:.1}% of input, keys {keys_before}->{keys_after})",
+            ratio * 100.0
+        );
+    }
+    Ok(())
+}
+
 fn run_rig_svg(args: &[String]) -> Result<(), String> {
     let input_path = args
         .first()
@@ -1835,6 +1944,8 @@ fn main() -> ExitCode {
         "bake-physics" => run_bake_physics(&args[1..]),
         "merge-clips" => run_merge_clips(&args[1..]),
         "auto-weight" => run_auto_weight(&args[1..]),
+        "auto-anim" => run_auto_anim(&args[1..]),
+        "convert" => run_convert(&args[1..]),
         "rig-svg" => run_rig_svg(&args[1..]),
         "events" => run_events(&args[1..]),
         "hitboxes" => run_hitboxes(&args[1..]),

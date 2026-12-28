@@ -2384,3 +2384,184 @@ fn cli_auto_weight_region_to_smooth_skinned_mesh_and_skel_roundtrip_end_to_end()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_auto_anim_idle_walk_sway_passes_motion_qa_and_skel_roundtrip_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::RigAsset;
+    use tendo::constraints::ConstraintRig;
+    use tendo::eval::audit_motion_qa;
+    use tendo::json::parse_json;
+    use tendo::skeleton::{BoneData, SkeletonData};
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4519_auto_anim");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("runner");
+    let root = s.add_bone(BoneData::new("root", None));
+    let pelvis = s.add_bone(BoneData::new("pelvis", Some(root)).with_pos(0.0, 40.0));
+    let torso = s.add_bone(BoneData::new("torso", Some(pelvis)).with_pos(0.0, 20.0));
+    let _head = s.add_bone(BoneData::new("head", Some(torso)).with_pos(0.0, 30.0));
+    let _leg_l = s.add_bone(BoneData::new("leg_l", Some(pelvis)).with_pos(-10.0, 0.0).with_length(30.0));
+    let _leg_r = s.add_bone(BoneData::new("leg_r", Some(pelvis)).with_pos(10.0, 0.0).with_length(30.0));
+    let _arm_l = s.add_bone(BoneData::new("arm_l", Some(torso)).with_pos(-14.0, 24.0).with_length(25.0));
+    let _arm_r = s.add_bone(BoneData::new("arm_r", Some(torso)).with_pos(14.0, 24.0).with_length(25.0));
+    let t0 = s.add_bone(BoneData::new("tail_0", Some(pelvis)).with_length(20.0));
+    let _t1 = s.add_bone(BoneData::new("tail_1", Some(t0)).with_pos(20.0, 0.0).with_length(20.0));
+    s.compute_bind_poses();
+
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    };
+    let in_p = dir.join("runner.json");
+    let step1 = dir.join("runner_walk.skel");
+    let step2 = dir.join("runner_walk_sway.skel");
+    fs::write(&in_p, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    let o1 = Command::new(bin)
+        .args([
+            "auto-anim",
+            in_p.to_str().unwrap(),
+            "--kind",
+            "walk",
+            "--duration",
+            "0.8",
+            "--amplitude",
+            "1.0",
+            "--out",
+            step1.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run auto-anim walk");
+    assert!(o1.status.success(), "auto-anim walk failed: {}", String::from_utf8_lossy(&o1.stderr));
+    let j1 = parse_json(&String::from_utf8_lossy(&o1.stdout)).unwrap();
+    assert_eq!(j1.get("kind").and_then(|v| v.as_str()), Some("walk"));
+
+    let o2 = Command::new(bin)
+        .args([
+            "auto-anim",
+            step1.to_str().unwrap(),
+            "--kind",
+            "sway",
+            "--chain",
+            "tail_0",
+            "--name",
+            "tail_wave",
+            "--out",
+            step2.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run auto-anim sway");
+    assert!(o2.status.success(), "auto-anim sway failed: {}", String::from_utf8_lossy(&o2.stderr));
+
+    let loaded = tendo::spine_skel::import_spine_skel(&fs::read(&step2).unwrap(), "rt").unwrap();
+    assert!(loaded.find_animation("walk").is_some());
+    assert!(loaded.find_animation("tail_wave").is_some());
+    let qa = audit_motion_qa(&loaded);
+    assert!(!qa.loop_pop && qa.angular_spikes.is_empty(), "QA failed: {qa:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_convert_dragonbones_to_skel_and_spine_38_with_optimize_reports_compression_end_to_end() {
+    use std::process::Command;
+    use tendo::json::parse_json;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4519_convert");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // DragonBones 5.5 JSON with collinear intermediate keyframes -> convert to .skel w/ --optimize and Spine 3.8 JSON
+    let db = r#"{
+        "frameRate": 30,
+        "name": "slime_db",
+        "version": "5.5",
+        "armature": [{
+            "type": "Armature",
+            "frameRate": 30,
+            "name": "slime",
+            "aabb": { "x": -32, "y": -32, "width": 64, "height": 64 },
+            "bone": [
+                { "name": "root" },
+                { "name": "body", "parent": "root", "length": 30, "transform": { "x": 0, "y": -10 } }
+            ],
+            "slot": [{ "name": "body_slot", "parent": "body", "displayIndex": 0 }],
+            "skin": [{
+                "name": "",
+                "slot": [{ "name": "body_slot", "display": [{ "name": "slime_tex", "type": "image" }] }]
+            }],
+            "animation": [{
+                "duration": 30,
+                "playTimes": 0,
+                "name": "bounce",
+                "bone": [{
+                    "name": "body",
+                    "rotateFrame": [
+                        { "duration": 10, "tweenEasing": 0, "rotate": 0 },
+                        { "duration": 10, "tweenEasing": 0, "rotate": 10 },
+                        { "duration": 10, "tweenEasing": 0, "rotate": 20 },
+                        { "duration": 0, "rotate": 30 }
+                    ]
+                }]
+            }]
+        }]
+    }"#;
+    let db_p = dir.join("slime_ske.json");
+    let out_skel = dir.join("slime.skel");
+    let out_38 = dir.join("slime_38.json");
+    fs::write(&db_p, db).unwrap();
+
+    let c1 = Command::new(bin)
+        .args([
+            "convert",
+            db_p.to_str().unwrap(),
+            "--optimize",
+            "0.01",
+            "--out",
+            out_skel.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("convert db->skel");
+    assert!(c1.status.success(), "convert failed: {}", String::from_utf8_lossy(&c1.stderr));
+    let j1 = parse_json(&String::from_utf8_lossy(&c1.stdout)).unwrap();
+    assert_eq!(j1.get("inputFormat").and_then(|v| v.as_str()), Some("dragonbones-5.5"));
+    assert_eq!(j1.get("outputFormat").and_then(|v| v.as_str()), Some("spine-4.2-skel"));
+    let in_b = j1.get("inputBytes").and_then(|v| v.as_i64()).unwrap();
+    let out_b = j1.get("outputBytes").and_then(|v| v.as_i64()).unwrap();
+    assert!(out_b > 0 && out_b < in_b, "binary .skel should be much smaller: {out_b} vs {in_b}");
+    let kb = j1.get("keyframesBefore").and_then(|v| v.as_i64()).unwrap();
+    let ka = j1.get("keyframesAfter").and_then(|v| v.as_i64()).unwrap();
+    assert!(ka < kb, "optimize should drop collinear frames: {kb} -> {ka}");
+
+    let c2 = Command::new(bin)
+        .args([
+            "convert",
+            out_skel.to_str().unwrap(),
+            "--spine-version",
+            "3.8",
+            "--out",
+            out_38.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("convert skel->3.8");
+    assert!(c2.status.success(), "convert 3.8 failed: {}", String::from_utf8_lossy(&c2.stderr));
+    let j2 = parse_json(&String::from_utf8_lossy(&c2.stdout)).unwrap();
+    assert_eq!(j2.get("inputFormat").and_then(|v| v.as_str()), Some("spine-skel"));
+    assert_eq!(j2.get("outputFormat").and_then(|v| v.as_str()), Some("spine-3.8-json"));
+    let txt38 = fs::read_to_string(&out_38).unwrap();
+    assert!(txt38.contains("\"3.8.99\""));
+
+    let _ = fs::remove_dir_all(&dir);
+}
