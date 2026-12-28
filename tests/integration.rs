@@ -1231,3 +1231,101 @@ anim cast duration=1.0 loop=false
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_blend_shortest_arc_subtree_mask_and_html5_crossfade_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::{ApplyParams, MixBlend};
+    use tendo::image::RgbaImage;
+    use tendo::math::shortest_angle_delta_deg;
+    use tendo::skeleton::SkeletonPose;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_v459_e2e");
+    let _ = fs::remove_dir_all(&dir);
+    let layers = dir.join("layers");
+    fs::create_dir_all(&layers).unwrap();
+
+    let mut body_img = RgbaImage::new(24, 24);
+    body_img.fill([90, 180, 240, 255]);
+    body_img.save_png(layers.join("body.png")).unwrap();
+
+    let dsl = format!(
+        "rig knight 96x96 fps=30 source={}
+bone root 0,0 len=10
+bone leg parent=root 0,-10 len=20
+bone chest parent=root 0,12 len=16
+bone arm parent=chest 16,0 len=18
+slot body bone=chest layer=body
+anim run duration=0.5 loop=true
+  key leg.rotate 0=-30 0.5=30
+  key arm.rotate 0=170 0.5=170
+anim slash duration=0.5 loop=false
+  key leg.rotate 0=60 0.5=60
+  key arm.rotate 0=-170 0.5=-170
+",
+        layers.to_string_lossy().replace('\\', "/")
+    );
+    let dsl_path = dir.join("knight.tendo");
+    fs::write(&dsl_path, &dsl).unwrap();
+
+    // 1. CLI `tendo blend --from run --to slash --duration 0.25 --fps 40 --mask-bone chest --out blended.skel`
+    let out_skel = dir.join("blended.skel");
+    let b_out = Command::new(bin)
+        .args([
+            "blend",
+            dsl_path.to_str().unwrap(),
+            "--from",
+            "run",
+            "--to",
+            "slash",
+            "--duration",
+            "0.25",
+            "--fps",
+            "40",
+            "--mask-bone",
+            "chest",
+            "--out",
+            out_skel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tendo blend");
+    assert!(b_out.status.success(), "blend failed: {}", String::from_utf8_lossy(&b_out.stderr));
+
+    let rt = tendo::spine_skel::import_spine_skel(&fs::read(&out_skel).unwrap(), "knight_rt").unwrap();
+    let bi = rt.find_animation("run_to_slash").expect("run_to_slash present");
+    let leg_i = rt.skeleton.find_bone("leg").unwrap();
+    let arm_i = rt.skeleton.find_bone("arm").unwrap();
+
+    // Sample midpoint t=0.125: arm crossed ±180° (shortest arc), leg stayed strictly on `run` (-15°)!
+    let mut pose = SkeletonPose::from_data(&rt.skeleton);
+    rt.animations[bi].apply(
+        &rt.skeleton,
+        &mut pose,
+        None,
+        ApplyParams { time: 0.125, alpha: 1.0, blend: MixBlend::Replace, bone_mask: None },
+    );
+    assert!(
+        (pose.bones[arm_i].rotation.abs() - 180.0).abs() < 1e-2,
+        "CLI blended arm midpoint must cross ±180°, got {}",
+        pose.bones[arm_i].rotation
+    );
+    assert!(
+        shortest_angle_delta_deg(pose.bones[leg_i].rotation, -15.0).abs() < 1e-2,
+        "CLI masked leg must stay on run (-15°), got {}",
+        pose.bones[leg_i].rotation
+    );
+
+    // 2. HTML5 preview on multi-anim rig embeds anim selector + Crossfade control (zero CDN!)
+    let html_dir = dir.join("html_out");
+    let h_out = Command::new(bin)
+        .args(["build", dsl_path.to_str().unwrap(), "--out", html_dir.to_str().unwrap(), "--anim", "run", "--fps", "12", "--ssaa", "1", "--formats", "html"])
+        .output()
+        .expect("build html");
+    assert!(h_out.status.success(), "html build failed: {}", String::from_utf8_lossy(&h_out.stderr));
+    let html = fs::read_to_string(html_dir.join("knight_run_preview.html")).unwrap();
+    assert!(html.contains("anim-select") && html.contains("xf-select") && html.contains("\"slash\""));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

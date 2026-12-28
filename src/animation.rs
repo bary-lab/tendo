@@ -1358,20 +1358,103 @@ impl AnimationState {
     }
 }
 
+/// Hierarchical bone mask controlling which bones receive a blended/layered pose
+/// (e.g., upper-body slash layered cleanly over lower-body run).
+#[derive(Debug, Clone, Default)]
+pub struct BoneMask {
+    /// Per-bone inclusion flags (`len == skeleton.bones.len()`). Empty = include all bones.
+    pub included: Vec<bool>,
+}
+
+impl BoneMask {
+    /// Include all bones in the skeleton.
+    pub fn all(bone_count: usize) -> Self {
+        Self {
+            included: vec![true; bone_count],
+        }
+    }
+
+    /// Build a mask including only the explicit bone indices in `indices`.
+    pub fn from_indices(bone_count: usize, indices: &[usize]) -> Self {
+        let mut included = vec![false; bone_count];
+        for &bi in indices {
+            if bi < bone_count {
+                included[bi] = true;
+            }
+        }
+        Self { included }
+    }
+
+    /// Build a hierarchical subtree mask covering `root_bone_name` and ALL of its descendants.
+    pub fn from_subtree(skel: &SkeletonData, root_bone_name: &str) -> Result<Self, String> {
+        let root_idx = skel
+            .find_bone(root_bone_name)
+            .ok_or_else(|| format!("unknown mask bone '{root_bone_name}'"))?;
+        let n = skel.bones.len();
+        let mut included = vec![false; n];
+        for (i, inc) in included.iter_mut().enumerate() {
+            let mut cur = Some(i);
+            let mut guard = 0usize;
+            while let Some(bi) = cur {
+                if bi == root_idx {
+                    *inc = true;
+                    break;
+                }
+                if guard >= n {
+                    break;
+                }
+                guard += 1;
+                cur = skel.bones.get(bi).and_then(|b| b.parent);
+            }
+        }
+        Ok(Self { included })
+    }
+
+    #[inline]
+    pub fn contains(&self, bone_index: usize) -> bool {
+        self.included.is_empty() || self.included.get(bone_index).copied().unwrap_or(false)
+    }
+
+    pub fn indices(&self) -> Vec<usize> {
+        self.included
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &inc)| inc.then_some(i))
+            .collect()
+    }
+}
+
 /// Interpolate `out` smoothly between `from` and `to` at `alpha in [0, 1]`:
-/// shortest-arc bone rotation, linear translation/scale/shear/slot color/two-color/blendshapes/FFD.
+/// strict shortest-arc bone rotation (`[-180°, 180°]`), linear translation/scale/shear/slot color/
+/// two-color/blendshapes/FFD, optionally restricted to bones in `mask`.
 fn blend_poses_shortest_arc(
     out: &mut SkeletonPose,
     from: &SkeletonPose,
     to: &SkeletonPose,
     alpha: f32,
 ) {
+    blend_poses_masked_into(out, from, to, alpha, None, None);
+}
+
+fn blend_poses_masked_into(
+    out: &mut SkeletonPose,
+    from: &SkeletonPose,
+    to: &SkeletonPose,
+    alpha: f32,
+    mask: Option<&BoneMask>,
+    skel: Option<&SkeletonData>,
+) {
     let a = alpha.clamp(0.0, 1.0);
-    for (dst, (b0, b1)) in out
+    for (bi, (dst, (b0, b1))) in out
         .bones
         .iter_mut()
         .zip(from.bones.iter().zip(to.bones.iter()))
+        .enumerate()
     {
+        if mask.is_some_and(|m| !m.contains(bi)) {
+            *dst = b0.clone();
+            continue;
+        }
         dst.x = lerp_f32(b0.x, b1.x, a);
         dst.y = lerp_f32(b0.y, b1.y, a);
         let d_rot = shortest_angle_delta_deg(b0.rotation, b1.rotation);
@@ -1382,11 +1465,21 @@ fn blend_poses_shortest_arc(
         dst.shear_y = lerp_f32(b0.shear_y, b1.shear_y, a);
     }
 
-    for (dst, (s0, s1)) in out
+    for (si, (dst, (s0, s1))) in out
         .slots
         .iter_mut()
         .zip(from.slots.iter().zip(to.slots.iter()))
+        .enumerate()
     {
+        let slot_included = match (mask, skel) {
+            (Some(m), Some(sk)) => sk.slots.get(si).is_none_or(|sd| m.contains(sd.bone_index)),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if !slot_included {
+            *dst = s0.clone();
+            continue;
+        }
         dst.color = s0.color.lerp(s1.color, a);
         dst.dark_color = match (s0.dark_color, s1.dark_color) {
             (Some(d0), Some(d1)) => Some(d0.lerp(d1, a)),
@@ -1444,6 +1537,183 @@ fn blend_poses_shortest_arc(
             out.blendshape_weights.insert(k.clone(), w1 * a);
         }
     }
+}
+
+/// Blend two local poses `a` and `b` at `alpha in [0, 1]` using strict shortest-arc rotation
+/// (`wrap_deg(b - a) in (-180°, 180°]`) and optional hierarchical `BoneMask` layering.
+pub fn blend_local_poses(
+    a: &SkeletonPose,
+    b: &SkeletonPose,
+    alpha: f32,
+    bone_mask: Option<&BoneMask>,
+) -> SkeletonPose {
+    let mut out = a.clone();
+    blend_poses_masked_into(&mut out, a, b, alpha, bone_mask, None);
+    out
+}
+
+/// Blend two poses with skeleton awareness (also blending slots attached to masked bones and
+/// refreshing all world transforms).
+pub fn blend_poses_masked(
+    skel: &SkeletonData,
+    a: &SkeletonPose,
+    b: &SkeletonPose,
+    alpha: f32,
+    bone_mask: Option<&BoneMask>,
+) -> SkeletonPose {
+    let mut out = a.clone();
+    blend_poses_masked_into(&mut out, a, b, alpha, bone_mask, Some(skel));
+    out.update_world_transforms(skel);
+    out
+}
+
+/// Bake a smooth shortest-arc cross-fade (or subtree-masked upper/lower layered blend) between
+/// `from_anim` and `to_anim` over `duration` seconds at `fps` into a standalone Spine-exportable
+/// `AnimationClip` named `out_name`.
+pub fn bake_transition_clip(
+    rig: &RigAsset,
+    from_anim: &str,
+    to_anim: &str,
+    duration: f32,
+    fps: f32,
+    out_name: &str,
+    mask_bone: Option<&str>,
+) -> Result<AnimationClip, String> {
+    let from_idx = rig
+        .find_animation(from_anim)
+        .ok_or_else(|| format!("unknown --from animation '{from_anim}'"))?;
+    let to_idx = rig
+        .find_animation(to_anim)
+        .ok_or_else(|| format!("unknown --to animation '{to_anim}'"))?;
+    let from_clip = &rig.animations[from_idx];
+    let to_clip = &rig.animations[to_idx];
+    let mask = match mask_bone {
+        Some(bn) => Some(BoneMask::from_subtree(&rig.skeleton, bn)?),
+        None => None,
+    };
+
+    let dur = duration.max(1e-3);
+    let steps = ((dur * fps.max(1.0)).round() as usize).max(2);
+    let skel = &rig.skeleton;
+    let n_bones = skel.bones.len();
+    let n_slots = skel.slots.len();
+
+    let mut rot_tracks: Vec<Vec<ScalarKeyframe>> = vec![Vec::with_capacity(steps + 1); n_bones];
+    let mut tr_tracks: Vec<Vec<Vec2Keyframe>> = vec![Vec::with_capacity(steps + 1); n_bones];
+    let mut sc_tracks: Vec<Vec<Vec2Keyframe>> = vec![Vec::with_capacity(steps + 1); n_bones];
+    let mut sh_tracks: Vec<Vec<Vec2Keyframe>> = vec![Vec::with_capacity(steps + 1); n_bones];
+    let mut col_tracks: Vec<Vec<ColorKeyframe>> = vec![Vec::with_capacity(steps + 1); n_slots];
+    let mut prev_rot_deltas: Vec<Option<f32>> = vec![None; n_bones];
+
+    let mut pose_a = SkeletonPose::from_data(skel);
+    let mut pose_b = SkeletonPose::from_data(skel);
+    for k in 0..=steps {
+        let alpha = k as f32 / steps as f32;
+        let t = dur * alpha;
+
+        pose_a.set_to_setup_pose(skel);
+        from_clip.apply(
+            skel,
+            &mut pose_a,
+            None,
+            ApplyParams {
+                time: t,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            },
+        );
+        pose_b.set_to_setup_pose(skel);
+        to_clip.apply(
+            skel,
+            &mut pose_b,
+            None,
+            ApplyParams {
+                time: t,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            },
+        );
+
+        let blended = blend_poses_masked(skel, &pose_a, &pose_b, alpha, mask.as_ref());
+        for (bi, (bp, bd)) in blended.bones.iter().zip(skel.bones.iter()).enumerate() {
+            let raw_rot = shortest_angle_delta_deg(bd.rotation, bp.rotation);
+            // Unwrap consecutive keyframes along the shortest arc so Spine linear interpolation
+            // never flips across ±180°!
+            let unwrapped_rot = match prev_rot_deltas[bi] {
+                Some(prev) => prev + shortest_angle_delta_deg(prev, raw_rot),
+                None => raw_rot,
+            };
+            prev_rot_deltas[bi] = Some(unwrapped_rot);
+            rot_tracks[bi].push(ScalarKeyframe::new(t, unwrapped_rot, Curve::Linear));
+            tr_tracks[bi].push(Vec2Keyframe::new(t, bp.x - bd.x, bp.y - bd.y, Curve::Linear));
+            let sx = if bd.scale_x.abs() > 1e-6 {
+                bp.scale_x / bd.scale_x
+            } else {
+                1.0
+            };
+            let sy = if bd.scale_y.abs() > 1e-6 {
+                bp.scale_y / bd.scale_y
+            } else {
+                1.0
+            };
+            sc_tracks[bi].push(Vec2Keyframe::new(t, sx, sy, Curve::Linear));
+            sh_tracks[bi].push(Vec2Keyframe::new(
+                t,
+                bp.shear_x - bd.shear_x,
+                bp.shear_y - bd.shear_y,
+                Curve::Linear,
+            ));
+        }
+        for (si, sp) in blended.slots.iter().enumerate() {
+            col_tracks[si].push(ColorKeyframe {
+                time: t,
+                color: sp.color,
+                curve: Curve::Linear,
+            });
+        }
+    }
+
+    let mut out = AnimationClip::new(out_name, dur, false);
+    for (bi, frames) in rot_tracks.into_iter().enumerate() {
+        if frames.iter().any(|f| f.value.abs() > 1e-4) {
+            out.add_rotate(bi, frames);
+        }
+    }
+    for (bi, frames) in tr_tracks.into_iter().enumerate() {
+        if frames.iter().any(|f| f.x.abs() > 1e-4 || f.y.abs() > 1e-4) {
+            out.add_translate(bi, frames);
+        }
+    }
+    for (bi, frames) in sc_tracks.into_iter().enumerate() {
+        if frames
+            .iter()
+            .any(|f| (f.x - 1.0).abs() > 1e-4 || (f.y - 1.0).abs() > 1e-4)
+        {
+            out.add_scale(bi, frames);
+        }
+    }
+    for (bi, frames) in sh_tracks.into_iter().enumerate() {
+        if frames.iter().any(|f| f.x.abs() > 1e-4 || f.y.abs() > 1e-4) {
+            out.add_shear(bi, frames);
+        }
+    }
+    for (si, frames) in col_tracks.into_iter().enumerate() {
+        let base = skel.slots[si].color;
+        if frames.iter().any(|f| {
+            (f.color.r - base.r).abs() > 1e-4
+                || (f.color.g - base.g).abs() > 1e-4
+                || (f.color.b - base.b).abs() > 1e-4
+                || (f.color.a - base.a).abs() > 1e-4
+        }) {
+            out.slot_color.push(SlotColorTimeline {
+                slot_index: si,
+                frames,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Complete animated rig asset bundling skeleton, constraints, physics definitions, and clips.
@@ -1965,12 +2235,12 @@ impl OptimizeReport {
 
 /// Exact recursive Ramer-Douglas-Peucker decimation over a contiguous `Curve::Linear` run `[start..=end]`.
 /// Guarantees every dropped frame `k` has interpolation deviation `<= tol` with zero cumulative drift.
-fn rdp_mark_linear_run(
+fn rdp_mark_linear_run<F: Fn(usize, usize, usize) -> f32>(
     start: usize,
     end: usize,
     tol: f32,
     keep: &mut [bool],
-    err_fn: &dyn Fn(usize, usize, usize) -> f32,
+    err_fn: &F,
 ) {
     if end <= start + 1 {
         return;
@@ -1991,19 +2261,19 @@ fn rdp_mark_linear_run(
     }
 }
 
-/// Non-generic keep-mask builder avoiding 6× monomorphization across keyframe types.
-fn build_decimate_mask(
-    n: usize,
+/// Keep-mask builder using zero vtables in `__DATA_CONST`.
+fn build_decimate_mask<F: Fn(usize, usize, usize) -> f32>(
+    curves: &[Curve],
     tol: f32,
-    curve_at: &dyn Fn(usize) -> Curve,
-    err_fn: &dyn Fn(usize, usize, usize) -> f32,
+    err_fn: &F,
 ) -> Vec<bool> {
+    let n = curves.len();
     let mut keep = vec![false; n];
     keep[0] = true;
     keep[n - 1] = true;
 
-    for i in 0..n {
-        if curve_at(i) != Curve::Linear {
+    for (i, &c) in curves.iter().enumerate() {
+        if c != Curve::Linear {
             keep[i] = true;
             if i + 1 < n {
                 keep[i + 1] = true;
@@ -2013,12 +2283,12 @@ fn build_decimate_mask(
 
     let mut i = 0usize;
     while i + 1 < n {
-        if curve_at(i) != Curve::Linear {
+        if curves[i] != Curve::Linear {
             i += 1;
             continue;
         }
         let run_start = i;
-        while i + 1 < n && curve_at(i) == Curve::Linear {
+        while i + 1 < n && curves[i] == Curve::Linear {
             i += 1;
         }
         let run_end = i;
@@ -2040,10 +2310,10 @@ where
     if n <= 2 {
         return;
     }
+    let curves: Vec<Curve> = frames.iter().map(curve_of).collect();
     let keep = build_decimate_mask(
-        n,
+        &curves,
         tol,
-        &|i| curve_of(&frames[i]),
         &|k, a, b| err_fn(&frames[k], &frames[a], &frames[b]),
     );
     let mut idx = 0usize;
@@ -2803,5 +3073,99 @@ mod tests {
             }
         }
         assert!(max_err < 1e-3, "max world matrix error after optimize_rig={max_err}");
+    }
+
+    #[test]
+    fn shortest_arc_blend_boundary_identity_and_subtree_bone_mask_layering() {
+        let mut skel = SkeletonData::new("masked_fighter");
+        let root = skel.add_bone(BoneData::new("root", None).with_length(10.0));
+        let leg = skel.add_bone(BoneData::new("leg", Some(root)).with_pos(0.0, -10.0).with_length(25.0));
+        let chest = skel.add_bone(BoneData::new("chest", Some(root)).with_pos(0.0, 15.0).with_length(20.0));
+        let arm = skel.add_bone(BoneData::new("arm", Some(chest)).with_pos(20.0, 0.0).with_length(22.0));
+        skel.compute_bind_poses();
+
+        // 1. Shortest-arc check: 170° -> -170° MUST cross ±180° at alpha=0.5 (never 0°!)
+        let mut pa = SkeletonPose::from_data(&skel);
+        let mut pb = SkeletonPose::from_data(&skel);
+        pa.bones[arm].rotation = 170.0;
+        pb.bones[arm].rotation = -170.0;
+        pa.bones[leg].rotation = -30.0;
+        pb.bones[leg].rotation = 45.0;
+        pa.bones[chest].x = 2.0;
+        pb.bones[chest].x = 12.0;
+
+        let mid = blend_local_poses(&pa, &pb, 0.5, None);
+        assert!(
+            (mid.bones[arm].rotation.abs() - 180.0).abs() < 1e-4,
+            "170 -> -170 midpoint must be ±180°, got {}",
+            mid.bones[arm].rotation
+        );
+        assert!((mid.bones[chest].x - 7.0).abs() < 1e-5);
+
+        // 2. Exact boundary identities: alpha=0.0 matches A (<1e-5), alpha=1.0 matches B (<1e-5)
+        let b0 = blend_local_poses(&pa, &pb, 0.0, None);
+        let b1 = blend_local_poses(&pa, &pb, 1.0, None);
+        for bi in 0..skel.bones.len() {
+            assert!(shortest_angle_delta_deg(b0.bones[bi].rotation, pa.bones[bi].rotation).abs() < 1e-5);
+            assert!(shortest_angle_delta_deg(b1.bones[bi].rotation, pb.bones[bi].rotation).abs() < 1e-5);
+            assert!((b0.bones[bi].x - pa.bones[bi].x).abs() < 1e-5);
+            assert!((b1.bones[bi].x - pb.bones[bi].x).abs() < 1e-5);
+        }
+
+        // 3. Subtree BoneMask ("chest" covers chest + arm, leaves root & leg 100% clipA!)
+        let upper_mask = BoneMask::from_subtree(&skel, "chest").expect("chest mask");
+        assert!(!upper_mask.contains(root) && !upper_mask.contains(leg));
+        assert!(upper_mask.contains(chest) && upper_mask.contains(arm));
+
+        pa.update_world_transforms(&skel);
+        pb.update_world_transforms(&skel);
+        let layered = blend_poses_masked(&skel, &pa, &pb, 1.0, Some(&upper_mask));
+        // Lower body (leg) world tip is 100% identical to pose A
+        assert!(
+            layered.bones[leg].world_tip(25.0).distance(pa.bones[leg].world_tip(25.0)) < 1e-5,
+            "lower body leg must remain 100% clipA"
+        );
+        // Upper body (arm) takes pose B rotation
+        assert!(shortest_angle_delta_deg(layered.bones[arm].rotation, pb.bones[arm].rotation).abs() < 1e-5);
+
+        // 4. bake_transition_clip produces unwrapped shortest-arc Spine-exportable clip
+        let mut clip_a = AnimationClip::new("run", 0.5, true);
+        clip_a.add_rotate(leg, vec![ScalarKeyframe::new(0.0, -30.0, Curve::Linear), ScalarKeyframe::new(0.5, 30.0, Curve::Linear)]);
+        clip_a.add_rotate(arm, vec![ScalarKeyframe::new(0.0, 170.0, Curve::Linear), ScalarKeyframe::new(0.5, 170.0, Curve::Linear)]);
+        let mut clip_b = AnimationClip::new("slash", 0.5, false);
+        clip_b.add_rotate(leg, vec![ScalarKeyframe::new(0.0, 60.0, Curve::Linear), ScalarKeyframe::new(0.5, 60.0, Curve::Linear)]);
+        clip_b.add_rotate(arm, vec![ScalarKeyframe::new(0.0, -170.0, Curve::Linear), ScalarKeyframe::new(0.5, -170.0, Curve::Linear)]);
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![clip_a, clip_b],
+        };
+        let baked = bake_transition_clip(&rig, "run", "slash", 0.25, 40.0, "run_to_slash", Some("chest"))
+            .expect("bake transition");
+        let mut p_mid = SkeletonPose::from_data(&rig.skeleton);
+        baked.apply(
+            &rig.skeleton,
+            &mut p_mid,
+            None,
+            ApplyParams {
+                time: 0.125,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            },
+        );
+        // At midpoint t=0.125: arm crossed ±180°, leg stayed strictly on clip_a (-15°)!
+        assert!(
+            (p_mid.bones[arm].rotation.abs() - 180.0).abs() < 1e-3,
+            "baked arm midpoint must cross ±180°, got {}",
+            p_mid.bones[arm].rotation
+        );
+        assert!(
+            (p_mid.bones[leg].rotation - (-15.0)).abs() < 1e-3,
+            "masked leg must stay on clip_a (-15°), got {}",
+            p_mid.bones[leg].rotation
+        );
     }
 }

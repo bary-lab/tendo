@@ -454,3 +454,17 @@ Every release below is locally verified with `RUSTFLAGS="-D warnings" cargo test
   - `release-lite`: **930 KB** (`952,352 B`, `<= 935 KB`), `release` (full): **1,094 KB** (`1,120,272 B`, `<= 1.16 MB`).
   - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
   - **111/111 full tests** (89 unit + 13 E2E integration + 9 stress/fuzz) & **89/89 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.
+
+## v4.5.9 — Shortest-Arc Cross-Fade, Subtree `BoneMask` Layering, `tendo blend` & HTML5/WASM Crossfade
+- **Shortest-Arc Pose Blending & Subtree Bone Mask Layering (`src/animation.rs`, `src/main.rs`)**:
+  - Added hierarchical `BoneMask` (`all`, `from_indices`, `from_subtree` automatically covering any root bone and all its descendants), `blend_local_poses`, `blend_poses_masked`, and `bake_transition_clip` with strict shortest-arc rotation wrapping (`(-180°, 180°]` — verified `170° -> -170°` crosses `±180°` at `alpha=0.5` within `< 1e-4`, never spinning 340° through `0°`), continuous rotation unwrapping for Spine-exportable keyframes, and exact `< 1e-5` boundary identities at `alpha=0.0` and `alpha=1.0`.
+  - Wired CLI `tendo blend <in.tendo|json|skel> --from <clipA> --to <clipB> [--duration 0.25] [--fps 30] [--mask-bone <bone>] --out <out.json|skel>`.
+- **WASM Runtime Cross-Fade & Zero-CDN HTML5 Inspector Crossfade (`src/wasm_api.rs`, `src/export.rs`)**:
+  - Added `WasmSession::crossfade`, `WasmSession::set_track_bone_mask`, and `WasmSession::eval_blended_pose` for browser-native smooth clip transitions and upper/lower body layering.
+  - Upgraded the zero-CDN single-file HTML5 inspector with a multi-animation selector (`anim-select`) and adjustable smooth Canvas Crossfade (`xf-select`: `0ms / 150ms / 250ms / 400ms`), eliminating hard-cut visual pops when switching animations or skins.
+- **Binary Footprint Craft**:
+  - Eliminated 6 redundant `&dyn Fn` vtables (`-288 B`) from Mach-O `__DATA_CONST` and deduplicated HTML5 track serialization, holding `release-lite` flat at **930 KB** (`952,416 B`, beating the `<= 935 KB` stretch goal!).
+- **Verified Footprint & Tests**:
+  - `release-lite`: **930 KB** (`952,416 B`, `<= 945 KB`), `release` (full): **1,110 KB** (`1,136,848 B`, `<= 1.16 MB`).
+  - `PRODUCTION_UNWRAP_COUNT=0` across 100% of `src/**/*.rs`.
+  - **114/114 full tests** (91 unit + 14 E2E integration + 9 stress/fuzz) & **91/91 lite tests**, `wasm32-unknown-unknown` check clean, 0 clippy warnings (`needless_range_loop` & `manual_slice_fill`) across `full` & `lite`.

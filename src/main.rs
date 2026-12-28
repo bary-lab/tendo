@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use tendo::animation::{AnimationState, TrackEntry, mirror_rig_x, optimize_rig};
+use tendo::animation::{
+    AnimationState, TrackEntry, bake_transition_clip, mirror_rig_x, optimize_rig,
+};
 use tendo::atlas::unpack_atlas_file;
 use tendo::autorig::infer_auto_rig_from_path;
 use tendo::dsl::{compile_dsl, load_layers_from_source, parse_dsl};
@@ -50,6 +52,7 @@ USAGE:
   tendo inspect      <file.tendo|json|skel> [--atlas <file.atlas>] [--source <layers_or_psd>] [--json]
   tendo diff         <old.tendo|json|skel> <new.tendo|json|skel> [--json]
   tendo mirror       <in.tendo|json|skel> --out <out.json|skel> [--source <layers_or_psd>]
+  tendo blend        <in.tendo|json|skel> --from <clipA> --to <clipB> [--duration 0.25] [--fps 30] [--mask-bone <bone>] --out <out.json|skel>
   tendo optimize     <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--source <layers_or_psd>] [--json]
   tendo atlas-unpack <file.atlas> --out <dir> [--restore-offsets]
   tendo psd-unpack   <in.psd> --out <dir>
@@ -799,22 +802,44 @@ fn run_mirror(args: &[String]) -> Result<(), String> {
     let (rig, _) = load_rig_for_inspection(input_path, args)?;
     let mirrored = mirror_rig_x(&rig);
     let sz = write_rig_output(&mirrored, out_path)?;
-    println!(
-        "mirror -> {} ({} bones, {} anims, {:.1} KB)",
-        out_path,
-        mirrored.skeleton.bones.len(),
-        mirrored.animations.len(),
-        sz as f64 / 1024.0
-    );
+    println!("mirror -> {out_path} ({sz} B)");
+    Ok(())
+}
+
+fn run_blend(args: &[String]) -> Result<(), String> {
+    let input_path = args
+        .first()
+        .ok_or("usage: tendo blend <in> --from <A> --to <B> [--duration 0.25] [--fps 30] [--mask-bone <bone>] --out <out>")?;
+    let from_anim = flag_value(args, "--from").ok_or("missing --from")?;
+    let to_anim = flag_value(args, "--to").ok_or("missing --to")?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out")?;
+    let duration: f32 = flag_value(args, "--duration")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.25);
+    let fps: f32 = flag_value(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30.0);
+    let mask_bone = flag_value(args, "--mask-bone");
+    let default_name = format!("{from_anim}_to_{to_anim}");
+    let out_name = flag_value(args, "--name").unwrap_or(&default_name);
+
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let clip = bake_transition_clip(&rig, from_anim, to_anim, duration, fps, out_name, mask_bone)?;
+    if let Some(existing) = rig.animations.iter_mut().find(|a| a.name == clip.name) {
+        *existing = clip;
+    } else {
+        rig.animations.push(clip);
+    }
+    let sz = write_rig_output(&rig, out_path)?;
+    println!("blend -> {out_path} ({out_name}, {sz} B)");
     Ok(())
 }
 
 fn run_optimize(args: &[String]) -> Result<(), String> {
     let input_path = args
         .first()
-        .ok_or("usage: tendo optimize <in.tendo|json|skel> --out <out.json|skel> [--tolerance 0.001] [--json]")?;
-    let out_path = flag_value(args, "--out")
-        .ok_or("missing --out <out.json|skel> argument for `tendo optimize`")?;
+        .ok_or("usage: tendo optimize <in> --out <out> [--tolerance 0.001] [--json]")?;
+    let out_path = flag_value(args, "--out").ok_or("missing --out")?;
     let tol: f32 = flag_value(args, "--tolerance")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.001);
@@ -825,12 +850,7 @@ fn run_optimize(args: &[String]) -> Result<(), String> {
     if as_json {
         println!("{}", report.to_json().to_json_string(true));
     } else {
-        println!(
-            "optimize -> {} ({}, {:.1} KB)",
-            out_path,
-            report.format_human(),
-            sz as f64 / 1024.0
-        );
+        println!("optimize -> {out_path} ({}, {sz} B)", report.format_human());
     }
     Ok(())
 }
@@ -1180,13 +1200,7 @@ fn run_atlas_unpack(args: &[String]) -> Result<(), String> {
     let out_dir = flag_value(args, "--out").unwrap_or("./atlas_layers");
     let restore_offsets = has_flag(args, "--restore-offsets");
     let report = unpack_atlas_file(atlas_path, out_dir, restore_offsets)?;
-    println!(
-        "unpacked {} regions across {} page(s) (restore_offsets={}) -> {} (+ manifest.json)",
-        report.entries.len(),
-        report.page_count,
-        report.restore_offsets,
-        out_dir
-    );
+    println!("atlas-unpack -> {out_dir} ({} regions)", report.entries.len());
     Ok(())
 }
 
@@ -1269,6 +1283,7 @@ fn main() -> ExitCode {
         "inspect" => run_inspect(&args[1..]),
         "diff" => run_diff(&args[1..]),
         "mirror" => run_mirror(&args[1..]),
+        "blend" => run_blend(&args[1..]),
         "optimize" => run_optimize(&args[1..]),
         "atlas-unpack" => run_atlas_unpack(&args[1..]),
         #[cfg(feature = "psd")]

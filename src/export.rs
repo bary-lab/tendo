@@ -610,6 +610,8 @@ pub struct HtmlParamPanel {
     pub overlays: Vec<HtmlFrameOverlay>,
     /// Optional Named Skin selector tracks (`default` + custom skins).
     pub skins: Vec<HtmlSkinTrack>,
+    /// Optional multi-animation selector tracks (enables live Crossfade switching in HTML5).
+    pub anims: Vec<HtmlSkinTrack>,
     /// Optional timed Animation Events that fire floating toasts + live event log entries.
     pub events: Vec<HtmlAnimEvent>,
 }
@@ -850,6 +852,44 @@ pub fn build_html_inspector_bundle(
         }
     }
 
+    // Multi-animation tracks (up to 4 clips for smooth Crossfade switching in HTML5 inspector)
+    let mut anims = Vec::new();
+    if rig.animations.len() > 1 {
+        anims.push(HtmlSkinTrack {
+            name: clip.name.clone(),
+            frame_offset: 0,
+            frame_count: n_frames,
+        });
+        for (other_i, other) in rig.animations.iter().enumerate() {
+            if other_i == anim_idx || anims.len() >= 4 {
+                continue;
+            }
+            let off = all_frames.len();
+            let on_frames = ((other.duration * fps.max(1.0)).round() as usize).clamp(4, 120);
+            let mut ost = AnimationState::default();
+            ost.set_track(TrackEntry::new(0, other_i));
+            let (oposes, _) = rig.bake_sequence(&ost, other.duration, on_frames, 1, false);
+            let oframes = render_sequence_parallel(
+                &rig.skeleton,
+                &oposes,
+                atlas,
+                cfg,
+                Some(&rig.constraints),
+                None,
+                None,
+            );
+            for op in &oposes {
+                overlays.push(extract_html_frame_overlay(&rig.skeleton, op, cfg));
+            }
+            all_frames.extend(oframes);
+            anims.push(HtmlSkinTrack {
+                name: other.name.clone(),
+                frame_offset: off,
+                frame_count: on_frames,
+            });
+        }
+    }
+
     // 2.5D ParamRig sliders / 2D parameter grid
     let mut panel = HtmlParamPanel {
         anim_frame_count: n_frames,
@@ -857,6 +897,7 @@ pub fn build_html_inspector_bundle(
         sliders_1d: Vec::new(),
         overlays,
         skins,
+        anims,
         events: extract_html_anim_events(clip, n_frames),
     };
 
@@ -1110,25 +1151,26 @@ pub fn generate_html_preview_with_params(
         JsonValue::Null
     };
 
-    let skins_json = if let Some(panel) = params
-        && !panel.skins.is_empty()
-    {
-        JsonValue::Array(
-            panel
-                .skins
-                .iter()
-                .map(|sk| {
-                    JsonValue::obj(vec![
-                        ("name", JsonValue::String(sk.name.clone())),
-                        ("off", JsonValue::int(sk.frame_offset as i64)),
-                        ("cnt", JsonValue::int(sk.frame_count as i64)),
-                    ])
-                })
-                .collect(),
-        )
-    } else {
-        JsonValue::Null
+    let serialize_tracks = |tracks: &[HtmlSkinTrack]| -> JsonValue {
+        if tracks.is_empty() {
+            JsonValue::Null
+        } else {
+            JsonValue::Array(
+                tracks
+                    .iter()
+                    .map(|tr| {
+                        JsonValue::obj(vec![
+                            ("name", JsonValue::String(tr.name.clone())),
+                            ("off", JsonValue::int(tr.frame_offset as i64)),
+                            ("cnt", JsonValue::int(tr.frame_count as i64)),
+                        ])
+                    })
+                    .collect(),
+            )
+        }
     };
+    let skins_json = params.map_or(JsonValue::Null, |p| serialize_tracks(&p.skins));
+    let anims_json = params.map_or(JsonValue::Null, |p| serialize_tracks(&p.anims));
 
     let events_json = if let Some(panel) = params
         && !panel.events.is_empty()
@@ -1164,6 +1206,7 @@ pub fn generate_html_preview_with_params(
         ("params", params_json),
         ("overlays", overlays_json),
         ("skins", skins_json),
+        ("anims", anims_json),
         ("events", events_json),
     ])
     .to_json_string(false);
@@ -1219,10 +1262,9 @@ button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}
 <header>
   <h1>{safe_title}</h1>
   <div class="hdr-right">
-    <div class="grp" id="skin-grp" style="display:none">
-      <span class="lbl">Skin</span>
-      <select id="skin-select"></select>
-    </div>
+    <div class="grp" id="anim-grp" style="display:none"><span class="lbl">Anim</span><select id="anim-select"></select></div>
+    <div class="grp" id="xf-grp"><span class="lbl">Crossfade</span><select id="xf-select"><option value="0">0ms</option><option value="150">150ms</option><option value="250" selected>250ms</option><option value="400">400ms</option></select></div>
+    <div class="grp" id="skin-grp" style="display:none"><span class="lbl">Skin</span><select id="skin-select"></select></div>
     <span class="badge" id="meta-info"></span>
   </div>
 </header>
@@ -1286,10 +1328,13 @@ const cv=document.getElementById("cv"),ctx=cv.getContext("2d"),stage=document.ge
 const scrub=document.getElementById("scrub"),statusEl=document.getElementById("status"),btnPlay=document.getElementById("btn-play");
 const metaInfo=document.getElementById("meta-info"),evtToast=document.getElementById("evt-toast"),evtLog=document.getElementById("evt-log");
 const img=new Image();
-let animN=META.animCount||META.frames.length,skinOff=0;
+let animN=META.animCount||META.frames.length,skinOff=0,xfPrev=-1,xfT=0,xfDur=0.25;
 let playing=true,curFrame=0,lastEvtFrame=-1,paramFrame=null,curFps=META.fps||60,zoom=1,accum=0,lastTs=0,toastTimer=0;
 let showBones=false,showMesh=false,showWarp=false,showHitbox=false,showPoints=false,showOnion=false;
 const ghostCv=document.createElement("canvas"),ghostCtx=ghostCv.getContext("2d");
+const xfSel=document.getElementById("xf-select");
+xfSel.onchange=()=>{{xfDur=(parseInt(xfSel.value,10)||0)/1000;}};
+function startXfade(prevIdx){{if(xfDur>0){{xfPrev=prevIdx;xfT=0;}}else{{xfPrev=-1;}}}}
 scrub.max=Math.max(0,animN-1);
 metaInfo.textContent=META.frameWidth+"x"+META.frameHeight+" | "+animN+" anim frames | Atlas "+META.sheetWidth+"x"+META.sheetHeight;
 const fpsPresets=[...new Set([12,24,30,60,{default_fps}])].sort((a,b)=>a-b);
@@ -1307,6 +1352,18 @@ document.querySelectorAll("#bg-grp button").forEach(b=>{{
     document.querySelectorAll("#bg-grp button").forEach(x=>x.classList.toggle("active",x===b));
   }};
 }});
+if(META.anims&&META.anims.length){{
+  const ag=document.getElementById("anim-grp"),asel=document.getElementById("anim-select");
+  ag.style.display="flex";
+  META.anims.forEach((an,i)=>{{const o=document.createElement("option");o.value=i;o.textContent=an.name;asel.appendChild(o);}});
+  asel.onchange=()=>{{
+    const prevIdx=skinOff+curFrame;
+    const an=META.anims[parseInt(asel.value,10)||0];
+    skinOff=an.off||0;animN=an.cnt||animN;
+    scrub.max=Math.max(0,animN-1);curFrame=0;paramFrame=null;lastEvtFrame=-1;
+    startXfade(prevIdx);draw();
+  }};
+}}
 if(META.skins&&META.skins.length){{
   const sg=document.getElementById("skin-grp"),sel=document.getElementById("skin-select");
   sg.style.display="flex";
@@ -1315,9 +1372,11 @@ if(META.skins&&META.skins.length){{
     opt.value=i;opt.textContent=sk.name;sel.appendChild(opt);
   }});
   sel.onchange=()=>{{
+    const prevIdx=skinOff+curFrame;
     const sk=META.skins[parseInt(sel.value,10)||0];
     skinOff=sk.off||0;animN=sk.cnt||animN;
-    scrub.max=Math.max(0,animN-1);curFrame=curFrame%animN;paramFrame=null;draw();
+    scrub.max=Math.max(0,animN-1);curFrame=curFrame%animN;paramFrame=null;
+    startXfade(prevIdx);draw();
   }};
 }}
 if((META.overlays&&META.overlays.length)||animN>1){{
@@ -1450,7 +1509,14 @@ function draw(){{
     drawOnionGhost(skinOff+(curFrame+2)%animN,"#ff48c4",0.13);
     drawOnionGhost(skinOff+(curFrame+1)%animN,"#ff48c4",0.26);
   }}
-  ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);
+  if(xfPrev>=0&&xfDur>0&&xfT<xfDur){{
+    const p=Math.max(0,Math.min(1,xfT/xfDur));
+    const pf=META.frames[Math.max(0,Math.min(META.frames.length-1,xfPrev))];
+    ctx.save();ctx.globalAlpha=1-p;ctx.drawImage(img,pf.x,pf.y,pf.w,pf.h,0,0,cv.width,cv.height);
+    ctx.globalAlpha=p;ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);ctx.restore();
+  }}else{{
+    ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);
+  }}
   drawOverlay(safeIdx);
   if(paramFrame===null)fireEventsForFrame(curFrame);
   scrub.value=curFrame;
@@ -1509,18 +1575,22 @@ window.addEventListener("keydown",e=>{{
   else if(e.code==="ArrowRight"){{paramFrame=null;setPlaying(false);curFrame=(curFrame+1)%animN;lastEvtFrame=-1;draw();}}
 }});
 function tick(ts){{
-  if(lastTs&&playing){{
+  if(lastTs){{
     const dt=(ts-lastTs)/1000;
-    accum+=dt;
-    const step=1/Math.max(1,curFps);
-    if(accum>=step){{
-      const adv=Math.floor(accum/step);
-      accum-=adv*step;
-      const next=(curFrame+adv)%animN;
-      if(next<curFrame)lastEvtFrame=-1;
-      curFrame=next;
-      draw();
+    let dirty=false;
+    if(xfPrev>=0&&xfDur>0){{xfT+=dt;dirty=true;if(xfT>=xfDur)xfPrev=-1;}}
+    if(playing){{
+      accum+=dt;
+      const step=1/Math.max(1,curFps);
+      if(accum>=step){{
+        const adv=Math.floor(accum/step);
+        accum-=adv*step;
+        const next=(curFrame+adv)%animN;
+        if(next<curFrame)lastEvtFrame=-1;
+        curFrame=next;dirty=true;
+      }}
     }}
+    if(dirty)draw();
   }}
   lastTs=ts;
   requestAnimationFrame(tick);
@@ -2038,6 +2108,7 @@ mod html_tests {
                     frame_count: 4,
                 },
             ],
+            anims: vec![],
             events: vec![HtmlAnimEvent {
                 frame: 2,
                 time: 0.35,
@@ -2058,6 +2129,8 @@ mod html_tests {
         assert!(html.contains("ov-hitbox"));
         assert!(html.contains("ov-points"));
         assert!(html.contains("ov-onion"));
+        assert!(html.contains("xf-select"));
+        assert!(html.contains("anim-select"));
         assert!(html.contains("setLineDash"));
         assert!(html.contains("face_cage"));
         assert!(html.contains("skin-select"));

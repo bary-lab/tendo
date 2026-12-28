@@ -7,7 +7,10 @@
 
 use std::collections::HashMap;
 
-use crate::animation::{AnimationState, EventKeyframe, RigAsset, TrackEntry};
+use crate::animation::{
+    AnimationState, ApplyParams, BoneMask, EventKeyframe, MixBlend, RigAsset, TrackEntry,
+    blend_poses_masked,
+};
 use crate::atlas::TextureAtlas;
 use crate::constraints::ConstraintRig;
 use crate::eval::inspect_rig_with_atlas;
@@ -114,6 +117,80 @@ impl WasmSession {
         self.state
             .set_animation_with_mix(track, &self.rig.animations, name, mix_duration)
             .is_some()
+    }
+
+    /// Smoothly cross-fade `track` into `anim_name` over `mix_duration` seconds (shortest-arc).
+    pub fn crossfade(&mut self, track: usize, anim_name: &str, mix_duration: f32) -> bool {
+        self.set_animation(track, anim_name, mix_duration)
+    }
+
+    /// Restrict `track` to a hierarchical bone subtree rooted at `root_bone_name` (`None` clears mask).
+    pub fn set_track_bone_mask(
+        &mut self,
+        track: usize,
+        root_bone_name: Option<&str>,
+    ) -> Result<(), String> {
+        let mask_indices = match root_bone_name {
+            Some(bn) => Some(BoneMask::from_subtree(&self.rig.skeleton, bn)?.indices()),
+            None => None,
+        };
+        if let Some(tr) = self.state.tracks.iter_mut().find(|t| t.track_index == track) {
+            tr.bone_mask = mask_indices;
+        }
+        Ok(())
+    }
+
+    /// Directly evaluate a shortest-arc blended pose between `from_anim` (`from_time`) and
+    /// `to_anim` (`to_time`) at weight `alpha in [0, 1]` with optional subtree `mask_bone`,
+    /// writing the result into `self.pose` (ready for `render_rgba_frame` / hitbox / point queries).
+    pub fn eval_blended_pose(
+        &mut self,
+        from_anim: &str,
+        to_anim: &str,
+        from_time: f32,
+        to_time: f32,
+        alpha: f32,
+        mask_bone: Option<&str>,
+    ) -> Result<(), String> {
+        let fi = self
+            .rig
+            .find_animation(from_anim)
+            .ok_or_else(|| format!("unknown animation '{from_anim}'"))?;
+        let ti = self
+            .rig
+            .find_animation(to_anim)
+            .ok_or_else(|| format!("unknown animation '{to_anim}'"))?;
+        let mask = match mask_bone {
+            Some(bn) => Some(BoneMask::from_subtree(&self.rig.skeleton, bn)?),
+            None => None,
+        };
+        let mut pa = SkeletonPose::from_data(&self.rig.skeleton);
+        self.rig.animations[fi].apply(
+            &self.rig.skeleton,
+            &mut pa,
+            None,
+            ApplyParams {
+                time: from_time,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            },
+        );
+        let mut pb = SkeletonPose::from_data(&self.rig.skeleton);
+        self.rig.animations[ti].apply(
+            &self.rig.skeleton,
+            &mut pb,
+            None,
+            ApplyParams {
+                time: to_time,
+                alpha: 1.0,
+                blend: MixBlend::Replace,
+                bone_mask: None,
+            },
+        );
+        self.pose = blend_poses_masked(&self.rig.skeleton, &pa, &pb, alpha, mask.as_ref());
+        self.constraints.apply_all(&self.rig.skeleton, &mut self.pose);
+        Ok(())
     }
 
     /// Set a Live2D 2.5D parameter value (e.g., `"ParamAngleX"`, `"ParamAngleY"`, `"ParamBreath"`).
@@ -498,5 +575,48 @@ mod tests {
         // arm x=30 + point local x=12 -> world x=42, rotation=25
         assert!((pt0.get("x").and_then(|v| v.as_f64()).unwrap() - 42.0).abs() < 1e-3);
         assert!((pt0.get("rotation").and_then(|v| v.as_f64()).unwrap() - 25.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn wasm_session_crossfade_and_eval_blended_pose_shortest_arc_and_mask() {
+        use crate::animation::{AnimationClip, Curve, ScalarKeyframe};
+        use crate::math::shortest_angle_delta_deg;
+        use crate::skeleton::{BoneData, SkeletonData};
+
+        let mut skel = SkeletonData::new("wasm_blend");
+        let root = skel.add_bone(BoneData::new("root", None).with_length(10.0));
+        let leg = skel.add_bone(BoneData::new("leg", Some(root)).with_length(20.0));
+        let chest = skel.add_bone(BoneData::new("chest", Some(root)).with_length(18.0));
+        let arm = skel.add_bone(BoneData::new("arm", Some(chest)).with_length(16.0));
+        skel.compute_bind_poses();
+
+        let mut run = AnimationClip::new("run", 1.0, true);
+        run.add_rotate(leg, vec![ScalarKeyframe::new(0.0, -25.0, Curve::Linear)]);
+        run.add_rotate(arm, vec![ScalarKeyframe::new(0.0, 170.0, Curve::Linear)]);
+
+        let mut slash = AnimationClip::new("slash", 1.0, false);
+        slash.add_rotate(leg, vec![ScalarKeyframe::new(0.0, 50.0, Curve::Linear)]);
+        slash.add_rotate(arm, vec![ScalarKeyframe::new(0.0, -170.0, Curve::Linear)]);
+
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: vec![run, slash],
+        };
+        let mut session = WasmSession::from_rig(rig, TextureAtlas::empty("e.png"), 32, 32);
+
+        // 1. Direct shortest-arc masked blend: arm crosses ±180°, leg stays strictly on `run` (-25°)!
+        session
+            .eval_blended_pose("run", "slash", 0.0, 0.0, 0.5, Some("chest"))
+            .expect("eval_blended_pose");
+        assert!((session.pose.bones[arm].rotation.abs() - 180.0).abs() < 1e-4);
+        assert!(shortest_angle_delta_deg(session.pose.bones[leg].rotation, -25.0).abs() < 1e-5);
+
+        // 2. Live crossfade + track bone mask stepping
+        assert!(session.crossfade(0, "slash", 0.4));
+        session.set_track_bone_mask(0, Some("chest")).expect("mask");
+        session.step(0.2);
+        assert!((session.pose.bones[arm].rotation.abs() - 180.0).abs() < 1e-3);
     }
 }
