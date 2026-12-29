@@ -46,8 +46,8 @@ use tendo::renderer::{
     render_sequence_parallel,
 };
 use tendo::skinning::{
-    CapsuleWeightConfig, TightMeshConfig, auto_weight_rig_slot, optimize_rig_tight_meshes,
-    parse_subdivide_spec, trace_alpha_hull_mesh,
+    CapsuleWeightConfig, TightMeshConfig, audit_skinning_qa, auto_weight_rig_slot,
+    fix_mesh_weights, optimize_rig_tight_meshes, parse_subdivide_spec, trace_alpha_hull_mesh,
 };
 use tendo::spine_io::{
     export_spine_38_json, export_spine_bundle_versioned, export_spine_json_value,
@@ -57,61 +57,12 @@ use tendo::svg_io::{SvgImportConfig, export_svg_layers_to_dir, import_svg_file};
 
 #[inline(never)]
 fn print_help() {
-    println!(
-        "tendo v{} — Pure-Rust AI-Native Headless 2D Skeletal Mesh & Animation Engine
-(<in> accepts .tendo|.json|.skel; <out> accepts .json|.skel; most rig cmds support --spine-version 3.8|4.2 --json)
-
-USAGE:
-  tendo build        <in> --out <dir> [--source <dir|psd>] [--anim <n>] [--skin <A,B>] [--fps 60] [--ssaa 2] [--motion-blur 1] [--onion-skin 0..3] [--autocrop] [--sheet-format texturepacker|aseprite|all] [--formats spine,skel,sheet,godot,unity,css,html,apng,gif,mp4,contact,wireframe] [--autofix]
-  tendo auto-rig     <dir|psd> --out <rig.tendo> [--name <n>] [--fps 60]
-  tendo import-svg   <in.svg> --out <dir> [--size 512] [--auto-rig] [--rig-out <rig.tendo>] [--fps 60]
-  tendo lipsync      <in.wav> --out <out.tendo|json> [--fps 60] [--slot mouth] [--jaw <bone>] [--anim lipsync]
-  tendo render-spine <in.json|skel> --atlas <a.atlas> --out <dir> [--anim <n>] [--skin <A,B>] [--fps 60] [--onion-skin 0..3] [--autocrop] [--sheet-format ...] [--formats ...] [--autofix]
-  tendo eval         <rig.tendo> [--source <dir|psd>] [--autofix] [--json]
-  tendo inspect      <in> [--atlas <a.atlas>] [--source <dir|psd>] [--json]
-  tendo validate     <file|dir> [--max-draw-calls <N>] [--strict] [--json]
-  tendo diff         <old> <new> [--json]
-  tendo mirror       <in> --out <out> [--source <dir|psd>]
-  tendo blend        <in> --from <A> --to <B> [--duration 0.25] [--fps 30] [--mask-bone <b>] --out <out>
-  tendo skin-bake    <in> --skins <A,B,...> [--name combined] [--prune] --out <out>
-  tendo optimize     <in> --out <out> [--tolerance 0.001] [--json]
-  tendo retime       <in> [--clip <n>] [--speed <f>|--duration <s>] [--reverse] [--heal-loop] --out <out>
-  tendo retarget     <src> --onto <dst> [--clip <n>] [--map <a=b,...>] [--scale-translations] --out <out>
-  tendo scale        <in> --factor <0.5> [--atlas <a.atlas>] --out <out>
-  tendo bake-physics <in> [--clip <n>] [--fps 30] [--warmup 2] [--tolerance 0.05] [--strip-physics] --out <out>
-  tendo bake-ik      <in> [--clip <n>] [--fps 30] [--tolerance 0.05] [--strip-ik] --out <out>
-  tendo bake-all     <in> [--clip <n>] [--fps 30] [--warmup 2] [--tolerance 0.05] --out <out>
-  tendo merge-clips  <base> --from <extra>... [--overwrite] [--keep <a,b>] [--drop <c>] --out <out>
-  tendo auto-weight  <in> --slot <s> --bones <b1,b2,...> [--subdivide 4x8] [--falloff 2.5] [--max-influences 4] --out <out>
-  tendo auto-anim    <in> --kind idle|walk|run|jump|attack|sway [--name <c>] [--duration 1.2] [--amplitude 1.0] [--chain <b>] --out <out>
-  tendo prune        <in> [--keep-dead-bones] [--keep-empty-slots] [--keep-unused-events] --out <out>
-  tendo slice        <in> --clip <n> --start <s> --end <s> --name <new> [--only] --out <out>
-  tendo concat       <in> --clips <a,b,c> [--crossfade 0.0] --name <combo> [--only] --out <out>
-  tendo additive     <in> --base <clip> --overlay <clip> [--weight 1.0] [--ref-time <s>] [--fps 30] --name <n> [--only] --out <out>
-  tendo fmt          <file.tendo> [--check] [-w|--write]
-  tendo pose         <in> --clip <n> --time <s> [--name <p>] [--out <out>] [--png <p.png> --autocrop]
-  tendo sheet        <in> [--clips a,b] [--fps 24] [--size 256] [--autocrop] [--bleed <px>] [--premultiply] [--format all|aseprite|texturepacker|godot|unity] --out <dir>
-  tendo rename       <in> [--bones a=b] [--slots a=b] [--clips a=b] [--skins a=b] --out <out>
-  tendo batch        <in_dir> --out <out_dir> [--prune] [--optimize <tol>] [--scale <f>] [--format json|skel] [--json]
-  tendo atlas-fix    <in.png> --out <out.png> [--bleed 2] [--premultiply]
-  tendo atlas-repack <in> --atlas <in.atlas> --out <out.atlas> [--padding 2] [--bleed 0] [--premultiply] [--json]
-  tendo trace-mesh   <in.png> [--threshold 10] [--padding 2] [--max-verts 10] [--out mesh.json] [--json]
-  tendo tight-mesh   <in> --atlas <a.atlas> [--threshold 10] [--padding 2] [--max-verts 10] [--min-savings 10] --out <out>
-  tendo budget       <file|dir> [--atlas <a.atlas>] [--max-vram-kb <N>] [--max-ram-kb <N>] [--json]
-  tendo codegen      <in> --lang rust|ts|csharp|gdscript [--name <Prefix>] [--out <file>]
-  tendo convert      <in> --out <out.json|skel|tendo> [--spine-version 3.8|4.2] [--optimize <tol>] [--json]
-  tendo rig-svg      <in> [--clip <n>] [--time 0.0] --out <rig.svg>
-  tendo events       <in> [--clip <n>] [--fps 60] [--format json|csv]
-  tendo hitboxes     <in> [--clip <n>] [--fps 30] [--out hitboxes.json]
-  tendo atlas-unpack <a.atlas> --out <dir> [--restore-offsets]
-  tendo psd-unpack   <in.psd> --out <dir>
-  tendo psd-pack     <png_dir> --out <out.psd>
-  tendo showcase     <ronin|leviathan|lumina|all> --out <dir> [--fps 60] [--media]
-  tendo bench        [--frames 120] [--size 512]
-  tendo mcp          Start Slim 5-tool JSON-RPC 2.0 MCP Server over stdio
-  tendo --version | --help",
-        env!("CARGO_PKG_VERSION")
-    );
+    const CLI_HELP_DEFLATE: &[u8] = include_bytes!("assets/cli_help.deflate");
+    if let Ok(raw) = miniz_oxide::inflate::decompress_to_vec(CLI_HELP_DEFLATE)
+        && let Ok(tmpl) = String::from_utf8(raw)
+    {
+        println!("{}", tmpl.replace("__VER__", env!("CARGO_PKG_VERSION")));
+    }
 }
 
 #[inline(never)]
@@ -197,7 +148,124 @@ fn json_one_or_array(mut vals: Vec<tendo::json::JsonValue>) -> tendo::json::Json
 
 #[inline(never)]
 fn write_text_file(path: &str, text: &str) -> Result<(), String> {
-    std::fs::write(path, text).map_err(|e| format!("write {path}: {e}"))
+    fs_write_bytes(Path::new(path), text.as_bytes())
+}
+
+#[inline(never)]
+fn fs_read_str(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+#[inline(never)]
+fn fs_read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+#[inline(never)]
+fn fs_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+#[inline(never)]
+fn fs_mkdir(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()))
+}
+
+#[inline(never)]
+fn fs_mkdir_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs_mkdir(parent)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn want_fmt(formats: &str, k: &str) -> bool {
+    formats.split(',').any(|f| f.trim().eq_ignore_ascii_case(k))
+}
+
+#[inline(never)]
+fn out_file(out_p: &Path, prefix: &str, suffix: &str) -> std::path::PathBuf {
+    out_p.join(format!("{prefix}{suffix}"))
+}
+
+#[inline(never)]
+fn print_json(v: &tendo::json::JsonValue) {
+    println!("{}", v.to_json_string(true));
+}
+
+#[inline(never)]
+fn collect_rigs_or_err(target: &str) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut files = Vec::new();
+    collect_rig_files(Path::new(target), &mut files)?;
+    if files.is_empty() {
+        Err(format!("no .tendo/.json/.skel rig files found in '{target}'"))
+    } else {
+        Ok(files)
+    }
+}
+
+#[inline(never)]
+fn load_dsl_with_source(
+    dsl_path: &str,
+    args: &[String],
+) -> Result<(tendo::animation::RigAsset, tendo::atlas::TextureAtlas), String> {
+    let dsl_text = fs_read_str(Path::new(dsl_path))?;
+    let spec = parse_dsl(&dsl_text)?;
+    let src_str = flag_value(args, "--source")
+        .or(spec.source.as_deref())
+        .ok_or("missing artwork source: set `source=...` in DSL or pass --source <dir|psd>")?;
+    let layers = load_layers_from_source(Path::new(src_str))?;
+    compile_dsl(&spec, &layers)
+}
+
+#[inline(never)]
+fn maybe_autofix(
+    rig: &mut tendo::animation::RigAsset,
+    atlas: &tendo::atlas::TextureAtlas,
+    autofix: bool,
+    tag: &str,
+) {
+    if autofix {
+        let rep = evaluate_and_autofix(rig, atlas, 16);
+        println!(
+            "[{tag} --autofix] score={}/100 passed={} fixes={}",
+            rep.score,
+            rep.passed,
+            rep.fixes_applied.len()
+        );
+    }
+}
+
+#[inline(never)]
+fn finish_gate_cmd(
+    as_json: bool,
+    checked: usize,
+    failed: usize,
+    results: Vec<tendo::json::JsonValue>,
+    print_summary: bool,
+    fail_label: &str,
+) -> Result<(), String> {
+    if as_json {
+        let mut o = tendo::json::JsonObj::new();
+        o.bool("passed", failed == 0)
+            .int("checked", checked as i64)
+            .int("failed", failed as i64)
+            .kv("results", tendo::json::JsonValue::Array(results));
+        print_json(&o.finish());
+    } else if print_summary {
+        println!(
+            "validate summary: {}/{checked} passed ({failed} failed)",
+            checked - failed
+        );
+    }
+    if failed > 0 {
+        Err(format!("{fail_label}: {failed}/{checked} failed"))
+    } else {
+        Ok(())
+    }
 }
 
 #[inline(never)]
@@ -212,7 +280,7 @@ fn finish_rig_cmd(
 ) -> Result<(), String> {
     let sz = write_rig_output_ver(rig, out_path, v38)?;
     if as_json {
-        println!("{}", json.to_json_string(true));
+        print_json(&json);
     } else {
         println!("{cmd} -> {out_path} ({human}, {sz} B)");
     }
@@ -271,35 +339,18 @@ fn run_build(args: &[String]) -> Result<(), String> {
         };
         (r, a)
     } else {
-        let dsl_text =
-            std::fs::read_to_string(dsl_path).map_err(|e| format!("read {dsl_path}: {e}"))?;
-        let spec = parse_dsl(&dsl_text)?;
-        let src_str = flag_value(args, "--source")
-            .or(spec.source.as_deref())
-            .ok_or("missing artwork source: set `source=...` in DSL or pass --source <dir|psd>")?;
-        let layers = load_layers_from_source(Path::new(src_str))?;
-        compile_dsl(&spec, &layers)?
+        load_dsl_with_source(dsl_path, args)?
     };
     if let Some(skin_spec) = flag_value(args, "--skin") {
         apply_skin_flag(&mut rig, skin_spec)?;
     }
 
-    if autofix {
-        let rep = evaluate_and_autofix(&mut rig, &atlas, 16);
-        println!(
-            "[eval --autofix] score={}/100 passed={} fixes={}",
-            rep.score,
-            rep.passed,
-            rep.fixes_applied.len()
-        );
-    }
+    maybe_autofix(&mut rig, &atlas, autofix, "eval");
 
     let out_p = Path::new(out_dir);
-    std::fs::create_dir_all(out_p).map_err(|e| format!("mkdir {out_dir}: {e}"))?;
+    fs_mkdir(out_p)?;
 
-    let want = |k: &str| formats.split(',').any(|f| f.trim().eq_ignore_ascii_case(k));
-
-    if want("spine") {
+    if want_fmt(formats, "spine") {
         let v38 = parse_spine_v38(args)?;
         export_spine_bundle_versioned(&rig, &atlas, out_p, &rig.skeleton.name, v38)?;
         println!(
@@ -309,7 +360,7 @@ fn run_build(args: &[String]) -> Result<(), String> {
             rig.skeleton.name
         );
     }
-    if want("skel") {
+    if want_fmt(formats, "skel") {
         let sz = export_spine_skel_bundle(&rig, &atlas, out_p, &rig.skeleton.name)?;
         println!(
             "  exported Spine 4.2 binary -> {}/{}.skel ({} KB)",
@@ -379,14 +430,14 @@ fn export_clip_outputs(
 ) -> Result<(), String> {
     let clip = &rig.animations[anim_idx];
     let prefix = format!("{stem}_{}", clip.name);
-    let want = |k: &str| opts.formats.split(',').any(|f| f.trim().eq_ignore_ascii_case(k));
+    let fmts = opts.formats;
     let out_p = opts.out_p;
 
-    if want("contact") || want("wireframe") {
+    if want_fmt(fmts, "contact") || want_fmt(fmts, "wireframe") {
         let mut st = AnimationState::default();
         st.set_track(TrackEntry::new(0, anim_idx));
         let (poses, trails) = rig.bake_sequence(&st, clip.duration, 8, 2, true);
-        if want("contact") {
+        if want_fmt(fmts, "contact") {
             let frames = render_sequence_parallel(
                 &rig.skeleton,
                 &poses,
@@ -404,13 +455,13 @@ fn export_clip_outputs(
                 opts.onion_skin,
                 clip.looped,
             );
-            let p = out_p.join(format!("{prefix}_contact.png"));
+            let p = out_file(out_p, &prefix, "_contact.png");
             sheet.save_png(&p)?;
             if opts.verbose {
                 println!("  exported Contact Sheet -> {}", p.display());
             }
         }
-        if want("wireframe") {
+        if want_fmt(fmts, "wireframe") {
             let ov = DebugOverlayConfig::all();
             let frames = render_sequence_parallel(
                 &rig.skeleton,
@@ -427,7 +478,7 @@ fn export_clip_outputs(
                 &format!("{title} [CDT + BONES]"),
                 8.0 / clip.duration,
             );
-            let p = out_p.join(format!("{prefix}_wireframe.png"));
+            let p = out_file(out_p, &prefix, "_wireframe.png");
             sheet.save_png(&p)?;
             if opts.verbose {
                 println!("  exported Wireframe Sheet -> {}", p.display());
@@ -435,16 +486,10 @@ fn export_clip_outputs(
         }
     }
 
-    let need_seq = want("sheet")
-        || opts.sheet_fmt.is_some()
-        || want("godot")
-        || want("unity")
-        || want("css")
-        || want("html")
-        || want("seq")
-        || want("apng")
-        || want("gif")
-        || want("mp4");
+    let need_seq = opts.sheet_fmt.is_some()
+        || ["sheet", "godot", "unity", "css", "html", "seq", "apng", "gif", "mp4"]
+            .iter()
+            .any(|k| want_fmt(fmts, k));
     if !need_seq {
         return Ok(());
     }
@@ -476,7 +521,7 @@ fn export_clip_outputs(
         )
     };
 
-    if want("sheet") || opts.sheet_fmt.is_some() {
+    if want_fmt(fmts, "sheet") || opts.sheet_fmt.is_some() {
         export_cli_sheet_formats(
             &frames,
             opts.fps as f32,
@@ -485,12 +530,12 @@ fn export_clip_outputs(
             &prefix,
             out_p,
             opts.sheet_fmt,
-            want("sheet"),
+            want_fmt(fmts, "sheet"),
         )?;
     }
-    if want("godot") {
-        let gpng = out_p.join(format!("{prefix}_spritesheet.png"));
-        let gtres = out_p.join(format!("{prefix}_spriteframes.tres"));
+    if want_fmt(fmts, "godot") {
+        let gpng = out_file(out_p, &prefix, "_spritesheet.png");
+        let gtres = out_file(out_p, &prefix, "_spriteframes.tres");
         let (sw, sh) = export_godot_spriteframes_tres(
             &frames,
             8,
@@ -505,19 +550,19 @@ fn export_clip_outputs(
             println!("  exported Godot 4 -> {} ({sw}x{sh})", gtres.display());
         }
     }
-    if want("unity") {
-        let upng = out_p.join(format!("{prefix}_spritesheet.png"));
-        let umeta = out_p.join(format!("{prefix}_spritesheet.png.meta"));
+    if want_fmt(fmts, "unity") {
+        let upng = out_file(out_p, &prefix, "_spritesheet.png");
+        let umeta = out_file(out_p, &prefix, "_spritesheet.png.meta");
         let (sw, sh) =
             export_unity_sprite_meta(&frames, 8, &prefix, opts.autocrop, &upng, &umeta)?;
         if opts.verbose {
             println!("  exported Unity 2D -> {} ({sw}x{sh})", umeta.display());
         }
     }
-    if want("css") {
-        let cpng = out_p.join(format!("{prefix}_strip.png"));
-        let ccss = out_p.join(format!("{prefix}.css"));
-        let chtm = out_p.join(format!("{prefix}_css.html"));
+    if want_fmt(fmts, "css") {
+        let cpng = out_file(out_p, &prefix, "_strip.png");
+        let ccss = out_file(out_p, &prefix, ".css");
+        let chtm = out_file(out_p, &prefix, "_css.html");
         let cls = format!("{stem}-{}", clip.name);
         let (sw, sh) = export_css_sprite_animation(
             &frames,
@@ -534,8 +579,8 @@ fn export_clip_outputs(
             println!("  exported CSS -> {} ({sw}x{sh})", ccss.display());
         }
     }
-    if want("html") {
-        let hpath = out_p.join(format!("{prefix}_preview.html"));
+    if want_fmt(fmts, "html") {
+        let hpath = out_file(out_p, &prefix, "_preview.html");
         let (all_frames, panel) = build_html_inspector_bundle(
             rig,
             atlas,
@@ -556,27 +601,29 @@ fn export_clip_outputs(
             println!("  exported HTML5 -> {} ({:.1} KB)", hpath.display(), sz as f64 / 1024.0);
         }
     }
-    let onion_frames = if opts.onion_skin > 0 && (want("seq") || want("apng") || want("gif")) {
+    let onion_frames = if opts.onion_skin > 0
+        && (want_fmt(fmts, "seq") || want_fmt(fmts, "apng") || want_fmt(fmts, "gif"))
+    {
         Some(apply_onion_skin_sequence(&frames, opts.onion_skin, clip.looped))
     } else {
         None
     };
     let media_frames = onion_frames.as_deref().unwrap_or(&frames);
-    if want("seq") {
-        let dir = out_p.join(format!("{prefix}_frames"));
+    if want_fmt(fmts, "seq") {
+        let dir = out_file(out_p, &prefix, "_frames");
         export_png_sequence(media_frames, &dir)?;
     }
     #[cfg(feature = "apng")]
-    if want("apng") {
-        export_apng_file(media_frames, opts.fps, out_p.join(format!("{prefix}.apng")))?;
+    if want_fmt(fmts, "apng") {
+        export_apng_file(media_frames, opts.fps, out_file(out_p, &prefix, ".apng"))?;
     }
     #[cfg(feature = "gif")]
-    if want("gif") {
-        export_gif_file(media_frames, opts.fps, out_p.join(format!("{prefix}.gif")))?;
+    if want_fmt(fmts, "gif") {
+        export_gif_file(media_frames, opts.fps, out_file(out_p, &prefix, ".gif"))?;
     }
     #[cfg(feature = "mp4")]
-    if want("mp4") {
-        export_video_ffmpeg(&frames, opts.fps, out_p.join(format!("{prefix}.mp4")))?;
+    if want_fmt(fmts, "mp4") {
+        export_video_ffmpeg(&frames, opts.fps, out_file(out_p, &prefix, ".mp4"))?;
     }
     Ok(())
 }
@@ -598,30 +645,19 @@ fn run_render_spine(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("spine_rig");
     let mut rig = if json_path.ends_with(".skel") {
-        let bytes = std::fs::read(json_path).map_err(|e| format!("read {json_path}: {e}"))?;
-        import_spine_skel(&bytes, stem)?
+        import_spine_skel(&fs_read_bytes(Path::new(json_path))?, stem)?
     } else {
-        let json_text =
-            std::fs::read_to_string(json_path).map_err(|e| format!("read {json_path}: {e}"))?;
-        tendo::spine_io::import_spine_json(&json_text, stem)?
+        tendo::spine_io::import_spine_json(&fs_read_str(Path::new(json_path))?, stem)?
     };
     if let Some(skin_spec) = flag_value(args, "--skin") {
         apply_skin_flag(&mut rig, skin_spec)?;
     }
     let atlas = tendo::atlas::TextureAtlas::load_spine_atlas(atlas_path)?;
 
-    if autofix {
-        let rep = evaluate_and_autofix(&mut rig, &atlas, 16);
-        println!(
-            "[render-spine eval --autofix] score={}/100 passed={} fixes={}",
-            rep.score,
-            rep.passed,
-            rep.fixes_applied.len()
-        );
-    }
+    maybe_autofix(&mut rig, &atlas, autofix, "render-spine eval");
 
     let out_p = Path::new(out_dir);
-    std::fs::create_dir_all(out_p).map_err(|e| format!("mkdir {out_dir}: {e}"))?;
+    fs_mkdir(out_p)?;
 
     let anim_idx = flag_value(args, "--anim")
         .and_then(|n| rig.find_animation(n))
@@ -727,7 +763,7 @@ fn run_lipsync(args: &[String]) -> Result<(), String> {
     let jaw = flag_value(args, "--jaw");
     let anim = flag_value(args, "--anim").unwrap_or("lipsync");
 
-    let wav_bytes = std::fs::read(wav_path).map_err(|e| format!("read {wav_path}: {e}"))?;
+    let wav_bytes = fs_read_bytes(Path::new(wav_path))?;
     let cfg = LipSyncConfig {
         clip_name: anim.into(),
         fps,
@@ -738,17 +774,13 @@ fn run_lipsync(args: &[String]) -> Result<(), String> {
     };
     let res = generate_lipsync_clip(&wav_bytes, &cfg)?;
     let out_p = Path::new(out_path);
-    if let Some(parent) = out_p.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir lipsync out: {e}"))?;
-    }
+    fs_mkdir_parent(out_p)?;
     let payload = if out_path.ends_with(".json") {
         lipsync_to_json(&res).to_json_string(true)
     } else {
         lipsync_to_tendo_dsl(&res, anim, slot, jaw)
     };
-    std::fs::write(out_p, payload).map_err(|e| format!("write {out_path}: {e}"))?;
+    fs_write_bytes(out_p, payload.as_bytes())?;
     println!(
         "lipsync -> {} ({:.2}s, {} frames @ {:.0}fps, {} vowel tracks)",
         out_path,
@@ -765,13 +797,7 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     let autofix = has_flag(args, "--autofix");
     let as_json = has_flag(args, "--json");
 
-    let dsl_text = std::fs::read_to_string(dsl_path).map_err(|e| format!("read {dsl_path}: {e}"))?;
-    let spec = parse_dsl(&dsl_text)?;
-    let src_str = flag_value(args, "--source")
-        .or(spec.source.as_deref())
-        .ok_or("missing artwork source")?;
-    let layers = load_layers_from_source(Path::new(src_str))?;
-    let (mut rig, atlas) = compile_dsl(&spec, &layers)?;
+    let (mut rig, atlas) = load_dsl_with_source(dsl_path, args)?;
 
     let report = if autofix {
         evaluate_and_autofix(&mut rig, &atlas, 16)
@@ -780,7 +806,7 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     };
 
     if as_json {
-        println!("{}", report.to_json().to_json_string(true));
+        print_json(&report.to_json());
     } else {
         println!(
             "tendo eval: score={}/100 passed={} issues={} fixes={}",
@@ -803,6 +829,7 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     }
 }
 
+#[inline(never)]
 fn load_rig_for_inspection(
     input_path: &str,
     args: &[String],
@@ -817,21 +844,15 @@ fn load_rig_for_inspection(
 
     match ext.as_str() {
         "skel" => {
-            let bytes = std::fs::read(p).map_err(|e| format!("read {input_path}: {e}"))?;
-            let rig = import_spine_skel(&bytes, stem)?;
-            let atlas = resolve_inspect_atlas(args, p);
-            Ok((rig, atlas))
+            let rig = import_spine_skel(&fs_read_bytes(p)?, stem)?;
+            Ok((rig, resolve_inspect_atlas(args, p)))
         }
         "json" => {
-            let text = std::fs::read_to_string(p).map_err(|e| format!("read {input_path}: {e}"))?;
-            let rig = tendo::spine_io::import_spine_json(&text, stem)?;
-            let atlas = resolve_inspect_atlas(args, p);
-            Ok((rig, atlas))
+            let rig = tendo::spine_io::import_spine_json(&fs_read_str(p)?, stem)?;
+            Ok((rig, resolve_inspect_atlas(args, p)))
         }
         _ => {
-            let dsl_text =
-                std::fs::read_to_string(p).map_err(|e| format!("read {input_path}: {e}"))?;
-            let spec = parse_dsl(&dsl_text)?;
+            let spec = parse_dsl(&fs_read_str(p)?)?;
             let src_opt = flag_value(args, "--source").or(spec.source.as_deref());
             let (layers, has_layers) = if let Some(s) = src_opt
                 && Path::new(s).exists()
@@ -852,7 +873,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let (rig, atlas_opt) = load_rig_for_inspection(input_path, args)?;
     let info = inspect_rig_with_atlas(&rig, atlas_opt.as_ref());
     if as_json {
-        println!("{}", info.to_json().to_json_string(true));
+        print_json(&info.to_json());
     } else {
         print!("{}", info.format_human());
     }
@@ -873,7 +894,7 @@ fn run_diff(args: &[String]) -> Result<(), String> {
     let (new_rig, _) = load_rig_for_inspection(positional[1], &[])?;
     let d = diff_rigs(&old_rig, &new_rig);
     if as_json {
-        println!("{}", d.to_json().to_json_string(true));
+        print_json(&d.to_json());
     } else {
         print!("{}", d.format_human());
     }
@@ -884,27 +905,24 @@ fn write_rig_output(rig: &tendo::animation::RigAsset, out_path: &str) -> Result<
     write_rig_output_ver(rig, out_path, false)
 }
 
+#[inline(never)]
 fn write_rig_output_ver(
     rig: &tendo::animation::RigAsset,
     out_path: &str,
     v38: bool,
 ) -> Result<usize, String> {
     let out_p = Path::new(out_path);
-    if let Some(parent) = out_p.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir out: {e}"))?;
-    }
+    fs_mkdir_parent(out_p)?;
     if out_path.ends_with(".skel") {
         if v38 {
             return Err("--spine-version 3.8 only supports JSON output (.json)".into());
         }
         let bytes = export_spine_skel(rig);
-        std::fs::write(out_p, &bytes).map_err(|e| format!("write {out_path}: {e}"))?;
+        fs_write_bytes(out_p, &bytes)?;
         Ok(bytes.len())
     } else if out_path.ends_with(".tendo") {
         let dsl = export_tendo_dsl(rig);
-        std::fs::write(out_p, dsl.as_bytes()).map_err(|e| format!("write {out_path}: {e}"))?;
+        fs_write_bytes(out_p, dsl.as_bytes())?;
         Ok(dsl.len())
     } else {
         let json = if v38 {
@@ -912,7 +930,7 @@ fn write_rig_output_ver(
         } else {
             export_spine_json_value(rig).to_json_string(true)
         };
-        std::fs::write(out_p, json.as_bytes()).map_err(|e| format!("write {out_path}: {e}"))?;
+        fs_write_bytes(out_p, json.as_bytes())?;
         Ok(json.len())
     }
 }
@@ -1448,7 +1466,7 @@ fn run_fmt(args: &[String]) -> Result<(), String> {
     let path = req_input(args, "fmt")?;
     let check = has_flag(args, "--check");
     let write = has_flag(args, "-w") || has_flag(args, "--write");
-    let orig = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let orig = fs_read_str(Path::new(path))?;
     let formatted = format_tendo_dsl(&orig)?;
     if check {
         if orig == formatted {
@@ -1549,7 +1567,6 @@ fn parse_kv_pairs(raw: &str, flag: &str) -> Result<Vec<(String, String)>, String
     Ok(out)
 }
 
-#[inline(never)]
 fn run_sheet(args: &[String]) -> Result<(), String> {
     let input_path = req_input(args, "sheet")?;
     let out_dir = flag_req(args, "--out")?;
@@ -1590,7 +1607,6 @@ fn run_sheet(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[inline(never)]
 fn run_rename(args: &[String]) -> Result<(), String> {
     let input_path = req_input(args, "rename")?;
     let out_path = flag_req(args, "--out")?;
@@ -1616,7 +1632,26 @@ fn run_rename(args: &[String]) -> Result<(), String> {
     )
 }
 
-#[inline(never)]
+fn run_fix_weights(args: &[String]) -> Result<(), String> {
+    let input_path = req_input(args, "fix-weights")?;
+    let out_path = flag_req(args, "--out")?;
+    let max_inf = flag_usize(args, "--max-influences", 4).max(1);
+    let as_json = has_flag(args, "--json");
+    let v38 = parse_spine_v38(args)?;
+
+    let (mut rig, _) = load_rig_for_inspection(input_path, args)?;
+    let summary = fix_mesh_weights(&mut rig, max_inf);
+    finish_rig_cmd(
+        "fix-weights",
+        &rig,
+        out_path,
+        v38,
+        as_json,
+        summary.to_json(),
+        &summary.format_human(),
+    )
+}
+
 fn run_tight_mesh(args: &[String]) -> Result<(), String> {
     let input_path = req_input(args, "tight-mesh")?;
     let out_path = flag_req(args, "--out")?;
@@ -1645,7 +1680,6 @@ fn run_tight_mesh(args: &[String]) -> Result<(), String> {
     )
 }
 
-#[inline(never)]
 fn run_atlas_repack(args: &[String]) -> Result<(), String> {
     let input_path = req_input(args, "atlas-repack")?;
     let out_atlas = flag_req(args, "--out")?;
@@ -1687,7 +1721,6 @@ fn run_atlas_repack(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[inline(never)]
 fn run_atlas_fix(args: &[String]) -> Result<(), String> {
     let in_png = req_input(args, "atlas-fix")?;
     let out_png = flag_req(args, "--out")?;
@@ -1715,7 +1748,6 @@ fn run_atlas_fix(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[inline(never)]
 fn run_trace_mesh(args: &[String]) -> Result<(), String> {
     let in_png = req_input(args, "trace-mesh")?;
     let threshold = flag_usize(args, "--threshold", 10).min(255) as u8;
@@ -1745,7 +1777,6 @@ fn run_trace_mesh(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[inline(never)]
 fn run_batch(args: &[String]) -> Result<(), String> {
     use std::time::Instant;
     use tendo::json::JsonValue;
@@ -1762,13 +1793,9 @@ fn run_batch(args: &[String]) -> Result<(), String> {
     let v38 = parse_spine_v38(args)?;
     let as_json = has_flag(args, "--json");
 
-    let mut files = Vec::new();
-    collect_rig_files(Path::new(in_dir), &mut files)?;
-    if files.is_empty() {
-        return Err(format!("no .tendo/.json/.skel rig files found in '{in_dir}'"));
-    }
+    let files = collect_rigs_or_err(in_dir)?;
     let out_p = Path::new(out_dir);
-    std::fs::create_dir_all(out_p).map_err(|e| format!("mkdir {out_dir}: {e}"))?;
+    fs_mkdir(out_p)?;
 
     let ext = if fmt.eq_ignore_ascii_case("json") { "json" } else { "skel" };
     let mut used_stems: Vec<(String, usize)> = Vec::new();
@@ -1817,20 +1844,7 @@ fn run_batch(args: &[String]) -> Result<(), String> {
             let qa = audit_motion_qa(&rig);
             let budget = estimate_rig_budget(&rig, atlas.as_ref());
             let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
-            Ok(JsonValue::obj(vec![
-                ("input", JsonValue::String(fstr.clone())),
-                ("output", JsonValue::String(target_str.clone())),
-                ("ok", JsonValue::Bool(true)),
-                ("elapsedMs", JsonValue::num(elapsed_ms)),
-                ("keysBefore", JsonValue::int(keys_before as i64)),
-                ("keysAfter", JsonValue::int(keys_after as i64)),
-                ("prunedBones", JsonValue::int(pruned_bones as i64)),
-                ("outBytes", JsonValue::int(out_bytes as i64)),
-                ("drawCalls", JsonValue::int(dc.estimated_draw_calls as i64)),
-                ("ramBytes", JsonValue::int(budget.total_ram_bytes as i64)),
-                ("vramRgba8Bytes", JsonValue::int(budget.vram_rgba8_bytes as i64)),
-                ("qaIssues", JsonValue::int((qa.loop_seam_issues.len() + qa.angular_spikes.len()) as i64)),
-            ]))
+            Ok({ let mut __o = tendo::json::JsonObj::new(); __o.str("input", &fstr); __o.str("output", &target_str); __o.bool("ok", true); __o.num("elapsedMs", elapsed_ms); __o.int("keysBefore", keys_before as i64); __o.int("keysAfter", keys_after as i64); __o.int("prunedBones", pruned_bones as i64); __o.int("outBytes", out_bytes as i64); __o.int("drawCalls", dc.estimated_draw_calls as i64); __o.int("ramBytes", budget.total_ram_bytes as i64); __o.int("vramRgba8Bytes", budget.vram_rgba8_bytes as i64); __o.int("qaIssues", (qa.loop_seam_issues.len() + qa.angular_spikes.len()) as i64); __o.finish() })
         })();
 
         match step {
@@ -1847,28 +1861,15 @@ fn run_batch(args: &[String]) -> Result<(), String> {
                 if !as_json {
                     println!("[FAIL] {fstr} | {err}");
                 }
-                results.push(JsonValue::obj(vec![
-                    ("input", JsonValue::String(fstr)),
-                    ("ok", JsonValue::Bool(false)),
-                    ("elapsedMs", JsonValue::num(elapsed_ms)),
-                    ("error", JsonValue::String(err)),
-                ]));
+                results.push({ let mut __o = tendo::json::JsonObj::new(); __o.kv("input", JsonValue::String(fstr)); __o.bool("ok", false); __o.num("elapsedMs", elapsed_ms); __o.kv("error", JsonValue::String(err)); __o.finish() });
             }
         }
     }
 
-    let summary = JsonValue::obj(vec![
-        ("passed", JsonValue::Bool(fail_count == 0)),
-        ("total", JsonValue::int(files.len() as i64)),
-        ("succeeded", JsonValue::int(ok_count as i64)),
-        ("failed", JsonValue::int(fail_count as i64)),
-        ("elapsedMs", JsonValue::num(t_total.elapsed().as_secs_f32() * 1000.0)),
-        ("results", JsonValue::Array(results)),
-    ]);
+    let summary = { let mut __o = tendo::json::JsonObj::new(); __o.bool("passed", fail_count == 0); __o.int("total", files.len() as i64); __o.int("succeeded", ok_count as i64); __o.int("failed", fail_count as i64); __o.num("elapsedMs", t_total.elapsed().as_secs_f32() * 1000.0); __o.kv("results", JsonValue::Array(results)); __o.finish() };
     let report_json = summary.to_json_string(true);
     let report_path = out_p.join("batch_report.json");
-    std::fs::write(&report_path, &report_json)
-        .map_err(|e| format!("write {}: {e}", report_path.display()))?;
+    fs_write_bytes(&report_path, report_json.as_bytes())?;
     if as_json {
         println!("{report_json}");
     } else {
@@ -1886,17 +1887,12 @@ fn run_batch(args: &[String]) -> Result<(), String> {
 }
 
 fn run_budget(args: &[String]) -> Result<(), String> {
-    use tendo::json::JsonValue;
     let target = req_input(args, "budget")?;
     let max_vram_kb = flag_opt_f32(args, "--max-vram-kb");
     let max_ram_kb = flag_opt_f32(args, "--max-ram-kb");
     let as_json = has_flag(args, "--json");
 
-    let mut files = Vec::new();
-    collect_rig_files(Path::new(target), &mut files)?;
-    if files.is_empty() {
-        return Err(format!("no .tendo/.json/.skel rig files found in '{target}'"));
-    }
+    let files = collect_rigs_or_err(target)?;
 
     let mut failed = 0usize;
     let mut results = Vec::with_capacity(files.len());
@@ -1932,30 +1928,16 @@ fn run_budget(args: &[String]) -> Result<(), String> {
                 println!("       - {v}");
             }
         }
-        results.push(JsonValue::obj(vec![
-            ("file", JsonValue::String(fstr)),
-            ("passed", JsonValue::Bool(ok)),
-            ("budget", budget.to_json()),
-            (
-                "violations",
-                JsonValue::Array(violations.into_iter().map(JsonValue::String).collect()),
-            ),
-        ]));
+        results.push({
+            let mut o = tendo::json::JsonObj::new();
+            o.str("file", &fstr)
+                .bool("passed", ok)
+                .kv("budget", budget.to_json())
+                .str_arr("violations", &violations);
+            o.finish()
+        });
     }
-    if as_json {
-        let out = JsonValue::obj(vec![
-            ("passed", JsonValue::Bool(failed == 0)),
-            ("checked", JsonValue::int(files.len() as i64)),
-            ("failed", JsonValue::int(failed as i64)),
-            ("results", JsonValue::Array(results)),
-        ]);
-        println!("{}", out.to_json_string(true));
-    }
-    if failed > 0 {
-        Err(format!("budget gate failed: {failed}/{} rig(s) over budget", files.len()))
-    } else {
-        Ok(())
-    }
+    finish_gate_cmd(as_json, files.len(), failed, results, false, "budget gate failed")
 }
 
 fn run_codegen(args: &[String]) -> Result<(), String> {
@@ -2010,17 +1992,9 @@ fn run_convert(args: &[String]) -> Result<(), String> {
     }
     let keys_after: usize = rig.animations.iter().map(count_clip_keyframes).sum();
     let out_bytes = write_rig_output_ver(&rig, out_path, v38)?;
-    let out_fmt = if Path::new(out_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("skel"))
-    {
+    let out_fmt = if out_path.ends_with(".skel") {
         "spine-4.2-skel"
-    } else if Path::new(out_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("tendo"))
-    {
+    } else if out_path.ends_with(".tendo") {
         "tendo-dsl"
     } else if v38 {
         "spine-3.8-json"
@@ -2034,15 +2008,7 @@ fn run_convert(args: &[String]) -> Result<(), String> {
     };
 
     if as_json {
-        let jv = JsonValue::obj(vec![
-            ("inputFormat", JsonValue::String(in_fmt.into())),
-            ("outputFormat", JsonValue::String(out_fmt.into())),
-            ("inputBytes", JsonValue::int(in_bytes as i64)),
-            ("outputBytes", JsonValue::int(out_bytes as i64)),
-            ("sizeRatio", JsonValue::num(ratio)),
-            ("keyframesBefore", JsonValue::int(keys_before as i64)),
-            ("keyframesAfter", JsonValue::int(keys_after as i64)),
-        ]);
+        let jv = { let mut __o = tendo::json::JsonObj::new(); __o.kv("inputFormat", JsonValue::String(in_fmt.into())); __o.kv("outputFormat", JsonValue::String(out_fmt.into())); __o.int("inputBytes", in_bytes as i64); __o.int("outputBytes", out_bytes as i64); __o.num("sizeRatio", ratio); __o.int("keyframesBefore", keys_before as i64); __o.int("keyframesAfter", keys_after as i64); __o.finish() };
         println!("{}", jv.to_json_string(true));
     } else {
         println!(
@@ -2095,17 +2061,12 @@ fn collect_rig_files(p: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), 
 }
 
 fn run_validate(args: &[String]) -> Result<(), String> {
-    use tendo::json::JsonValue;
     let target = req_input(args, "validate")?;
     let max_dc: Option<usize> = flag_value(args, "--max-draw-calls").and_then(|s| s.parse().ok());
     let strict = has_flag(args, "--strict");
     let as_json = has_flag(args, "--json");
 
-    let mut files = Vec::new();
-    collect_rig_files(Path::new(target), &mut files)?;
-    if files.is_empty() {
-        return Err(format!("no .tendo/.json/.skel rig files found in '{target}'"));
-    }
+    let files = collect_rigs_or_err(target)?;
 
     let mut failed = 0usize;
     let mut results_json = Vec::with_capacity(files.len());
@@ -2153,6 +2114,12 @@ fn run_validate(args: &[String]) -> Result<(), String> {
                         info.motion_qa.empty_slots.join(", ")
                     ));
                 }
+                let skin_qa = audit_skinning_qa(&rig, flag_usize(args, "--max-influences", 4));
+                if !skin_qa.passed {
+                    for iss in skin_qa.issues {
+                        violations.push(format!("skinning QA: {iss}"));
+                    }
+                }
             }
         }
         let ok = violations.is_empty();
@@ -2166,38 +2133,17 @@ fn run_validate(args: &[String]) -> Result<(), String> {
                 println!("       - {v}");
             }
         }
-        results_json.push(JsonValue::obj(vec![
-            ("file", JsonValue::String(fstr)),
-            ("passed", JsonValue::Bool(ok)),
-            ("drawCalls", JsonValue::int(draw_calls as i64)),
-            (
-                "violations",
-                JsonValue::Array(violations.into_iter().map(JsonValue::String).collect()),
-            ),
-        ]));
+        results_json.push({
+            let mut o = tendo::json::JsonObj::new();
+            o.str("file", &fstr)
+                .bool("passed", ok)
+                .int("drawCalls", draw_calls as i64)
+                .str_arr("violations", &violations);
+            o.finish()
+        });
     }
 
-    if as_json {
-        let out = JsonValue::obj(vec![
-            ("passed", JsonValue::Bool(failed == 0)),
-            ("checked", JsonValue::int(files.len() as i64)),
-            ("failed", JsonValue::int(failed as i64)),
-            ("results", JsonValue::Array(results_json)),
-        ]);
-        println!("{}", out.to_json_string(true));
-    } else {
-        println!(
-            "validate summary: {}/{} passed ({failed} failed)",
-            files.len() - failed,
-            files.len()
-        );
-    }
-
-    if failed > 0 {
-        Err(format!("validation failed: {failed}/{} rig(s) violated CI gates", files.len()))
-    } else {
-        Ok(())
-    }
+    finish_gate_cmd(as_json, files.len(), failed, results_json, true, "validation failed")
 }
 
 fn resolve_inspect_atlas(args: &[String], rig_path: &Path) -> Option<tendo::atlas::TextureAtlas> {
@@ -2220,7 +2166,7 @@ fn export_one_showcase(
 ) -> Result<(), String> {
     let name = &asset.rig.skeleton.name;
     let char_dir = out_dir.join(name);
-    std::fs::create_dir_all(&char_dir).map_err(|e| format!("mkdir {}: {e}", char_dir.display()))?;
+    fs_mkdir(&char_dir)?;
 
     // 1. Run QA eval
     let report = evaluate_rig(&asset.rig, &asset.atlas, 16);
@@ -2250,8 +2196,7 @@ fn export_one_showcase(
         asset.rig.skeleton.height as u32,
         &asset.layers,
     );
-    std::fs::write(char_dir.join(format!("{name}_layers.psd")), psd_bytes)
-        .map_err(|e| format!("write psd: {e}"))?;
+    fs_write_bytes(&char_dir.join(format!("{name}_layers.psd")), &psd_bytes)?;
 
     // 4. Render 8/12-frame Contact Sheet + CDT/Bone Wireframe Diagnostic Sheet for every animation clip
     let preview_cfg = RenderConfig {
@@ -2548,7 +2493,7 @@ fn run_psd_unpack(args: &[String]) -> Result<(), String> {
         .ok_or("usage: tendo psd-unpack <in.psd> --out <dir>")?;
     let out_dir = Path::new(flag_value(args, "--out").unwrap_or("./psd_layers"));
     let doc = tendo::psd::load_psd(psd_path)?;
-    std::fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    fs_mkdir(out_dir)?;
     for (i, layer) in doc.layers.iter().enumerate() {
         let safe: String = layer
             .name
@@ -2579,12 +2524,8 @@ fn run_psd_pack(args: &[String]) -> Result<(), String> {
     let w = layers.iter().map(|l| l.image.width).max().unwrap_or(64);
     let h = layers.iter().map(|l| l.image.height).max().unwrap_or(64);
     let bytes = tendo::psd::encode_psd(w, h, &layers);
-    if let Some(parent) = out_psd.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir psd out: {e}"))?;
-    }
-    std::fs::write(out_psd, bytes).map_err(|e| format!("write psd: {e}"))?;
+    fs_mkdir_parent(out_psd)?;
+    fs_write_bytes(out_psd, &bytes)?;
     println!(
         "packed {} PNG layers ({w}x{h}) -> {}",
         layers.len(),
@@ -2644,6 +2585,7 @@ fn main() -> ExitCode {
         "atlas-repack" => run_atlas_repack(&args[1..]),
         "trace-mesh" => run_trace_mesh(&args[1..]),
         "tight-mesh" => run_tight_mesh(&args[1..]),
+        "fix-weights" => run_fix_weights(&args[1..]),
         "budget" => run_budget(&args[1..]),
         "codegen" => run_codegen(&args[1..]),
         "convert" => run_convert(&args[1..]),

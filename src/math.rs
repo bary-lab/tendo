@@ -714,15 +714,8 @@ pub fn eval_cubic_bezier_easing(cx1: f32, cy1: f32, cx2: f32, cy2: f32, x: f32) 
     sample_y(u)
 }
 
-/// Compact, zero-allocation Shellsort (Ciura gap sequence) avoiding `core::slice::sort`'s
-/// multi-KB monomorphized driftsort/quicksort bloat across dozens of small element types.
-#[doc(hidden)]
 #[inline(never)]
-pub fn compact_sort_by<T, F>(slice: &mut [T], mut cmp: F)
-where
-    F: FnMut(&T, &T) -> std::cmp::Ordering,
-{
-    let n = slice.len();
+fn shellsort_erased(n: usize, cmp_swap: &mut dyn FnMut(usize, usize) -> bool) {
     if n < 2 {
         return;
     }
@@ -733,44 +726,61 @@ where
         }
         for i in gap..n {
             let mut j = i;
-            while j >= gap {
-                let ord = match (slice.get(j - gap), slice.get(j)) {
-                    (Some(a), Some(b)) => cmp(a, b),
-                    _ => break,
-                };
-                if ord != std::cmp::Ordering::Greater {
-                    break;
-                }
-                slice.swap(j - gap, j);
+            while j >= gap && cmp_swap(j - gap, j) {
                 j -= gap;
             }
         }
     }
 }
 
+#[inline(never)]
+fn insertion_sort_erased(n: usize, cmp_swap: &mut dyn FnMut(usize, usize) -> bool) {
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && cmp_swap(j - 1, j) {
+            j -= 1;
+        }
+    }
+}
+
+/// Compact, zero-allocation Shellsort (Ciura gap sequence) avoiding `core::slice::sort`'s
+/// multi-KB monomorphized driftsort/quicksort bloat across dozens of small element types.
+#[doc(hidden)]
+pub fn compact_sort_by<T, F>(slice: &mut [T], mut cmp: F)
+where
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    let n = slice.len();
+    shellsort_erased(n, &mut |a, b| {
+        if let (Some(va), Some(vb)) = (slice.get(a), slice.get(b))
+            && cmp(va, vb) == std::cmp::Ordering::Greater
+        {
+            slice.swap(a, b);
+            true
+        } else {
+            false
+        }
+    });
+}
+
 /// Compact, strictly stable insertion sort for small slices (keyframes, bones, slots, tracks).
 /// Preserves relative order of equal keys and runs in `O(n)` on already-sorted slices.
 #[doc(hidden)]
-#[inline(never)]
 pub fn compact_sort_stable_by<T, F>(slice: &mut [T], mut cmp: F)
 where
     F: FnMut(&T, &T) -> std::cmp::Ordering,
 {
     let n = slice.len();
-    for i in 1..n {
-        let mut j = i;
-        while j > 0 {
-            let ord = match (slice.get(j - 1), slice.get(j)) {
-                (Some(a), Some(b)) => cmp(a, b),
-                _ => break,
-            };
-            if ord != std::cmp::Ordering::Greater {
-                break;
-            }
-            slice.swap(j - 1, j);
-            j -= 1;
+    insertion_sort_erased(n, &mut |a, b| {
+        if let (Some(va), Some(vb)) = (slice.get(a), slice.get(b))
+            && cmp(va, vb) == std::cmp::Ordering::Greater
+        {
+            slice.swap(a, b);
+            true
+        } else {
+            false
         }
-    }
+    });
 }
 
 /// Compact ascending `Ord` sort shared per element type.

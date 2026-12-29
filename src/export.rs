@@ -140,93 +140,18 @@ pub fn export_sprite_sheet_ex(
 
     let mut meta_frames = Vec::with_capacity(rects.len());
     for (idx, &(ox, oy, _, _)) in rects.iter().enumerate() {
-        meta_frames.push(JsonValue::obj(vec![
-            ("index", JsonValue::int(idx as i64)),
-            ("x", JsonValue::int(ox as i64)),
-            ("y", JsonValue::int(oy as i64)),
-            ("w", JsonValue::int(fw as i64)),
-            ("h", JsonValue::int(fh as i64)),
-            ("trimmed", JsonValue::Bool(trimmed)),
-            (
-                "frame",
-                JsonValue::obj(vec![
-                    ("x", JsonValue::int(ox as i64)),
-                    ("y", JsonValue::int(oy as i64)),
-                    ("w", JsonValue::int(fw as i64)),
-                    ("h", JsonValue::int(fh as i64)),
-                ]),
-            ),
-            (
-                "spriteSourceSize",
-                JsonValue::obj(vec![
-                    ("x", JsonValue::int(crop_x as i64)),
-                    ("y", JsonValue::int(crop_y as i64)),
-                    ("w", JsonValue::int(fw as i64)),
-                    ("h", JsonValue::int(fh as i64)),
-                ]),
-            ),
-            (
-                "sourceSize",
-                JsonValue::obj(vec![
-                    ("w", JsonValue::int(src_w as i64)),
-                    ("h", JsonValue::int(src_h as i64)),
-                ]),
-            ),
-            (
-                "pivot",
-                JsonValue::obj(vec![
-                    ("x", JsonValue::num(pivot_x)),
-                    ("y", JsonValue::num(pivot_y)),
-                ]),
-            ),
-            ("durationMs", JsonValue::num(1000.0 / fps.max(1.0))),
-        ]));
+        meta_frames.push({ let mut __o = crate::json::JsonObj::new(); __o.int("index", idx as i64); __o.int("x", ox as i64); __o.int("y", oy as i64); __o.int("w", fw as i64); __o.int("h", fh as i64); __o.bool("trimmed", trimmed); __o.kv("frame", { let mut __o = crate::json::JsonObj::new(); __o.int("x", ox as i64); __o.int("y", oy as i64); __o.int("w", fw as i64); __o.int("h", fh as i64); __o.finish() }); __o.kv("spriteSourceSize", { let mut __o = crate::json::JsonObj::new(); __o.int("x", crop_x as i64); __o.int("y", crop_y as i64); __o.int("w", fw as i64); __o.int("h", fh as i64); __o.finish() }); __o.kv("sourceSize", { let mut __o = crate::json::JsonObj::new(); __o.int("w", src_w as i64); __o.int("h", src_h as i64); __o.finish() }); __o.kv("pivot", { let mut __o = crate::json::JsonObj::new(); __o.num("x", pivot_x); __o.num("y", pivot_y); __o.finish() }); __o.num("durationMs", 1000.0 / fps.max(1.0)); __o.finish() });
     }
 
     sheet.save_png(&out_png)?;
-    let meta = JsonValue::obj(vec![
-        (
-            "image",
-            JsonValue::String(
+    let meta = { let mut __o = crate::json::JsonObj::new(); __o.kv("image", JsonValue::String(
                 out_png
                     .as_ref()
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("spritesheet.png")
                     .into(),
-            ),
-        ),
-        ("sheetWidth", JsonValue::int(sw as i64)),
-        ("sheetHeight", JsonValue::int(sh as i64)),
-        ("frameWidth", JsonValue::int(fw as i64)),
-        ("frameHeight", JsonValue::int(fh as i64)),
-        ("trimmed", JsonValue::Bool(trimmed)),
-        (
-            "sourceSize",
-            JsonValue::obj(vec![
-                ("w", JsonValue::int(src_w as i64)),
-                ("h", JsonValue::int(src_h as i64)),
-            ]),
-        ),
-        (
-            "spriteSourceSize",
-            JsonValue::obj(vec![
-                ("x", JsonValue::int(crop_x as i64)),
-                ("y", JsonValue::int(crop_y as i64)),
-                ("w", JsonValue::int(fw as i64)),
-                ("h", JsonValue::int(fh as i64)),
-            ]),
-        ),
-        (
-            "pivot",
-            JsonValue::obj(vec![
-                ("x", JsonValue::num(pivot_x)),
-                ("y", JsonValue::num(pivot_y)),
-            ]),
-        ),
-        ("fps", JsonValue::num(fps)),
-        ("frames", JsonValue::Array(meta_frames)),
-    ]);
+            )); __o.int("sheetWidth", sw as i64); __o.int("sheetHeight", sh as i64); __o.int("frameWidth", fw as i64); __o.int("frameHeight", fh as i64); __o.bool("trimmed", trimmed); __o.kv("sourceSize", { let mut __o = crate::json::JsonObj::new(); __o.int("w", src_w as i64); __o.int("h", src_h as i64); __o.finish() }); __o.kv("spriteSourceSize", { let mut __o = crate::json::JsonObj::new(); __o.int("x", crop_x as i64); __o.int("y", crop_y as i64); __o.int("w", fw as i64); __o.int("h", fh as i64); __o.finish() }); __o.kv("pivot", { let mut __o = crate::json::JsonObj::new(); __o.num("x", pivot_x); __o.num("y", pivot_y); __o.finish() }); __o.num("fps", fps); __o.kv("frames", JsonValue::Array(meta_frames)); __o.finish() };
     fs::write(out_json.as_ref(), meta.to_json_string(true))
         .map_err(|e| format!("write spritesheet json: {e}"))?;
     Ok((sw, sh))
@@ -309,6 +234,7 @@ pub fn generate_texturepacker_json(
     build_texturepacker_value(&layout)
 }
 
+#[inline(never)]
 fn sheet_frame_entry(
     l: &SheetLayout<'_>,
     rect: (u32, u32, u32, u32),
@@ -316,57 +242,34 @@ fn sheet_frame_entry(
 ) -> JsonValue {
     let (ox, oy, fw, fh) = rect;
     let trimmed = fw < l.src_w || fh < l.src_h;
-    JsonValue::obj(vec![
-        (
-            "frame",
-            JsonValue::obj(vec![
-                ("x", JsonValue::int(ox as i64)),
-                ("y", JsonValue::int(oy as i64)),
-                ("w", JsonValue::int(fw as i64)),
-                ("h", JsonValue::int(fh as i64)),
-            ]),
-        ),
-        ("rotated", JsonValue::Bool(false)),
-        ("trimmed", JsonValue::Bool(trimmed)),
-        (
-            "spriteSourceSize",
-            JsonValue::obj(vec![
-                ("x", JsonValue::int(l.crop_x as i64)),
-                ("y", JsonValue::int(l.crop_y as i64)),
-                ("w", JsonValue::int(fw as i64)),
-                ("h", JsonValue::int(fh as i64)),
-            ]),
-        ),
-        (
-            "sourceSize",
-            JsonValue::obj(vec![
-                ("w", JsonValue::int(l.src_w as i64)),
-                ("h", JsonValue::int(l.src_h as i64)),
-            ]),
-        ),
-        extra,
-    ])
+    let mut o = crate::json::JsonObj::new();
+    let mut f = crate::json::JsonObj::new();
+    f.int("x", ox as i64).int("y", oy as i64).int("w", fw as i64).int("h", fh as i64);
+    o.kv("frame", f.finish()).bool("rotated", false).bool("trimmed", trimmed);
+    let mut sss = crate::json::JsonObj::new();
+    sss.int("x", l.crop_x as i64).int("y", l.crop_y as i64).int("w", fw as i64).int("h", fh as i64);
+    o.kv("spriteSourceSize", sss.finish());
+    let mut ss = crate::json::JsonObj::new();
+    ss.int("w", l.src_w as i64).int("h", l.src_h as i64);
+    o.kv("sourceSize", ss.finish()).kv(extra.0, extra.1);
+    o.finish()
 }
 
+#[inline(never)]
 fn sheet_meta_obj(l: &SheetLayout<'_>, frame_tags: Option<Vec<JsonValue>>) -> JsonValue {
-    let mut fields = vec![
-        ("app", JsonValue::String("https://github.com/bary-lab/tendo".into())),
-        ("version", JsonValue::String(env!("CARGO_PKG_VERSION").into())),
-        ("image", JsonValue::String(l.image_filename.into())),
-        ("format", JsonValue::String("RGBA8888".into())),
-        (
-            "size",
-            JsonValue::obj(vec![
-                ("w", JsonValue::int(l.sheet_w as i64)),
-                ("h", JsonValue::int(l.sheet_h as i64)),
-            ]),
-        ),
-        ("scale", JsonValue::String("1".into())),
-    ];
+    let mut sz = crate::json::JsonObj::new();
+    sz.int("w", l.sheet_w as i64).int("h", l.sheet_h as i64);
+    let mut o = crate::json::JsonObj::new();
+    o.str("app", "https://github.com/bary-lab/tendo")
+        .str("version", env!("CARGO_PKG_VERSION"))
+        .str("image", l.image_filename)
+        .str("format", "RGBA8888")
+        .kv("size", sz.finish())
+        .str("scale", "1");
     if let Some(ft) = frame_tags {
-        fields.push(("frameTags", JsonValue::Array(ft)));
+        o.kv("frameTags", JsonValue::Array(ft));
     }
-    JsonValue::obj(fields)
+    o.finish()
 }
 
 fn build_texturepacker_value(l: &SheetLayout<'_>) -> JsonValue {
@@ -391,10 +294,7 @@ fn build_texturepacker_value(l: &SheetLayout<'_>) -> JsonValue {
                 rect,
                 (
                     "pivot",
-                    JsonValue::obj(vec![
-                        ("x", JsonValue::num(pivot_x)),
-                        ("y", JsonValue::num(pivot_y)),
-                    ]),
+                    { let mut __o = crate::json::JsonObj::new(); __o.num("x", pivot_x); __o.num("y", pivot_y); __o.finish() },
                 ),
             ),
         ));
@@ -409,11 +309,7 @@ fn build_texturepacker_value(l: &SheetLayout<'_>) -> JsonValue {
             .map(|(n, arr)| (n, JsonValue::Array(arr)))
             .collect(),
     );
-    JsonValue::obj(vec![
-        ("frames", JsonValue::Object(frames_obj)),
-        ("animations", anims_obj),
-        ("meta", sheet_meta_obj(l, None)),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.kv("frames", JsonValue::Object(frames_obj)); __o.kv("animations", anims_obj); __o.kv("meta", sheet_meta_obj(l, None)); __o.finish() }
 }
 
 /// Generate a standards-compliant **Aseprite JSON** manifest (`frames` + `meta.frameTags`
@@ -456,19 +352,11 @@ fn build_aseprite_value(l: &SheetLayout<'_>) -> JsonValue {
     let frame_tags: Vec<JsonValue> = tags
         .iter()
         .map(|t| {
-            JsonValue::obj(vec![
-                ("name", JsonValue::String(t.name.clone())),
-                ("from", JsonValue::int(t.from as i64)),
-                ("to", JsonValue::int(t.to as i64)),
-                ("direction", JsonValue::String("forward".into())),
-            ])
+            { let mut __o = crate::json::JsonObj::new(); __o.str("name", &t.name); __o.int("from", t.from as i64); __o.int("to", t.to as i64); __o.str("direction", "forward"); __o.finish() }
         })
         .collect();
 
-    JsonValue::obj(vec![
-        ("frames", JsonValue::Object(frames_obj)),
-        ("meta", sheet_meta_obj(l, Some(frame_tags))),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.kv("frames", JsonValue::Object(frames_obj)); __o.kv("meta", sheet_meta_obj(l, Some(frame_tags))); __o.finish() }
 }
 
 /// Export a packed Sprite Sheet PNG plus optional TexturePacker and/or Aseprite JSON manifests.
@@ -670,38 +558,28 @@ pub struct MasterSheetReport {
 
 impl MasterSheetReport {
     pub fn to_json(&self) -> JsonValue {
-        JsonValue::obj(vec![
-            ("sheetWidth", JsonValue::int(self.sheet_width as i64)),
-            ("sheetHeight", JsonValue::int(self.sheet_height as i64)),
-            ("frameWidth", JsonValue::int(self.frame_width as i64)),
-            ("frameHeight", JsonValue::int(self.frame_height as i64)),
-            ("totalFrames", JsonValue::int(self.total_frames as i64)),
-            (
-                "clips",
-                JsonValue::Array(
-                    self.clips
-                        .iter()
-                        .map(|(name, from, to)| {
-                            JsonValue::obj(vec![
-                                ("name", JsonValue::String(name.clone())),
-                                ("from", JsonValue::int(*from as i64)),
-                                ("to", JsonValue::int(*to as i64)),
-                                ("frames", JsonValue::int((to - from + 1) as i64)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-            (
-                "files",
-                JsonValue::Array(
-                    self.files
-                        .iter()
-                        .map(|f| JsonValue::String(f.clone()))
-                        .collect(),
-                ),
-            ),
-        ])
+        let clips_arr = JsonValue::Array(
+            self.clips
+                .iter()
+                .map(|(name, from, to)| {
+                    let mut c = crate::json::JsonObj::new();
+                    c.str("name", name)
+                        .int("from", *from as i64)
+                        .int("to", *to as i64)
+                        .int("frames", (to - from + 1) as i64);
+                    c.finish()
+                })
+                .collect(),
+        );
+        let mut o = crate::json::JsonObj::new();
+        o.int("sheetWidth", self.sheet_width as i64)
+            .int("sheetHeight", self.sheet_height as i64)
+            .int("frameWidth", self.frame_width as i64)
+            .int("frameHeight", self.frame_height as i64)
+            .int("totalFrames", self.total_frames as i64)
+            .kv("clips", clips_arr)
+            .str_arr("files", &self.files);
+        o.finish()
     }
 
     pub fn format_human(&self) -> String {
@@ -874,6 +752,7 @@ pub fn export_master_sprite_sheet(
     })
 }
 
+#[inline(never)]
 fn write_file_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -915,6 +794,7 @@ pub fn export_godot_spriteframes_tres(
     Ok((sw, sh))
 }
 
+#[inline(never)]
 fn deterministic_guid(seed: &str) -> String {
     let fnv = |init: u64, salt: u8| -> u64 {
         let mut h = init ^ (salt as u64);
@@ -1628,13 +1508,7 @@ pub fn generate_html_preview_with_params(
             sheet.data[dst_row..dst_row + (fw as usize) * 4]
                 .copy_from_slice(&frame.data[src_row..src_row + (fw as usize) * 4]);
         }
-        meta_frames.push(JsonValue::obj(vec![
-            ("i", JsonValue::int(idx as i64)),
-            ("x", JsonValue::int(ox as i64)),
-            ("y", JsonValue::int(oy as i64)),
-            ("w", JsonValue::int(fw as i64)),
-            ("h", JsonValue::int(fh as i64)),
-        ]));
+        meta_frames.push({ let mut __o = crate::json::JsonObj::new(); __o.int("i", idx as i64); __o.int("x", ox as i64); __o.int("y", oy as i64); __o.int("w", fw as i64); __o.int("h", fh as i64); __o.finish() });
     }
 
     let anim_count = params
@@ -1651,36 +1525,17 @@ pub fn generate_html_preview_with_params(
         && (panel.grid_2d.is_some() || !panel.sliders_1d.is_empty())
     {
         let g2 = match &panel.grid_2d {
-            Some(g) => JsonValue::obj(vec![
-                ("nx", JsonValue::String(g.name_x.clone())),
-                ("minX", JsonValue::num(g.min_x)),
-                ("maxX", JsonValue::num(g.max_x)),
-                ("defX", JsonValue::num(g.default_x)),
-                ("sx", JsonValue::int(g.steps_x as i64)),
-                ("ny", JsonValue::String(g.name_y.clone())),
-                ("minY", JsonValue::num(g.min_y)),
-                ("maxY", JsonValue::num(g.max_y)),
-                ("defY", JsonValue::num(g.default_y)),
-                ("sy", JsonValue::int(g.steps_y as i64)),
-                ("off", JsonValue::int(g.frame_offset as i64)),
-            ]),
+            Some(g) => { let mut __o = crate::json::JsonObj::new(); __o.str("nx", &g.name_x); __o.num("minX", g.min_x); __o.num("maxX", g.max_x); __o.num("defX", g.default_x); __o.int("sx", g.steps_x as i64); __o.str("ny", &g.name_y); __o.num("minY", g.min_y); __o.num("maxY", g.max_y); __o.num("defY", g.default_y); __o.int("sy", g.steps_y as i64); __o.int("off", g.frame_offset as i64); __o.finish() },
             None => JsonValue::Null,
         };
         let s1: Vec<JsonValue> = panel
             .sliders_1d
             .iter()
             .map(|s| {
-                JsonValue::obj(vec![
-                    ("name", JsonValue::String(s.name.clone())),
-                    ("min", JsonValue::num(s.min)),
-                    ("max", JsonValue::num(s.max)),
-                    ("def", JsonValue::num(s.default)),
-                    ("off", JsonValue::int(s.frame_offset as i64)),
-                    ("steps", JsonValue::int(s.steps as i64)),
-                ])
+                { let mut __o = crate::json::JsonObj::new(); __o.str("name", &s.name); __o.num("min", s.min); __o.num("max", s.max); __o.num("def", s.default); __o.int("off", s.frame_offset as i64); __o.int("steps", s.steps as i64); __o.finish() }
             })
             .collect();
-        JsonValue::obj(vec![("grid2d", g2), ("sliders1d", JsonValue::Array(s1))])
+        { let mut __o = crate::json::JsonObj::new(); __o.kv("grid2d", g2); __o.kv("sliders1d", JsonValue::Array(s1)); __o.finish() }
     } else {
         JsonValue::Null
     };
@@ -1713,12 +1568,7 @@ pub fn generate_html_preview_with_params(
                             pflat.push(JsonValue::num(pt[0]));
                             pflat.push(JsonValue::num(pt[1]));
                         }
-                        JsonValue::obj(vec![
-                            ("n", JsonValue::String(w.name.clone())),
-                            ("c", JsonValue::int(w.cols as i64)),
-                            ("r", JsonValue::int(w.rows as i64)),
-                            ("p", JsonValue::Array(pflat)),
-                        ])
+                        { let mut __o = crate::json::JsonObj::new(); __o.str("n", &w.name); __o.int("c", w.cols as i64); __o.int("r", w.rows as i64); __o.kv("p", JsonValue::Array(pflat)); __o.finish() }
                     })
                     .collect();
                 let hboxes: Vec<JsonValue> = ov
@@ -1739,13 +1589,7 @@ pub fn generate_html_preview_with_params(
                     ptflat.push(JsonValue::num(pt[1]));
                     ptflat.push(JsonValue::num(pt[2]));
                 }
-                JsonValue::obj(vec![
-                    ("b", JsonValue::Array(bflat)),
-                    ("m", JsonValue::Array(mflat)),
-                    ("w", JsonValue::Array(cages)),
-                    ("h", JsonValue::Array(hboxes)),
-                    ("pt", JsonValue::Array(ptflat)),
-                ])
+                { let mut __o = crate::json::JsonObj::new(); __o.kv("b", JsonValue::Array(bflat)); __o.kv("m", JsonValue::Array(mflat)); __o.kv("w", JsonValue::Array(cages)); __o.kv("h", JsonValue::Array(hboxes)); __o.kv("pt", JsonValue::Array(ptflat)); __o.finish() }
             })
             .collect();
         JsonValue::Array(arr)
@@ -1761,11 +1605,7 @@ pub fn generate_html_preview_with_params(
                 tracks
                     .iter()
                     .map(|tr| {
-                        JsonValue::obj(vec![
-                            ("name", JsonValue::String(tr.name.clone())),
-                            ("off", JsonValue::int(tr.frame_offset as i64)),
-                            ("cnt", JsonValue::int(tr.frame_count as i64)),
-                        ])
+                        { let mut __o = crate::json::JsonObj::new(); __o.str("name", &tr.name); __o.int("off", tr.frame_offset as i64); __o.int("cnt", tr.frame_count as i64); __o.finish() }
                     })
                     .collect(),
             )
@@ -1782,12 +1622,7 @@ pub fn generate_html_preview_with_params(
                 .events
                 .iter()
                 .map(|ev| {
-                    JsonValue::obj(vec![
-                        ("f", JsonValue::int(ev.frame as i64)),
-                        ("t", JsonValue::num(ev.time)),
-                        ("name", JsonValue::String(ev.name.clone())),
-                        ("detail", JsonValue::String(ev.detail.clone())),
-                    ])
+                    { let mut __o = crate::json::JsonObj::new(); __o.int("f", ev.frame as i64); __o.num("t", ev.time); __o.str("name", &ev.name); __o.str("detail", &ev.detail); __o.finish() }
                 })
                 .collect(),
         )
@@ -1796,101 +1631,20 @@ pub fn generate_html_preview_with_params(
     };
 
     let png_b64 = base64_encode(&sheet.encode_png());
-    let meta_json = JsonValue::obj(vec![
-        ("title", JsonValue::String(title.to_string())),
-        ("fps", JsonValue::num(fps.max(1.0))),
-        ("animCount", JsonValue::int(anim_count as i64)),
-        ("frameWidth", JsonValue::int(fw as i64)),
-        ("frameHeight", JsonValue::int(fh as i64)),
-        ("sheetWidth", JsonValue::int(sw as i64)),
-        ("sheetHeight", JsonValue::int(sh as i64)),
-        ("frames", JsonValue::Array(meta_frames)),
-        ("params", params_json),
-        ("overlays", overlays_json),
-        ("skins", skins_json),
-        ("anims", anims_json),
-        ("events", events_json),
-    ])
+    let meta_json = { let mut __o = crate::json::JsonObj::new(); __o.str("title", title); __o.num("fps", fps.max(1.0)); __o.int("animCount", anim_count as i64); __o.int("frameWidth", fw as i64); __o.int("frameHeight", fh as i64); __o.int("sheetWidth", sw as i64); __o.int("sheetHeight", sh as i64); __o.kv("frames", JsonValue::Array(meta_frames)); __o.kv("params", params_json); __o.kv("overlays", overlays_json); __o.kv("skins", skins_json); __o.kv("anims", anims_json); __o.kv("events", events_json); __o.finish() }
     .to_json_string(false);
 
+    const HTML_INSPECTOR_DEFLATE: &[u8] = include_bytes!("assets/html_inspector.deflate");
     let safe_title = html_escape(title);
     let default_fps = fps.max(1.0).round() as u32;
-
-    Ok(format!(
-        r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{safe_title} — Tendo HTML5 Preview</title>
-<style>*{{box-sizing:border-box;margin:0;padding:0}}body{{background:#0f1219;color:#e4ebf7;font-family:system-ui,sans-serif;display:flex;flex-direction:column;min-height:100vh}}header{{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:#171c28;border-bottom:1px solid #283146;gap:12px;flex-wrap:wrap}}header h1{{font-size:15px;font-weight:600;letter-spacing:.3px}}.hdr-right,.row{{display:flex;align-items:center;gap:10px;flex-wrap:wrap}}.badge,.evt-toast,.param-row label,.evt-log,#status{{font-family:ui-monospace,monospace}}.badge{{font-size:12px;color:#8fa6cc}}select,button{{background:#232b3e;color:#e4ebf7;border:1px solid #35425e;border-radius:6px;padding:4px 9px;font-size:12px;cursor:pointer}}button:hover{{background:#2e3952}}button.active{{background:#3b82f6;border-color:#60a5fa;color:#fff}}main{{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:24px;gap:20px;flex-wrap:wrap}}.stage{{position:relative;border-radius:10px;overflow:hidden;box-shadow:0 14px 40px rgba(0,0,0,.45);border:1px solid #2a344a}}.stage.bg-checker{{background-color:#262c3a;background-image:linear-gradient(45deg,#333b4e 25%,transparent 25%),linear-gradient(-45deg,#333b4e 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#333b4e 75%),linear-gradient(-45deg,transparent 75%,#333b4e 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}}.stage.bg-dark{{background:#121620}}.stage.bg-light{{background:#f0f3f8}}canvas{{display:block}}.evt-toast{{position:absolute;top:10px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(20,27,42,.92);color:#ffd479;border:1px solid #f59e0b;border-radius:999px;padding:4px 12px;font-size:12px;pointer-events:none;opacity:0;transition:opacity .18s,transform .18s;white-space:nowrap}}.evt-toast.show{{opacity:1;transform:translateX(-50%) translateY(0)}}.inspector-col{{display:flex;flex-direction:column;gap:14px}}.param-panel,.evt-panel{{display:none;flex-direction:column;gap:10px;background:#171c28;border:1px solid #283146;border-radius:10px;padding:14px 16px;min-width:250px;max-width:300px}}.param-panel.visible,.evt-panel.visible{{display:flex}}.param-panel h2,.evt-panel h2{{font-size:12px;color:#9bb3d9;text-transform:uppercase;letter-spacing:.7px;display:flex;justify-content:space-between;align-items:center}}.param-row{{display:flex;flex-direction:column;gap:4px}}.param-row label{{font-size:12px;display:flex;justify-content:space-between;color:#cddcf5}}.param-row input,.scrubber{{accent-color:#58a6ff;cursor:pointer}}.param-row input{{width:100%}}.evt-log{{max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;font-size:11px}}.evt-row{{background:#1f2738;border-left:2px solid #f59e0b;padding:4px 7px;border-radius:4px;color:#dbe7fa;cursor:pointer}}.evt-row .t{{color:#8fa6cc;margin-right:6px}}footer{{background:#171c28;border-top:1px solid #283146;padding:12px 18px;display:flex;flex-direction:column;gap:10px}}.scrubber{{flex:1;min-width:180px}}.grp{{display:flex;align-items:center;gap:4px}}.lbl{{font-size:11px;color:#8fa6cc;text-transform:uppercase;letter-spacing:.6px;margin-right:4px}}#status{{font-size:12px;color:#b8cae6;min-width:155px;text-align:right}}</style></head><body>
-<header><h1>{safe_title}</h1><div class="hdr-right">
-<div class="grp" id="anim-grp" style="display:none"><span class="lbl">Anim</span><select id="anim-select"></select></div>
-<div class="grp" id="xf-grp"><span class="lbl">Crossfade</span><select id="xf-select"><option value="0">0ms</option><option value="150">150ms</option><option value="250" selected>250ms</option><option value="400">400ms</option></select></div>
-<div class="grp" id="skin-grp" style="display:none"><span class="lbl">Skin</span><select id="skin-select"></select></div>
-<span class="badge" id="meta-info"></span></div></header>
-<main><div class="stage bg-checker" id="stage"><canvas id="cv"></canvas><div class="evt-toast" id="evt-toast"></div></div>
-<div class="inspector-col">
-<aside class="param-panel" id="param-panel"><h2><span>2.5D Parameters</span><button id="btn-param-reset">Reset</button></h2><div id="param-sliders"></div></aside>
-<aside class="evt-panel" id="evt-panel"><h2><span id="evt-title">Events</span><button id="btn-evt-clear">Clear</button></h2><div class="evt-log" id="evt-log"></div></aside>
-</div></main>
-<footer><div class="row"><div class="grp"><button id="btn-play" class="active">Pause</button><button id="btn-prev" title="Previous frame">&lsaquo;</button><button id="btn-next" title="Next frame">&rsaquo;</button></div>
-<input class="scrubber" id="scrub" type="range" min="0" max="0" value="0" step="1"><span id="status">F01 / 01 &middot; 0.00s</span></div>
-<div class="row" style="justify-content:space-between">
-<div class="grp" id="ov-grp" style="display:none"><span class="lbl">Overlay</span><button id="ov-bones">Bones</button><button id="ov-mesh">Mesh</button><button id="ov-warp">Warp</button><button id="ov-hitbox">Hitbox</button><button id="ov-points">Points</button><button id="ov-onion">Onion</button></div>
-<div class="grp" id="fps-grp"><span class="lbl">FPS</span></div>
-<div class="grp" id="bg-grp"><span class="lbl">BG</span><button data-bg="bg-checker" class="active">Checker</button><button data-bg="bg-dark">Dark</button><button data-bg="bg-light">Light</button></div>
-<div class="grp" id="zoom-grp"><span class="lbl">Zoom</span><button data-zoom="0.5">0.5&times;</button><button data-zoom="1" class="active">1&times;</button><button data-zoom="1.5">1.5&times;</button><button data-zoom="2">2&times;</button><button data-zoom="3">3&times;</button></div>
-</div></footer>
-<script>
-const META={meta_json},ATLAS_URI="data:image/png;base64,{png_b64}",$=id=>document.getElementById(id),$$=s=>document.querySelectorAll(s);
-const cv=$("cv"),ctx=cv.getContext("2d"),stage=$("stage"),scrub=$("scrub"),statusEl=$("status"),btnPlay=$("btn-play"),metaInfo=$("meta-info"),evtToast=$("evt-toast"),evtLog=$("evt-log"),img=new Image();
-let animN=META.animCount||META.frames.length,skinOff=0,xfPrev=-1,xfT=0,xfDur=0.25,playing=true,curFrame=0,lastEvtFrame=-1,paramFrame=null,curFps=META.fps||60,zoom=1,accum=0,lastTs=0,toastTimer=0;
-let showBones=false,showMesh=false,showWarp=false,showHitbox=false,showPoints=false,showOnion=false;
-const ghostCv=document.createElement("canvas"),ghostCtx=ghostCv.getContext("2d");
-$("xf-select").onchange=e=>{{xfDur=(parseInt(e.target.value,10)||0)/1000;}};
-function startXfade(p){{if(xfDur>0){{xfPrev=p;xfT=0;}}else xfPrev=-1;}}
-scrub.max=Math.max(0,animN-1);
-metaInfo.textContent=META.frameWidth+"x"+META.frameHeight+" | "+animN+" anim frames | Atlas "+META.sheetWidth+"x"+META.sheetHeight;
-const fpsGrp=$("fps-grp");
-[...new Set([12,24,30,60,{default_fps}])].sort((a,b)=>a-b).forEach(f=>{{const b=document.createElement("button");b.textContent=f+"fps";if(Math.abs(f-curFps)<0.5)b.classList.add("active");b.onclick=()=>{{curFps=f;fpsGrp.querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));}};fpsGrp.appendChild(b);}});
-$$("#bg-grp button").forEach(b=>{{b.onclick=()=>{{stage.className="stage "+b.dataset.bg;$$("#bg-grp button").forEach(x=>x.classList.toggle("active",x===b));}};}});
-function bindTrackSel(list,gid,sid,reset){{if(!list||!list.length)return;const g=$(gid),s=$(sid);g.style.display="flex";list.forEach((tr,i)=>{{const o=document.createElement("option");o.value=i;o.textContent=tr.name;s.appendChild(o);}});s.onchange=()=>{{const prev=skinOff+curFrame,tr=list[parseInt(s.value,10)||0];skinOff=tr.off||0;animN=tr.cnt||animN;scrub.max=Math.max(0,animN-1);curFrame=reset?0:curFrame%animN;paramFrame=null;if(reset)lastEvtFrame=-1;startXfade(prev);draw();}};}}
-bindTrackSel(META.anims,"anim-grp","anim-select",true);
-bindTrackSel(META.skins,"skin-grp","skin-select",false);
-if((META.overlays&&META.overlays.length)||animN>1){{$("ov-grp").style.display="flex";const bindOv=(id,g,s)=>{{const b=$(id);b.onclick=()=>{{s(!g());b.classList.toggle("active",g());draw();}};}};bindOv("ov-bones",()=>showBones,v=>showBones=v);bindOv("ov-mesh",()=>showMesh,v=>showMesh=v);bindOv("ov-warp",()=>showWarp,v=>showWarp=v);bindOv("ov-hitbox",()=>showHitbox,v=>showHitbox=v);bindOv("ov-points",()=>showPoints,v=>showPoints=v);bindOv("ov-onion",()=>showOnion,v=>showOnion=v);}}
-const evtsByFrame=new Map();
-if(META.events&&META.events.length){{$("evt-panel").classList.add("visible");$("evt-title").textContent="Events ("+META.events.length+")";META.events.forEach(ev=>{{if(!evtsByFrame.has(ev.f))evtsByFrame.set(ev.f,[]);evtsByFrame.get(ev.f).push(ev);}});$("btn-evt-clear").onclick=()=>{{evtLog.innerHTML="";}};}}
-function fireEventsForFrame(fi){{if(!evtsByFrame.has(fi)||fi===lastEvtFrame)return;lastEvtFrame=fi;const list=evtsByFrame.get(fi);evtToast.textContent="\u26a1 "+list.map(e=>e.detail?e.name+" ("+e.detail+")":e.name).join(" | ");evtToast.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>evtToast.classList.remove("show"),950);list.forEach(e=>{{const row=document.createElement("div");row.className="evt-row";row.innerHTML="<span class='t'>F"+String(e.f+1).padStart(2,"0")+" "+e.t.toFixed(2)+"s</span><b>"+e.name+"</b>"+(e.detail?" "+e.detail:"");row.onclick=()=>{{paramFrame=null;setPlaying(false);curFrame=e.f;lastEvtFrame=-1;draw();}};evtLog.prepend(row);while(evtLog.children.length>24)evtLog.lastChild.remove();}});}}
-function drawOverlay(idx){{if(!META.overlays||(!showBones&&!showMesh&&!showWarp&&!showHitbox&&!showPoints))return;const ov=META.overlays[idx];if(!ov)return;ctx.save();ctx.scale(zoom,zoom);
-if(showMesh&&ov.m&&ov.m.length){{ctx.strokeStyle="rgba(56,232,180,0.58)";ctx.lineWidth=0.9/zoom;ctx.beginPath();for(let i=0;i+3<ov.m.length;i+=4){{ctx.moveTo(ov.m[i],ov.m[i+1]);ctx.lineTo(ov.m[i+2],ov.m[i+3]);}}ctx.stroke();}}
-if(showWarp&&ov.w&&ov.w.length){{ctx.strokeStyle="rgba(220,120,255,0.88)";ctx.fillStyle="#f0a8ff";ctx.lineWidth=1.2/zoom;ov.w.forEach(w=>{{const c=w.c,r=w.r,p=w.p,pt=(ci,ri)=>[p[(ri*c+ci)*2],p[(ri*c+ci)*2+1]];ctx.beginPath();for(let ri=0;ri<r;ri++)for(let ci=0;ci<c-1;ci++){{const a=pt(ci,ri),b=pt(ci+1,ri);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}}for(let ci=0;ci<c;ci++)for(let ri=0;ri<r-1;ri++){{const a=pt(ci,ri),b=pt(ci,ri+1);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}}ctx.stroke();for(let i=0;i+1<p.length;i+=2){{ctx.beginPath();ctx.arc(p[i],p[i+1],2.4/zoom,0,6.2832);ctx.fill();}}}});}}
-if(showHitbox&&ov.h&&ov.h.length){{ctx.save();ctx.strokeStyle="rgba(74,245,130,0.94)";ctx.fillStyle="rgba(74,245,130,0.14)";ctx.lineWidth=1.5/zoom;ctx.setLineDash([5/zoom,3/zoom]);ov.h.forEach(poly=>{{if(poly.length<6)return;ctx.beginPath();ctx.moveTo(poly[0],poly[1]);for(let i=2;i+1<poly.length;i+=2)ctx.lineTo(poly[i],poly[i+1]);ctx.closePath();ctx.fill();ctx.stroke();}});ctx.restore();}}
-if(showPoints&&ov.pt&&ov.pt.length){{ctx.strokeStyle="#38e8ff";ctx.fillStyle="#ffb84d";ctx.lineWidth=1.4/zoom;const arm=6/zoom;for(let i=0;i+2<ov.pt.length;i+=3){{const x=ov.pt[i],y=ov.pt[i+1],rad=-ov.pt[i+2]*0.01745329;ctx.beginPath();ctx.moveTo(x-arm,y);ctx.lineTo(x+arm,y);ctx.moveTo(x,y-arm);ctx.lineTo(x,y+arm);ctx.stroke();ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+Math.cos(rad)*arm*1.7,y+Math.sin(rad)*arm*1.7);ctx.stroke();ctx.beginPath();ctx.arc(x,y,2.2/zoom,0,6.2832);ctx.fill();}}}}
-if(showBones&&ov.b&&ov.b.length){{ctx.strokeStyle="rgba(255,208,86,0.92)";ctx.fillStyle="#60d5ff";ctx.lineWidth=1.6/zoom;for(let i=0;i+3<ov.b.length;i+=4){{const x0=ov.b[i],y0=ov.b[i+1];ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(ov.b[i+2],ov.b[i+3]);ctx.stroke();ctx.beginPath();ctx.arc(x0,y0,2.5/zoom,0,6.2832);ctx.fill();}}}}
-ctx.restore();}}
-function applyZoom(z){{zoom=Math.max(0.25,Math.min(6,z));cv.width=Math.round(META.frameWidth*zoom);cv.height=Math.round(META.frameHeight*zoom);$$("#zoom-grp button").forEach(x=>x.classList.toggle("active",Math.abs(parseFloat(x.dataset.zoom)-zoom)<0.05));draw();}}
-$$("#zoom-grp button").forEach(b=>{{b.onclick=()=>applyZoom(parseFloat(b.dataset.zoom));}});
-stage.addEventListener("wheel",e=>{{e.preventDefault();applyZoom(zoom+(e.deltaY<0?0.25:-0.25));}},{{passive:false}});
-function drawOnionGhost(fi,tint,alpha){{const gf=META.frames[Math.max(0,Math.min(META.frames.length-1,fi))];if(!gf)return;if(ghostCv.width!==gf.w||ghostCv.height!==gf.h){{ghostCv.width=gf.w;ghostCv.height=gf.h;}}ghostCtx.globalCompositeOperation="source-over";ghostCtx.clearRect(0,0,gf.w,gf.h);ghostCtx.drawImage(img,gf.x,gf.y,gf.w,gf.h,0,0,gf.w,gf.h);ghostCtx.globalCompositeOperation="source-in";ghostCtx.fillStyle=tint;ghostCtx.fillRect(0,0,gf.w,gf.h);ctx.save();ctx.globalAlpha=alpha;ctx.drawImage(ghostCv,0,0,gf.w,gf.h,0,0,cv.width,cv.height);ctx.restore();}}
-function draw(){{if(!img.complete||!META.frames.length)return;const idx=paramFrame!==null?paramFrame:(skinOff+curFrame),safeIdx=Math.max(0,Math.min(META.frames.length-1,idx)),f=META.frames[safeIdx];ctx.clearRect(0,0,cv.width,cv.height);ctx.imageSmoothingEnabled=zoom<2;
-if(showOnion&&paramFrame===null&&animN>1){{drawOnionGhost(skinOff+(curFrame-2+animN*2)%animN,"#26e4ff",0.15);drawOnionGhost(skinOff+(curFrame-1+animN)%animN,"#26e4ff",0.30);drawOnionGhost(skinOff+(curFrame+2)%animN,"#ff48c4",0.13);drawOnionGhost(skinOff+(curFrame+1)%animN,"#ff48c4",0.26);}}
-if(xfPrev>=0&&xfDur>0&&xfT<xfDur){{const p=Math.max(0,Math.min(1,xfT/xfDur)),pf=META.frames[Math.max(0,Math.min(META.frames.length-1,xfPrev))];ctx.save();ctx.globalAlpha=1-p;ctx.drawImage(img,pf.x,pf.y,pf.w,pf.h,0,0,cv.width,cv.height);ctx.globalAlpha=p;ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);ctx.restore();}}else ctx.drawImage(img,f.x,f.y,f.w,f.h,0,0,cv.width,cv.height);
-drawOverlay(safeIdx);if(paramFrame===null)fireEventsForFrame(curFrame);scrub.value=curFrame;const pad=n=>String(n).padStart(2,"0");statusEl.textContent=paramFrame!==null?"PARAM POSE #"+(paramFrame-animN+1):"F"+pad(curFrame+1)+" / "+pad(animN)+" \u00b7 "+(curFrame/curFps).toFixed(2)+"s";}}
-function setPlaying(p){{playing=p;if(p)paramFrame=null;btnPlay.textContent=p?"Pause":"Play";btnPlay.classList.toggle("active",p);draw();}}
-btnPlay.onclick=()=>setPlaying(!playing);
-const stepF=d=>{{paramFrame=null;setPlaying(false);curFrame=(curFrame+d+animN)%animN;lastEvtFrame=-1;draw();}};
-$("btn-prev").onclick=()=>stepF(-1);$("btn-next").onclick=()=>stepF(1);
-scrub.oninput=()=>{{paramFrame=null;setPlaying(false);curFrame=parseInt(scrub.value,10)||0;lastEvtFrame=-1;draw();}};
-if(META.params){{const panel=$("param-panel"),wrap=$("param-sliders"),inputs=[];const mkSlider=(name,min,max,def,onChange)=>{{const row=document.createElement("div");row.className="param-row";const lbl=document.createElement("label"),spN=document.createElement("span"),spV=document.createElement("span"),inp=document.createElement("input");spN.textContent=name;spV.textContent=def.toFixed(1);lbl.append(spN,spV);inp.type="range";inp.min=min;inp.max=max;inp.step=(max-min)/40;inp.value=def;inp.oninput=()=>{{const v=parseFloat(inp.value);spV.textContent=v.toFixed(1);onChange(v);}};row.append(lbl,inp);wrap.appendChild(row);inputs.push({{inp,spV,def}});return inp;}};
-if(META.params.grid2d){{const g=META.params.grid2d;let vx=g.defX,vy=g.defY;const update2d=()=>{{const tx=(vx-g.minX)/Math.max(1e-5,g.maxX-g.minX),ty=(vy-g.minY)/Math.max(1e-5,g.maxY-g.minY),ix=Math.max(0,Math.min(g.sx-1,Math.round(tx*(g.sx-1)))),iy=Math.max(0,Math.min(g.sy-1,Math.round(ty*(g.sy-1))));setPlaying(false);paramFrame=g.off+iy*g.sx+ix;draw();}};mkSlider(g.nx,g.minX,g.maxX,g.defX,v=>{{vx=v;update2d();}});mkSlider(g.ny,g.minY,g.maxY,g.defY,v=>{{vy=v;update2d();}});}}
-(META.params.sliders1d||[]).forEach(s=>{{mkSlider(s.name,s.min,s.max,s.def,v=>{{const t=(v-s.min)/Math.max(1e-5,s.max-s.min),i=Math.max(0,Math.min(s.steps-1,Math.round(t*(s.steps-1))));setPlaying(false);paramFrame=s.off+i;draw();}});}});
-if(inputs.length){{panel.classList.add("visible");$("btn-param-reset").onclick=()=>{{inputs.forEach(x=>{{x.inp.value=x.def;x.spV.textContent=x.def.toFixed(1);}});paramFrame=null;setPlaying(true);}};}}}}
-window.addEventListener("keydown",e=>{{if(e.code==="Space"){{e.preventDefault();setPlaying(!playing);}}else if(e.code==="ArrowLeft")stepF(-1);else if(e.code==="ArrowRight")stepF(1);}});
-function tick(ts){{if(lastTs){{const dt=(ts-lastTs)/1000;let dirty=false;if(xfPrev>=0&&xfDur>0){{xfT+=dt;dirty=true;if(xfT>=xfDur)xfPrev=-1;}}if(playing){{accum+=dt;const step=1/Math.max(1,curFps);if(accum>=step){{const adv=Math.floor(accum/step);accum-=adv*step;const next=(curFrame+adv)%animN;if(next<curFrame)lastEvtFrame=-1;curFrame=next;dirty=true;}}}}if(dirty)draw();}}lastTs=ts;requestAnimationFrame(tick);}}
-img.onload=()=>{{applyZoom(1);requestAnimationFrame(tick);}};img.src=ATLAS_URI;
-</script></body></html>"##
-    ))
+    let raw = miniz_oxide::inflate::decompress_to_vec(HTML_INSPECTOR_DEFLATE)
+        .map_err(|_| "decompress HTML5 template failed".to_string())?;
+    let tmpl = String::from_utf8(raw).map_err(|_| "HTML5 template utf8 error".to_string())?;
+    Ok(tmpl
+        .replace("__TITLE__", &safe_title)
+        .replace("__META__", &meta_json)
+        .replace("__PNG__", &png_b64)
+        .replace("__FPS__", &default_fps.to_string()))
 }
 
 /// Export a self-contained single-file HTML5 Canvas animation inspector to `out_html`.
@@ -2011,6 +1765,27 @@ pub fn generate_rig_svg(
         )
     };
 
+    #[inline(never)]
+    fn svg_text(svg: &mut String, x: f32, y: f32, fill: &str, size: u8, label: &str) {
+        let _ = writeln!(
+            svg,
+            "  <text x=\"{x:.1}\" y=\"{y:.1}\" fill=\"{fill}\" font-family=\"monospace\" font-size=\"{size}\">{}</text>",
+            html_escape(label)
+        );
+    }
+    #[inline(never)]
+    fn svg_poly(svg: &mut String, tag: &str, pts: &[(f32, f32)]) {
+        if pts.is_empty() {
+            return;
+        }
+        let _ = write!(svg, "  <{tag} points=\"");
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            if i > 0 { svg.push(' '); }
+            let _ = write!(svg, "{x:.1},{y:.1}");
+        }
+        svg.push_str("\"/>\n");
+    }
+
     let mut svg = String::with_capacity(4096);
     let (ox, oy) = map(Vec2::ZERO);
     let c_total = constraints.ik.len()
@@ -2022,12 +1797,15 @@ pub fn generate_rig_svg(
         svg,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 800\" width=\"800\" height=\"800\">\n\
          <rect width=\"800\" height=\"800\" fill=\"#0d111a\"/>\n\
-         <g stroke=\"#1f293d\" stroke-width=\"1\"><line x1=\"0\" y1=\"{oy:.1}\" x2=\"800\" y2=\"{oy:.1}\"/><line x1=\"{ox:.1}\" y1=\"0\" x2=\"{ox:.1}\" y2=\"800\"/></g>\n\
-         <text x=\"16\" y=\"26\" fill=\"#9bb3d9\" font-family=\"monospace\" font-size=\"13\">{} | bones={} constraints={} | {}</text>\n",
-        html_escape(&skel.name),
-        skel.bones.len(),
-        c_total,
-        html_escape(&active_label)
+         <g stroke=\"#1f293d\" stroke-width=\"1\"><line x1=\"0\" y1=\"{oy:.1}\" x2=\"800\" y2=\"{oy:.1}\"/><line x1=\"{ox:.1}\" y1=\"0\" x2=\"{ox:.1}\" y2=\"800\"/></g>\n"
+    );
+    svg_text(
+        &mut svg,
+        16.0,
+        26.0,
+        "#9bb3d9",
+        13,
+        &format!("{} | bones={} constraints={} | {active_label}", skel.name, skel.bones.len(), c_total),
     );
 
     // 1. Path attachments
@@ -2037,14 +1815,8 @@ pub fn generate_rig_svg(
             && let Some(Attachment::Path(pa)) = skel.get_attachment(None, &slot.name, att_name)
             && let Some(bp) = pose.bones.get(slot.bone_index)
         {
-            let mut pts_s = String::new();
-            for &v in &pa.vertices {
-                let (x, y) = map(bp.world.transform_point(v));
-                let _ = write!(pts_s, "{x:.1},{y:.1} ");
-            }
-            if !pts_s.is_empty() {
-                let _ = writeln!(svg, "  <polyline points=\"{}\"/>", pts_s.trim_end());
-            }
+            let pts: Vec<(f32, f32)> = pa.vertices.iter().map(|&v| map(bp.world.transform_point(v))).collect();
+            svg_poly(&mut svg, "polyline", &pts);
         }
     }
     svg.push_str("</g>\n");
@@ -2052,14 +1824,8 @@ pub fn generate_rig_svg(
     // 2. BoundingBox hitboxes
     svg.push_str("<g id=\"hitboxes\" fill=\"rgba(74,245,130,0.16)\" stroke=\"#4af582\" stroke-width=\"1.6\" stroke-dasharray=\"5 3\">\n");
     for hb in &hitboxes {
-        let mut pts_s = String::new();
-        for &v in &hb.vertices {
-            let (x, y) = map(v);
-            let _ = write!(pts_s, "{x:.1},{y:.1} ");
-        }
-        if !pts_s.is_empty() {
-            let _ = writeln!(svg, "  <polygon points=\"{}\"/>", pts_s.trim_end());
-        }
+        let pts: Vec<(f32, f32)> = hb.vertices.iter().map(|&v| map(v)).collect();
+        svg_poly(&mut svg, "polygon", &pts);
     }
     svg.push_str("</g>\n");
 
@@ -2069,17 +1835,8 @@ pub fn generate_rig_svg(
         if let (Some(a), Some(b)) = (pose.bones.get(from_b), pose.bones.get(to_b)) {
             let (x0, y0) = map(a.world.transform_point(Vec2::ZERO));
             let (x1, y1) = map(b.world.transform_point(Vec2::ZERO));
-            let _ = writeln!(
-                svg,
-                "  <line x1=\"{x0:.1}\" y1=\"{y0:.1}\" x2=\"{x1:.1}\" y2=\"{y1:.1}\" stroke=\"{color}\"/>"
-            );
-            let _ = writeln!(
-                svg,
-                "  <text x=\"{:.1}\" y=\"{:.1}\" fill=\"{color}\" font-family=\"monospace\" font-size=\"10\">{}</text>",
-                (x0 + x1) * 0.5 + 4.0,
-                (y0 + y1) * 0.5 - 4.0,
-                html_escape(label)
-            );
+            let _ = writeln!(svg, "  <line x1=\"{x0:.1}\" y1=\"{y0:.1}\" x2=\"{x1:.1}\" y2=\"{y1:.1}\" stroke=\"{color}\"/>");
+            svg_text(&mut svg, (x0 + x1) * 0.5 + 4.0, (y0 + y1) * 0.5 - 4.0, color, 10, label);
         }
     };
     for ik in &constraints.ik {
@@ -2100,13 +1857,8 @@ pub fn generate_rig_svg(
     for ph in &constraints.physics {
         if let Some(bp) = pose.bones.get(ph.bone_index) {
             let (x, y) = map(bp.world.transform_point(Vec2::ZERO));
-            let _ = writeln!(
-                svg,
-                "  <circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"10\" stroke=\"#c084fc\"/><text x=\"{:.1}\" y=\"{:.1}\" fill=\"#c084fc\" font-family=\"monospace\" font-size=\"10\">PHYS:{}</text>",
-                x + 12.0,
-                y - 8.0,
-                html_escape(&ph.name)
-            );
+            let _ = writeln!(svg, "  <circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"10\" stroke=\"#c084fc\"/>");
+            svg_text(&mut svg, x + 12.0, y - 8.0, "#c084fc", 10, &format!("PHYS:{}", ph.name));
         }
     }
     svg.push_str("</g>\n");
@@ -2134,13 +1886,8 @@ pub fn generate_rig_svg(
                 my - ny
             );
         }
-        let _ = writeln!(
-            svg,
-            "  <circle cx=\"{x0:.1}\" cy=\"{y0:.1}\" r=\"3.8\" fill=\"#60d5ff\" stroke=\"#0d111a\" stroke-width=\"1\"/><text x=\"{:.1}\" y=\"{:.1}\" fill=\"#dbe7fa\" font-family=\"monospace\" font-size=\"10\">{}</text>",
-            x0 + 6.0,
-            y0 + 3.0,
-            html_escape(name)
-        );
+        let _ = writeln!(svg, "  <circle cx=\"{x0:.1}\" cy=\"{y0:.1}\" r=\"3.8\" fill=\"#60d5ff\" stroke=\"#0d111a\" stroke-width=\"1\"/>");
+        svg_text(&mut svg, x0 + 6.0, y0 + 3.0, "#dbe7fa", 10, name);
     }
     svg.push_str("</g>\n");
 
@@ -2152,17 +1899,15 @@ pub fn generate_rig_svg(
         let (s, c) = rad.sin_cos();
         let _ = writeln!(
             svg,
-            "  <line x1=\"{:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#38e8ff\" stroke-width=\"1.5\"/><line x1=\"{x:.1}\" y1=\"{:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" stroke=\"#38e8ff\" stroke-width=\"1.5\"/><line x1=\"{x:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#ffb84d\" stroke-width=\"1.6\"/><circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.8\" fill=\"#ffb84d\"/><text x=\"{:.1}\" y=\"{:.1}\" fill=\"#38e8ff\" font-family=\"monospace\" font-size=\"10\">{}</text>",
+            "  <line x1=\"{:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#38e8ff\" stroke-width=\"1.5\"/><line x1=\"{x:.1}\" y1=\"{:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" stroke=\"#38e8ff\" stroke-width=\"1.5\"/><line x1=\"{x:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#ffb84d\" stroke-width=\"1.6\"/><circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.8\" fill=\"#ffb84d\"/>",
             x - 7.0,
             x + 7.0,
             y - 7.0,
             y + 7.0,
             x + c * 14.0,
-            y + s * 14.0,
-            x + 8.0,
-            y - 5.0,
-            html_escape(&pt.attachment_name)
+            y + s * 14.0
         );
+        svg_text(&mut svg, x + 8.0, y - 5.0, "#38e8ff", 10, &pt.attachment_name);
     }
     svg.push_str("</g>\n</svg>\n");
     Ok(svg)
@@ -2312,6 +2057,7 @@ fn to_snake_ident(raw: &str) -> String {
     out
 }
 
+#[inline(never)]
 fn escape_code_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -2391,78 +2137,85 @@ pub fn generate_bindings(rig: &RigAsset, lang: BindingLang, prefix_override: Opt
         ("points", "POINTS", "Point", &point_pairs),
     ];
 
+    let header_pre = if matches!(lang, BindingLang::GdScript) { "#" } else { "//" };
+    let _ = writeln!(out, "{header_pre} Auto-generated by tendo codegen for rig \"{}\"", escape_code_str(&rig.skeleton.name));
     match lang {
         BindingLang::Rust => {
             let mod_name = to_snake_ident(base_name);
-            let _ = writeln!(out, "// Auto-generated by tendo codegen for rig \"{}\"\n#[allow(dead_code)]\npub mod {mod_name} {{", escape_code_str(&rig.skeleton.name));
-            for (gi, &(mname, _, _, pairs)) in groups.iter().enumerate() {
-                let _ = writeln!(out, "    pub mod {mname} {{");
-                for (id, raw) in pairs {
-                    let _ = writeln!(out, "        pub const {id}: &str = \"{}\";", escape_code_str(raw));
-                }
+            let _ = writeln!(out, "#[allow(dead_code)]\npub mod {mod_name} {{");
+        }
+        BindingLang::CSharp => {
+            let _ = writeln!(out, "using System.Collections.Generic;\n\npublic static class {pascal}Rig {{");
+        }
+        BindingLang::GdScript => {
+            let _ = writeln!(out, "class_name {pascal}Rig\n");
+        }
+        BindingLang::TypeScript => {}
+    }
+
+    let (pair_pre, pair_mid, pair_end, dur_pre, dur_mid, dur_end) = match lang {
+        BindingLang::Rust => ("        pub const ", ": &str = \"", "\";\n", "                \"", "\" => Some(", "_f32),\n"),
+        BindingLang::TypeScript => ("  ", ": \"", "\",\n", "  \"", "\": ", ",\n"),
+        BindingLang::CSharp => ("        public const string ", " = \"", "\";\n", "        { \"", "\", ", "f },\n"),
+        BindingLang::GdScript => ("\t\"", "\": \"", "\",\n", "\t\"", "\": ", ",\n"),
+    };
+
+    for (gi, &(mname, suffix, tsuf, pairs)) in groups.iter().enumerate() {
+        match lang {
+            BindingLang::Rust => { let _ = writeln!(out, "    pub mod {mname} {{"); }
+            BindingLang::TypeScript => { let _ = writeln!(out, "export const {upper_prefix}_{suffix} = {{"); }
+            BindingLang::CSharp => { let _ = writeln!(out, "    public static class {tsuf}s {{"); }
+            BindingLang::GdScript => { let _ = writeln!(out, "const {suffix} := {{"); }
+        }
+        for (id, raw) in pairs {
+            out.push_str(pair_pre);
+            out.push_str(id);
+            out.push_str(pair_mid);
+            out.push_str(&escape_code_str(raw));
+            out.push_str(pair_end);
+        }
+        let emit_durs = |out: &mut String| {
+            for a in &rig.animations {
+                let _ = write!(out, "{dur_pre}{}{dur_mid}{:.6}{dur_end}", escape_code_str(&a.name), a.duration);
+            }
+        };
+        match lang {
+            BindingLang::Rust => {
                 if gi == 0 {
                     out.push_str("        pub fn duration(name: &str) -> Option<f32> {\n            match name {\n");
-                    for a in &rig.animations {
-                        let _ = writeln!(out, "                \"{}\" => Some({:.6}_f32),", escape_code_str(&a.name), a.duration);
-                    }
+                    emit_durs(&mut out);
                     out.push_str("                _ => None,\n            }\n        }\n");
                 }
                 out.push_str("    }\n");
             }
-            out.push_str("}\n");
-        }
-        BindingLang::TypeScript => {
-            let _ = writeln!(out, "// Auto-generated by tendo codegen for rig \"{}\"", escape_code_str(&rig.skeleton.name));
-            for (gi, &(_, suffix, tsuf, pairs)) in groups.iter().enumerate() {
-                let _ = writeln!(out, "export const {upper_prefix}_{suffix} = {{");
-                for (id, raw) in pairs {
-                    let _ = writeln!(out, "  {id}: \"{}\",", escape_code_str(raw));
-                }
+            BindingLang::TypeScript => {
                 let _ = writeln!(out, "}} as const;\nexport type {pascal}{tsuf} = (typeof {upper_prefix}_{suffix})[keyof typeof {upper_prefix}_{suffix}];");
                 if gi == 0 {
                     let _ = writeln!(out, "export const {upper_prefix}_ANIM_DURATIONS: Record<string, number> = {{");
-                    for a in &rig.animations {
-                        let _ = writeln!(out, "  \"{}\": {:.6},", escape_code_str(&a.name), a.duration);
-                    }
+                    emit_durs(&mut out);
                     out.push_str("};\n");
                 }
             }
-        }
-        BindingLang::CSharp => {
-            let _ = writeln!(out, "// Auto-generated by tendo codegen for rig \"{}\"\nusing System.Collections.Generic;\n\npublic static class {pascal}Rig {{", escape_code_str(&rig.skeleton.name));
-            for (gi, &(_, _, tsuf, pairs)) in groups.iter().enumerate() {
-                let _ = writeln!(out, "    public static class {tsuf}s {{");
-                for (id, raw) in pairs {
-                    let _ = writeln!(out, "        public const string {id} = \"{}\";", escape_code_str(raw));
-                }
+            BindingLang::CSharp => {
                 out.push_str("    }\n");
                 if gi == 0 {
                     out.push_str("    public static readonly IReadOnlyDictionary<string, float> AnimDurations = new Dictionary<string, float> {\n");
-                    for a in &rig.animations {
-                        let _ = writeln!(out, "        {{ \"{}\", {:.6}f }},", escape_code_str(&a.name), a.duration);
-                    }
+                    emit_durs(&mut out);
                     out.push_str("    };\n");
                 }
             }
-            out.push_str("}\n");
-        }
-        BindingLang::GdScript => {
-            let _ = writeln!(out, "# Auto-generated by tendo codegen for rig \"{}\"\nclass_name {pascal}Rig\n", escape_code_str(&rig.skeleton.name));
-            for (gi, &(_, suffix, _, pairs)) in groups.iter().enumerate() {
-                let _ = writeln!(out, "const {suffix} := {{");
-                for (id, raw) in pairs {
-                    let _ = writeln!(out, "\t\"{id}\": \"{}\",", escape_code_str(raw));
-                }
+            BindingLang::GdScript => {
                 out.push_str("}\n");
                 if gi == 0 {
                     out.push_str("const ANIM_DURATIONS := {\n");
-                    for a in &rig.animations {
-                        let _ = writeln!(out, "\t\"{}\": {:.6},", escape_code_str(&a.name), a.duration);
-                    }
+                    emit_durs(&mut out);
                     out.push_str("}\n");
                 }
             }
         }
+    }
+    if matches!(lang, BindingLang::Rust | BindingLang::CSharp) {
+        out.push_str("}\n");
     }
     out
 }
@@ -3764,6 +3517,18 @@ mod html_tests {
         // Bottom row (oy=32, fh=32) -> Unity bottom-left y = 0
         assert!(a.contains("y: 0"));
         assert!(a.contains("pivot: {x: 0.500000, y: 0.250000}"));
+    }
+
+    #[test]
+    fn deflated_html_inspector_template_decompresses_cleanly_with_all_tokens_substituted() {
+        let mut f = RgbaImage::new(16, 16);
+        f.fill([40, 120, 220, 255]);
+        let html = generate_html_preview_with_params(&[f], 1, 30.0, "Hero <A&B>", None)
+            .expect("generate deflated HTML5 preview");
+        assert!(html.starts_with("<!DOCTYPE html>\n"));
+        assert!(html.contains("<title>Hero &lt;A&amp;B&gt; — Tendo HTML5 Preview</title>"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(!html.contains("__TITLE__") && !html.contains("__META__") && !html.contains("__PNG__") && !html.contains("__FPS__"));
     }
 }
 

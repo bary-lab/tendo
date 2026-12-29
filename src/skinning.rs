@@ -661,20 +661,7 @@ pub struct AutoWeightReport {
 
 impl AutoWeightReport {
     pub fn to_json(&self) -> JsonValue {
-        JsonValue::obj(vec![
-            ("slot", JsonValue::String(self.slot.clone())),
-            ("attachment", JsonValue::String(self.attachment.clone())),
-            (
-                "convertedFromRegion",
-                JsonValue::Bool(self.converted_from_region),
-            ),
-            ("vertices", JsonValue::int(self.vertex_count as i64)),
-            ("triangles", JsonValue::int(self.triangle_count as i64)),
-            ("hullLen", JsonValue::int(self.hull_len as i64)),
-            ("bones", JsonValue::int(self.bone_count as i64)),
-            ("maxInfluences", JsonValue::int(self.max_influences as i64)),
-            ("avgInfluences", JsonValue::num(self.avg_influences)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.str("slot", &self.slot); __o.str("attachment", &self.attachment); __o.bool("convertedFromRegion", self.converted_from_region); __o.int("vertices", self.vertex_count as i64); __o.int("triangles", self.triangle_count as i64); __o.int("hullLen", self.hull_len as i64); __o.int("bones", self.bone_count as i64); __o.int("maxInfluences", self.max_influences as i64); __o.num("avgInfluences", self.avg_influences); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -1174,21 +1161,7 @@ impl TracedHullMesh {
             tris.push(JsonValue::int(b as i64));
             tris.push(JsonValue::int(c as i64));
         }
-        JsonValue::obj(vec![
-            ("name", JsonValue::String(name.to_string())),
-            ("type", JsonValue::String("mesh".into())),
-            ("width", JsonValue::int(self.width as i64)),
-            ("height", JsonValue::int(self.height as i64)),
-            ("vertexCount", JsonValue::int(self.vertices.len() as i64)),
-            ("triangleCount", JsonValue::int(self.triangles.len() as i64)),
-            ("hull", JsonValue::int(self.vertices.len() as i64)),
-            ("hullArea", JsonValue::num(self.hull_area)),
-            ("rectArea", JsonValue::num(self.rect_area)),
-            ("overdrawSavingsPct", JsonValue::num(self.overdraw_savings_pct)),
-            ("uvs", JsonValue::Array(uvs)),
-            ("triangles", JsonValue::Array(tris)),
-            ("vertices", JsonValue::Array(verts)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.str("name", name); __o.str("type", "mesh"); __o.int("width", self.width as i64); __o.int("height", self.height as i64); __o.int("vertexCount", self.vertices.len() as i64); __o.int("triangleCount", self.triangles.len() as i64); __o.int("hull", self.vertices.len() as i64); __o.num("hullArea", self.hull_area); __o.num("rectArea", self.rect_area); __o.num("overdrawSavingsPct", self.overdraw_savings_pct); __o.kv("uvs", JsonValue::Array(uvs)); __o.kv("triangles", JsonValue::Array(tris)); __o.kv("vertices", JsonValue::Array(verts)); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -1203,48 +1176,6 @@ impl TracedHullMesh {
             self.rect_area
         )
     }
-}
-
-fn hull_cross(o: Vec2, a: Vec2, b: Vec2) -> f32 {
-    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
-}
-
-fn convex_hull_ccw(pts: &mut Vec<Vec2>) -> Vec<Vec2> {
-    crate::math::compact_sort_by(pts, |a, b| {
-        a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
-    });
-    pts.dedup_by(|a, b| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6);
-    if pts.len() < 3 {
-        return pts.clone();
-    }
-    let mut lower: Vec<Vec2> = Vec::with_capacity(pts.len());
-    for &p in pts.iter() {
-        while lower.len() >= 2 {
-            let n = lower.len();
-            if hull_cross(lower[n - 2], lower[n - 1], p) <= 1e-5 {
-                lower.pop();
-            } else {
-                break;
-            }
-        }
-        lower.push(p);
-    }
-    let mut upper: Vec<Vec2> = Vec::with_capacity(pts.len());
-    for &p in pts.iter().rev() {
-        while upper.len() >= 2 {
-            let n = upper.len();
-            if hull_cross(upper[n - 2], upper[n - 1], p) <= 1e-5 {
-                upper.pop();
-            } else {
-                break;
-            }
-        }
-        upper.push(p);
-    }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
 }
 
 fn line_intersect_2d(p1: Vec2, d1: Vec2, p2: Vec2, d2: Vec2) -> Option<Vec2> {
@@ -1389,7 +1320,7 @@ pub fn trace_alpha_hull_mesh(
     }
 
     // 2. Andrew's Monotone Chain convex hull (CCW in image coordinates)
-    let mut hull = convex_hull_ccw(&mut candidates);
+    let mut hull = crate::mesh_gen::convex_hull_ccw(&candidates);
     if hull.len() < 3 {
         return Err("degenerate alpha hull (< 3 vertices)".into());
     }
@@ -1550,17 +1481,7 @@ pub struct TightMeshReport {
 
 impl TightMeshReport {
     pub fn to_json(&self) -> crate::json::JsonValue {
-        use crate::json::JsonValue;
-        JsonValue::obj(vec![
-            ("scannedRegions", JsonValue::int(self.scanned_regions as i64)),
-            ("convertedRegions", JsonValue::int(self.converted_regions as i64)),
-            ("skippedRegions", JsonValue::int(self.skipped_regions as i64)),
-            (
-                "totalOverdrawSavingsPct",
-                JsonValue::num(self.total_overdraw_savings_pct),
-            ),
-            ("addedTriangles", JsonValue::int(self.added_triangles as i64)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.int("scannedRegions", self.scanned_regions as i64); __o.int("convertedRegions", self.converted_regions as i64); __o.int("skippedRegions", self.skipped_regions as i64); __o.num("totalOverdrawSavingsPct", self.total_overdraw_savings_pct); __o.int("addedTriangles", self.added_triangles as i64); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -1670,6 +1591,316 @@ pub fn optimize_rig_tight_meshes(
             (100.0 * (1.0 - total_final_area / total_rect_area)).clamp(0.0, 100.0);
     }
     (out, rep)
+}
+
+/// Telemetry returned by [`audit_skinning_qa`] — detects GPU skinning & mesh topology defects
+/// across all `MeshAttachment`s in a rig's default and named skins.
+#[derive(Debug, Clone, Default)]
+pub struct SkinningQaReport {
+    pub max_influences: usize,
+    pub scanned_meshes: usize,
+    pub unnormalized_vertices: usize,
+    pub orphan_vertices: usize,
+    pub invalid_weight_values: usize,
+    pub over_influence_vertices: usize,
+    pub oob_bone_indices: usize,
+    pub degenerate_triangles: usize,
+    pub oob_triangle_indices: usize,
+    pub issues: Vec<String>,
+    pub passed: bool,
+}
+
+impl SkinningQaReport {
+    pub fn total_defects(&self) -> usize {
+        self.unnormalized_vertices
+            + self.orphan_vertices
+            + self.invalid_weight_values
+            + self.over_influence_vertices
+            + self.oob_bone_indices
+            + self.degenerate_triangles
+            + self.oob_triangle_indices
+    }
+
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        { let mut __o = crate::json::JsonObj::new(); __o.bool("passed", self.passed); __o.int("maxInfluences", self.max_influences as i64); __o.int("scannedMeshes", self.scanned_meshes as i64); __o.int("unnormalizedVertices", self.unnormalized_vertices as i64); __o.int("orphanVertices", self.orphan_vertices as i64); __o.int("invalidWeightValues", self.invalid_weight_values as i64); __o.int("overInfluenceVertices", self.over_influence_vertices as i64); __o.int("oobBoneIndices", self.oob_bone_indices as i64); __o.int("degenerateTriangles", self.degenerate_triangles as i64); __o.int("oobTriangleIndices", self.oob_triangle_indices as i64); __o.kv("issues", JsonValue::Array(self.issues.iter().cloned().map(JsonValue::String).collect())); __o.finish() }
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "passed={} meshes={} unnorm={} orphan={} invalid={} over_inf={} oob_bone={} degen_tri={} oob_tri={}",
+            self.passed,
+            self.scanned_meshes,
+            self.unnormalized_vertices,
+            self.orphan_vertices,
+            self.invalid_weight_values,
+            self.over_influence_vertices,
+            self.oob_bone_indices,
+            self.degenerate_triangles,
+            self.oob_triangle_indices
+        )
+    }
+}
+
+/// Summary returned by [`fix_mesh_weights`] / `tendo fix-weights`.
+#[derive(Debug, Clone, Default)]
+pub struct SkinningFixSummary {
+    pub max_influences: usize,
+    pub fixed_meshes: usize,
+    pub pruned_invalid_weights: usize,
+    pub capped_over_influence_vertices: usize,
+    pub renormalized_vertices: usize,
+    pub rebound_orphan_vertices: usize,
+    pub removed_degenerate_triangles: usize,
+    pub removed_oob_triangles: usize,
+}
+
+impl SkinningFixSummary {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        { let mut __o = crate::json::JsonObj::new(); __o.int("maxInfluences", self.max_influences as i64); __o.int("fixedMeshes", self.fixed_meshes as i64); __o.int("prunedInvalidWeights", self.pruned_invalid_weights as i64); __o.int("cappedOverInfluenceVertices", self.capped_over_influence_vertices as i64); __o.int("renormalizedVertices", self.renormalized_vertices as i64); __o.int("reboundOrphanVertices", self.rebound_orphan_vertices as i64); __o.int("removedDegenerateTriangles", self.removed_degenerate_triangles as i64); __o.int("removedOobTriangles", self.removed_oob_triangles as i64); __o.finish() }
+    }
+
+    pub fn format_human(&self) -> String {
+        format!(
+            "fixed_meshes={} pruned_invalid={} capped_over_inf={} renorm={} rebound_orphan={} rm_degen_tri={} rm_oob_tri={}",
+            self.fixed_meshes,
+            self.pruned_invalid_weights,
+            self.capped_over_influence_vertices,
+            self.renormalized_vertices,
+            self.rebound_orphan_vertices,
+            self.removed_degenerate_triangles,
+            self.removed_oob_triangles
+        )
+    }
+}
+
+#[inline]
+fn tri_area_2d(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+    0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs()
+}
+
+/// Audit all `MeshAttachment`s across `rig`'s default & named skins for GPU skinning & mesh defects:
+/// unnormalized weights (`|sum - 1| > 1e-3`), zero-weight orphan vertices, NaN/negative weights,
+/// vertices exceeding `max_influences` (default 4 for GPU skinning), out-of-bounds bone indices,
+/// degenerate zero-area triangles (`area < 1e-6`), and out-of-bounds triangle indices.
+pub fn audit_skinning_qa(rig: &RigAsset, max_influences: usize) -> SkinningQaReport {
+    let max_k = max_influences.max(1);
+    let n_bones = rig.skeleton.bones.len();
+    let mut rep = SkinningQaReport {
+        max_influences: max_k,
+        ..Default::default()
+    };
+
+    for skin in std::iter::once(&rig.skeleton.default_skin).chain(rig.skeleton.skins.iter()) {
+        for ((slot_name, att_name), att) in &skin.attachments {
+            let Attachment::Mesh(mesh) = att else {
+                continue;
+            };
+            rep.scanned_meshes += 1;
+            let v_cnt = mesh.vertices.len();
+
+            let mut m_unnorm = 0usize;
+            let mut m_orphan = 0usize;
+            let mut m_invalid = 0usize;
+            let mut m_over = 0usize;
+            let mut m_oob_b = 0usize;
+            let mut m_degen = 0usize;
+            let mut m_oob_t = 0usize;
+
+            if !mesh.weights.is_empty() {
+                for infs in &mesh.weights {
+                    if infs.is_empty() {
+                        m_orphan += 1;
+                        continue;
+                    }
+                    if infs.len() > max_k {
+                        m_over += 1;
+                    }
+                    let mut sum = 0.0f32;
+                    let mut valid_pos = 0usize;
+                    let mut bad_val = false;
+                    for bw in infs {
+                        if bw.bone_index >= n_bones {
+                            m_oob_b += 1;
+                        }
+                        if !bw.weight.is_finite() || bw.weight < 0.0 {
+                            m_invalid += 1;
+                            bad_val = true;
+                        } else if bw.weight > 0.0 {
+                            sum += bw.weight;
+                            valid_pos += 1;
+                        }
+                    }
+                    if valid_pos == 0 {
+                        m_orphan += 1;
+                    } else if !bad_val && (sum - 1.0).abs() > 1e-3 {
+                        m_unnorm += 1;
+                    }
+                }
+            }
+
+            for &[i0, i1, i2] in &mesh.triangles {
+                let (u0, u1, u2) = (i0 as usize, i1 as usize, i2 as usize);
+                if u0 >= v_cnt || u1 >= v_cnt || u2 >= v_cnt {
+                    m_oob_t += 1;
+                } else if u0 == u1
+                    || u1 == u2
+                    || u0 == u2
+                    || tri_area_2d(mesh.vertices[u0], mesh.vertices[u1], mesh.vertices[u2]) < 1e-6
+                {
+                    m_degen += 1;
+                }
+            }
+
+            rep.unnormalized_vertices += m_unnorm;
+            rep.orphan_vertices += m_orphan;
+            rep.invalid_weight_values += m_invalid;
+            rep.over_influence_vertices += m_over;
+            rep.oob_bone_indices += m_oob_b;
+            rep.degenerate_triangles += m_degen;
+            rep.oob_triangle_indices += m_oob_t;
+
+            if m_unnorm + m_orphan + m_invalid + m_over + m_oob_b + m_degen + m_oob_t > 0 {
+                rep.issues.push(format!(
+                    "{}/{}/{}: unnorm={m_unnorm} orphan={m_orphan} invalid={m_invalid} over_inf={m_over} oob_bone={m_oob_b} degen_tri={m_degen} oob_tri={m_oob_t}",
+                    skin.name, slot_name, att_name
+                ));
+            }
+        }
+    }
+
+    rep.passed = rep.total_defects() == 0;
+    rep
+}
+
+/// Automatically repair GPU skinning & mesh topology defects across all `MeshAttachment`s in `rig`:
+/// prunes out-of-bounds / NaN / non-positive weights, caps each vertex to top-`max_influences`
+/// bones, renormalizes weights to `|sum - 1.0| < 1e-6`, rebinds orphan zero-weight vertices onto
+/// their owning slot's parent bone (`weight = 1.0`), and strips OOB & degenerate zero-area triangles.
+pub fn fix_mesh_weights(rig: &mut RigAsset, max_influences: usize) -> SkinningFixSummary {
+    let max_k = max_influences.max(1);
+    rig.skeleton.compute_bind_poses();
+    let n_bones = rig.skeleton.bones.len();
+    let inv_bind = rig.skeleton.inv_bind_world.clone();
+    let slot_bones: Vec<(String, usize)> = rig
+        .skeleton
+        .slots
+        .iter()
+        .map(|s| (s.name.clone(), s.bone_index))
+        .collect();
+
+    let mut summary = SkinningFixSummary {
+        max_influences: max_k,
+        ..Default::default()
+    };
+
+    let fix_skin = |skin: &mut crate::skeleton::Skin, summary: &mut SkinningFixSummary| {
+        for ((slot_name, _), att) in &mut skin.attachments {
+            let Attachment::Mesh(mesh) = att else {
+                continue;
+            };
+            let fallback_bone = slot_bones
+                .iter()
+                .find(|(sn, _)| sn == slot_name)
+                .map(|(_, bi)| *bi)
+                .filter(|&bi| bi < n_bones)
+                .unwrap_or(0);
+            let mut touched = false;
+
+            if !mesh.weights.is_empty() && n_bones > 0 {
+                let v_len = mesh.vertices.len();
+                for (vi, infs) in mesh.weights.iter_mut().enumerate() {
+                    let before_len = infs.len();
+                    infs.retain(|bw| {
+                        bw.bone_index < n_bones && bw.weight.is_finite() && bw.weight > 0.0
+                    });
+                    if infs.len() < before_len {
+                        summary.pruned_invalid_weights += before_len - infs.len();
+                        touched = true;
+                    }
+
+                    // Merge duplicate bone entries on the same vertex
+                    if infs.len() > 1 {
+                        let mut merged: Vec<BoneWeight> = Vec::with_capacity(infs.len());
+                        for bw in infs.iter() {
+                            if let Some(ex) = merged.iter_mut().find(|m| m.bone_index == bw.bone_index) {
+                                let w_tot = ex.weight + bw.weight;
+                                if w_tot > 1e-12 {
+                                    ex.bind_local = (ex.bind_local * ex.weight + bw.bind_local * bw.weight) * (1.0 / w_tot);
+                                }
+                                ex.weight = w_tot;
+                                touched = true;
+                            } else {
+                                merged.push(*bw);
+                            }
+                        }
+                        *infs = merged;
+                    }
+
+                    if infs.len() > max_k {
+                        crate::math::compact_sort_stable_by(infs, |a, b| b.weight.total_cmp(&a.weight));
+                        infs.truncate(max_k);
+                        summary.capped_over_influence_vertices += 1;
+                        touched = true;
+                    }
+
+                    if infs.is_empty() {
+                        let world_v = if vi < v_len { mesh.vertices[vi] } else { Vec2::ZERO };
+                        let inv_m = inv_bind.get(fallback_bone).copied().unwrap_or(Affine2D::IDENTITY);
+                        infs.push(BoneWeight {
+                            bone_index: fallback_bone,
+                            bind_local: inv_m.transform_point(world_v),
+                            weight: 1.0,
+                        });
+                        summary.rebound_orphan_vertices += 1;
+                        touched = true;
+                    } else {
+                        let sum: f32 = infs.iter().map(|b| b.weight).sum();
+                        if (sum - 1.0).abs() > 1e-6 && sum > 1e-12 {
+                            let inv = 1.0 / sum;
+                            for bw in infs.iter_mut() {
+                                bw.weight *= inv;
+                            }
+                            summary.renormalized_vertices += 1;
+                            touched = true;
+                        }
+                    }
+                }
+            }
+
+            let v_cnt = mesh.vertices.len();
+            let orig_tris = mesh.triangles.len();
+            let mut clean_tris = Vec::with_capacity(orig_tris);
+            for &tri in &mesh.triangles {
+                let (u0, u1, u2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if u0 >= v_cnt || u1 >= v_cnt || u2 >= v_cnt {
+                    summary.removed_oob_triangles += 1;
+                    touched = true;
+                } else if u0 == u1
+                    || u1 == u2
+                    || u0 == u2
+                    || tri_area_2d(mesh.vertices[u0], mesh.vertices[u1], mesh.vertices[u2]) < 1e-6
+                {
+                    summary.removed_degenerate_triangles += 1;
+                    touched = true;
+                } else {
+                    clean_tris.push(tri);
+                }
+            }
+            if clean_tris.len() != orig_tris {
+                mesh.triangles = clean_tris;
+            }
+            if touched {
+                summary.fixed_meshes += 1;
+            }
+        }
+    };
+
+    fix_skin(&mut rig.skeleton.default_skin, &mut summary);
+    for skin in &mut rig.skeleton.skins {
+        fix_skin(skin, &mut summary);
+    }
+    summary
 }
 
 #[cfg(test)]
@@ -2469,5 +2700,191 @@ mod tests {
             };
             assert!(m.vertices.len() >= 4 && m.triangles.len() >= 2);
         }
+    }
+
+    #[test]
+    fn audit_skinning_qa_detects_all_defect_classes_and_fix_mesh_weights_heals_to_zero() {
+        use crate::constraints::ConstraintRig;
+        use crate::skeleton::SlotData;
+
+        let mut s = SkeletonData::new("broken_rig");
+        for i in 0..6 {
+            let parent = if i == 0 { None } else { Some(i - 1) };
+            s.add_bone(BoneData::new(format!("b{i}"), parent).with_pos(10.0, 0.0).with_length(10.0));
+        }
+        s.add_slot(SlotData::new("cloak", 1));
+        s.compute_bind_poses();
+
+        // Construct pathological mesh exhibiting ALL 6 defect classes:
+        // v0: 6 bone influences (exceeds GPU limit 4) & unnormalized sum != 1
+        // v1: OOB bone_index=99 + negative/NaN weights + valid weight unnormalized
+        // v2: orphan empty weights
+        // v3: all-zero weights (orphan)
+        // triangles: 1 valid, 1 zero-area collinear degenerate, 1 duplicate-vertex degenerate, 1 OOB index
+        let mesh = MeshAttachment {
+            name: "cloak".into(),
+            region_name: "cloak".into(),
+            width: 40.0,
+            height: 40.0,
+            vertices: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(20.0, 0.0),
+                Vec2::new(20.0, 20.0),
+                Vec2::new(10.0, 0.0), // collinear with v0-v1
+            ],
+            uvs: vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.5, 0.0)],
+            triangles: vec![
+                [0, 1, 2],  // valid
+                [0, 3, 1],  // degenerate zero-area collinear
+                [0, 0, 2],  // degenerate duplicate vertex
+                [0, 1, 99], // OOB triangle index
+            ],
+            hull_len: 4,
+            weights: vec![
+                vec![
+                    BoneWeight { bone_index: 0, bind_local: Vec2::ZERO, weight: 0.40 },
+                    BoneWeight { bone_index: 1, bind_local: Vec2::ZERO, weight: 0.30 },
+                    BoneWeight { bone_index: 2, bind_local: Vec2::ZERO, weight: 0.25 },
+                    BoneWeight { bone_index: 3, bind_local: Vec2::ZERO, weight: 0.20 },
+                    BoneWeight { bone_index: 4, bind_local: Vec2::ZERO, weight: 0.10 },
+                    BoneWeight { bone_index: 5, bind_local: Vec2::ZERO, weight: 0.05 },
+                ],
+                vec![
+                    BoneWeight { bone_index: 99, bind_local: Vec2::ZERO, weight: 0.5 },
+                    BoneWeight { bone_index: 1, bind_local: Vec2::ZERO, weight: -0.2 },
+                    BoneWeight { bone_index: 2, bind_local: Vec2::ZERO, weight: f32::NAN },
+                    BoneWeight { bone_index: 0, bind_local: Vec2::ZERO, weight: 0.4 },
+                ],
+                vec![],
+                vec![BoneWeight { bone_index: 1, bind_local: Vec2::ZERO, weight: 0.0 }],
+            ],
+            skinning: SkinningMode::Dqs,
+            blendshapes: Vec::new(),
+            color: Color::WHITE,
+        };
+        s.default_skin.insert("cloak", Attachment::Mesh(mesh));
+        let mut rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        let qa_before = audit_skinning_qa(&rig, 4);
+        assert!(!qa_before.passed);
+        assert_eq!(qa_before.scanned_meshes, 1);
+        assert_eq!(qa_before.over_influence_vertices, 1);
+        assert_eq!(qa_before.unnormalized_vertices, 1);
+        assert_eq!(qa_before.oob_bone_indices, 1);
+        assert_eq!(qa_before.invalid_weight_values, 2);
+        assert_eq!(qa_before.orphan_vertices, 2);
+        assert_eq!(qa_before.degenerate_triangles, 2);
+        assert_eq!(qa_before.oob_triangle_indices, 1);
+
+        let fix = fix_mesh_weights(&mut rig, 4);
+        assert_eq!(fix.fixed_meshes, 1);
+        assert_eq!(fix.capped_over_influence_vertices, 1);
+        assert_eq!(fix.rebound_orphan_vertices, 2);
+        assert_eq!(fix.removed_degenerate_triangles, 2);
+        assert_eq!(fix.removed_oob_triangles, 1);
+        assert!(fix.pruned_invalid_weights >= 4);
+
+        let qa_after = audit_skinning_qa(&rig, 4);
+        assert!(qa_after.passed, "post-fix QA must pass: {}", qa_after.format_human());
+        assert_eq!(qa_after.total_defects(), 0);
+
+        let Some(Attachment::Mesh(fixed_m)) = rig.skeleton.default_skin.get("cloak", "cloak") else {
+            panic!("mesh missing");
+        };
+        assert_eq!(fixed_m.triangles, vec![[0, 1, 2]]);
+        for infs in &fixed_m.weights {
+            assert!(!infs.is_empty() && infs.len() <= 4);
+            let sum: f32 = infs.iter().map(|b| b.weight).sum();
+            assert!((sum - 1.0).abs() < 1e-6, "sum={sum}");
+            for bw in infs {
+                assert!(bw.bone_index < 6 && bw.weight > 0.0 && bw.weight.is_finite());
+            }
+        }
+        // Orphan v2 & v3 must be rebound onto owning slot's parent bone (bone 1)
+        assert_eq!(fixed_m.weights[2][0].bone_index, 1);
+        assert_eq!(fixed_m.weights[3][0].bone_index, 1);
+    }
+
+    #[test]
+    fn fix_mesh_weights_heals_named_skins_and_merges_duplicate_bone_entries() {
+        use crate::constraints::ConstraintRig;
+        use crate::skeleton::{Skin, SlotData};
+
+        let mut s = SkeletonData::new("multi_skin");
+        let b0 = s.add_bone(BoneData::new("root", None));
+        let b1 = s.add_bone(BoneData::new("arm", Some(b0)).with_pos(15.0, 0.0));
+        s.add_slot(SlotData::new("sleeve", b1));
+        s.compute_bind_poses();
+
+        let mut alt = Skin::new("alt");
+        alt.insert(
+            "sleeve",
+            Attachment::Mesh(MeshAttachment {
+                name: "sleeve_alt".into(),
+                region_name: "sleeve_alt".into(),
+                width: 20.0,
+                height: 20.0,
+                vertices: vec![Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(10.0, 20.0)],
+                uvs: vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.5, 1.0)],
+                triangles: vec![[0, 1, 2]],
+                hull_len: 3,
+                weights: vec![
+                    // Duplicate bone_index=1 entries summing to 0.5 -> merge & normalize to 1.0
+                    vec![
+                        BoneWeight { bone_index: b1, bind_local: Vec2::new(2.0, 0.0), weight: 0.25 },
+                        BoneWeight { bone_index: b1, bind_local: Vec2::new(4.0, 0.0), weight: 0.25 },
+                    ],
+                    vec![BoneWeight { bone_index: b0, bind_local: Vec2::ZERO, weight: 2.0 }],
+                    vec![BoneWeight { bone_index: b1, bind_local: Vec2::ZERO, weight: 1.0 }],
+                ],
+                skinning: SkinningMode::Lbs,
+                blendshapes: Vec::new(),
+                color: Color::WHITE,
+            }),
+        );
+        s.add_skin(alt);
+        let mut rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+
+        assert!(!audit_skinning_qa(&rig, 4).passed);
+        let fix = fix_mesh_weights(&mut rig, 4);
+        assert_eq!(fix.fixed_meshes, 1);
+        assert!(audit_skinning_qa(&rig, 4).passed);
+        let Some(Attachment::Mesh(m)) = rig.skeleton.skins[0].get("sleeve", "sleeve_alt") else {
+            panic!("missing named skin mesh");
+        };
+        assert_eq!(m.weights[0].len(), 1);
+        assert!((m.weights[0][0].weight - 1.0).abs() < 1e-6);
+        assert!((m.weights[0][0].bind_local.x - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn audit_skinning_qa_passes_clean_mesh_and_serializes_json() {
+        use crate::constraints::ConstraintRig;
+        use crate::skeleton::SlotData;
+
+        let (mut s, m) = make_bar_mesh_and_two_bone_rig(SkinningMode::Dqs);
+        s.add_slot(SlotData::new("bar", 0));
+        s.default_skin.insert("bar", Attachment::Mesh(m));
+        let rig = RigAsset {
+            skeleton: s,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let qa = audit_skinning_qa(&rig, 4);
+        assert!(qa.passed, "clean CDT+heat mesh must pass QA: {}", qa.format_human());
+        let j = qa.to_json().to_json_string(false);
+        assert!(j.contains("\"passed\":true"));
+        assert!(j.contains("\"maxInfluences\":4"));
     }
 }

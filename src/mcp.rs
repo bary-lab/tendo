@@ -65,23 +65,10 @@ impl McpServer {
         let resp = match method {
             "initialize" => jsonrpc_ok(
                 id,
-                JsonValue::obj(vec![
-                    ("protocolVersion", JsonValue::String("2024-11-05".into())),
-                    (
-                        "capabilities",
-                        JsonValue::obj(vec![("tools", JsonValue::obj(Vec::<(&str, JsonValue)>::new()))]),
-                    ),
-                    (
-                        "serverInfo",
-                        JsonValue::obj(vec![
-                            ("name", JsonValue::String("tendo".into())),
-                            ("version", JsonValue::String(env!("CARGO_PKG_VERSION").into())),
-                        ]),
-                    ),
-                ]),
+                { let mut __o = crate::json::JsonObj::new(); __o.str("protocolVersion", "2024-11-05"); __o.kv("capabilities", { let mut __o = crate::json::JsonObj::new(); __o.kv("tools", JsonValue::obj(Vec::<(&str, JsonValue)>::new())); __o.finish() }); __o.kv("serverInfo", { let mut __o = crate::json::JsonObj::new(); __o.str("name", "tendo"); __o.kv("version", JsonValue::String(env!("CARGO_PKG_VERSION").into())); __o.finish() }); __o.finish() },
             ),
             "ping" => jsonrpc_ok(id, JsonValue::obj(Vec::<(&str, JsonValue)>::new())),
-            "tools/list" => jsonrpc_ok(id, JsonValue::obj(vec![("tools", slim_5_tool_schemas())])),
+            "tools/list" => jsonrpc_ok(id, { let mut __o = crate::json::JsonObj::new(); __o.kv("tools", slim_5_tool_schemas()); __o.finish() }),
             "tools/call" => {
                 let tool_name = params
                     .and_then(|p| p.get("name"))
@@ -91,29 +78,11 @@ impl McpServer {
                 match self.dispatch_tool(tool_name, args) {
                     Ok(payload) => jsonrpc_ok(
                         id,
-                        JsonValue::obj(vec![
-                            (
-                                "content",
-                                JsonValue::Array(vec![JsonValue::obj(vec![
-                                    ("type", JsonValue::String("text".into())),
-                                    ("text", JsonValue::String(payload.to_json_string(true))),
-                                ])]),
-                            ),
-                            ("isError", JsonValue::Bool(false)),
-                        ]),
+                        { let mut __o = crate::json::JsonObj::new(); __o.kv("content", JsonValue::Array(vec![{ let mut __o = crate::json::JsonObj::new(); __o.str("type", "text"); __o.kv("text", JsonValue::String(payload.to_json_string(true))); __o.finish() }])); __o.bool("isError", false); __o.finish() },
                     ),
                     Err(err_msg) => jsonrpc_ok(
                         id,
-                        JsonValue::obj(vec![
-                            (
-                                "content",
-                                JsonValue::Array(vec![JsonValue::obj(vec![
-                                    ("type", JsonValue::String("text".into())),
-                                    ("text", JsonValue::String(err_msg)),
-                                ])]),
-                            ),
-                            ("isError", JsonValue::Bool(true)),
-                        ]),
+                        { let mut __o = crate::json::JsonObj::new(); __o.kv("content", JsonValue::Array(vec![{ let mut __o = crate::json::JsonObj::new(); __o.str("type", "text"); __o.kv("text", JsonValue::String(err_msg)); __o.finish() }])); __o.bool("isError", true); __o.finish() },
                     ),
                 }
             }
@@ -304,12 +273,7 @@ impl McpServer {
         );
         sheet.save_png(out_path)?;
 
-        Ok(JsonValue::obj(vec![
-            ("path", JsonValue::String(out_path.into())),
-            ("width", JsonValue::int(sheet.width as i64)),
-            ("height", JsonValue::int(sheet.height as i64)),
-            ("frames", JsonValue::int(frame_count as i64)),
-        ]))
+        Ok({ let mut __o = crate::json::JsonObj::new(); __o.kv("path", JsonValue::String(out_path.into())); __o.int("width", sheet.width as i64); __o.int("height", sheet.height as i64); __o.int("frames", frame_count as i64); __o.finish() })
     }
 
     fn tool_export_assets(&self, args: Option<&JsonValue>) -> Result<JsonValue, String> {
@@ -411,13 +375,7 @@ impl McpServer {
             }
         }
 
-        Ok(JsonValue::obj(vec![
-            ("rigId", JsonValue::String(rig_id.into())),
-            (
-                "files",
-                JsonValue::Array(written.into_iter().map(JsonValue::String).collect()),
-            ),
-        ]))
+        Ok({ let mut __o = crate::json::JsonObj::new(); __o.kv("rigId", JsonValue::String(rig_id.into())); __o.kv("files", JsonValue::Array(written.into_iter().map(JsonValue::String).collect())); __o.finish() })
     }
 
     /// Run blocking stdio JSON-RPC 2.0 MCP loop until EOF.
@@ -493,57 +451,18 @@ fn rig_summary_json(rig_id: &str, rig: &RigAsset, atlas: &TextureAtlas) -> JsonV
         .animations
         .iter()
         .map(|a| {
-            JsonValue::obj(vec![
-                ("name", JsonValue::String(a.name.clone())),
-                ("duration", JsonValue::num(a.duration)),
-                ("looped", JsonValue::Bool(a.looped)),
-            ])
+            { let mut __o = crate::json::JsonObj::new(); __o.str("name", &a.name); __o.num("duration", a.duration); __o.bool("looped", a.looped); __o.finish() }
         })
         .collect();
-    JsonValue::obj(vec![
-        ("rigId", JsonValue::String(rig_id.into())),
-        ("bones", JsonValue::int(rig.skeleton.bones.len() as i64)),
-        ("slots", JsonValue::int(rig.skeleton.slots.len() as i64)),
-        ("meshVertices", JsonValue::int(total_verts as i64)),
-        ("meshTriangles", JsonValue::int(total_tris as i64)),
-        ("ikConstraints", JsonValue::int(rig.constraints.ik.len() as i64)),
-        (
-            "fabrikChains",
-            JsonValue::int(rig.constraints.fabrik.len() as i64),
-        ),
-        (
-            "physicsChains",
-            JsonValue::int(rig.physics_chains.len() as i64),
-        ),
-        (
-            "atlasSize",
-            JsonValue::String(format!("{}x{}", atlas.image.width, atlas.image.height)),
-        ),
-        ("atlasFillRatio", JsonValue::num(atlas.fill_ratio())),
-        ("animations", JsonValue::Array(anims)),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.kv("rigId", JsonValue::String(rig_id.into())); __o.int("bones", rig.skeleton.bones.len() as i64); __o.int("slots", rig.skeleton.slots.len() as i64); __o.int("meshVertices", total_verts as i64); __o.int("meshTriangles", total_tris as i64); __o.int("ikConstraints", rig.constraints.ik.len() as i64); __o.int("fabrikChains", rig.constraints.fabrik.len() as i64); __o.int("physicsChains", rig.physics_chains.len() as i64); __o.kv("atlasSize", JsonValue::String(format!("{}x{}", atlas.image.width, atlas.image.height))); __o.num("atlasFillRatio", atlas.fill_ratio()); __o.kv("animations", JsonValue::Array(anims)); __o.finish() }
 }
 
 fn jsonrpc_ok(id: JsonValue, result: JsonValue) -> JsonValue {
-    JsonValue::obj(vec![
-        ("jsonrpc", JsonValue::String("2.0".into())),
-        ("id", id),
-        ("result", result),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.str("jsonrpc", "2.0"); __o.kv("id", id); __o.kv("result", result); __o.finish() }
 }
 
 fn jsonrpc_error(id: JsonValue, code: i64, message: &str) -> JsonValue {
-    JsonValue::obj(vec![
-        ("jsonrpc", JsonValue::String("2.0".into())),
-        ("id", id),
-        (
-            "error",
-            JsonValue::obj(vec![
-                ("code", JsonValue::int(code)),
-                ("message", JsonValue::String(message.into())),
-            ]),
-        ),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.str("jsonrpc", "2.0"); __o.kv("id", id); __o.kv("error", { let mut __o = crate::json::JsonObj::new(); __o.int("code", code); __o.kv("message", JsonValue::String(message.into())); __o.finish() }); __o.finish() }
 }
 
 fn tool_schema(name: &str, desc: &str, props: Vec<(&str, &str)>, required: &[&str]) -> JsonValue {
@@ -552,33 +471,16 @@ fn tool_schema(name: &str, desc: &str, props: Vec<(&str, &str)>, required: &[&st
         .map(|(k, d)| {
             (
                 k.into(),
-                JsonValue::obj(vec![
-                    ("type", JsonValue::String("string".into())),
-                    ("description", JsonValue::String(d.into())),
-                ]),
+                { let mut __o = crate::json::JsonObj::new(); __o.str("type", "string"); __o.kv("description", JsonValue::String(d.into())); __o.finish() },
             )
         })
         .collect();
-    JsonValue::obj(vec![
-        ("name", JsonValue::String(name.into())),
-        ("description", JsonValue::String(desc.into())),
-        (
-            "inputSchema",
-            JsonValue::obj(vec![
-                ("type", JsonValue::String("object".into())),
-                ("properties", JsonValue::Object(prop_entries)),
-                (
-                    "required",
-                    JsonValue::Array(
+    { let mut __o = crate::json::JsonObj::new(); __o.kv("name", JsonValue::String(name.into())); __o.kv("description", JsonValue::String(desc.into())); __o.kv("inputSchema", { let mut __o = crate::json::JsonObj::new(); __o.str("type", "object"); __o.kv("properties", JsonValue::Object(prop_entries)); __o.kv("required", JsonValue::Array(
                         required
                             .iter()
                             .map(|&s| JsonValue::String(s.into()))
                             .collect(),
-                    ),
-                ),
-            ]),
-        ),
-    ])
+                    )); __o.finish() }); __o.finish() }
 }
 
 fn slim_5_tool_schemas() -> JsonValue {

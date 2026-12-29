@@ -14,7 +14,7 @@ use crate::animation::{
 };
 use crate::atlas::TextureAtlas;
 use crate::json::JsonValue;
-use crate::math::{orient2d, segments_properly_intersect, shortest_angle_delta_deg};
+use crate::math::{orient2d, shortest_angle_delta_deg};
 use crate::skeleton::{Attachment, SkinningMode};
 use crate::skinning::{deform_mesh_vertices, smooth_mesh_weights};
 
@@ -92,12 +92,7 @@ impl MotionQaReport {
             self.loop_seam_issues
                 .iter()
                 .map(|s| {
-                    JsonValue::obj(vec![
-                        ("animation", JsonValue::String(s.animation.clone())),
-                        ("bone", JsonValue::String(s.bone.clone())),
-                        ("posDeltaPx", JsonValue::num(s.pos_delta_px)),
-                        ("rotDeltaDeg", JsonValue::num(s.rot_delta_deg)),
-                    ])
+                    { let mut __o = crate::json::JsonObj::new(); __o.str("animation", &s.animation); __o.str("bone", &s.bone); __o.num("posDeltaPx", s.pos_delta_px); __o.num("rotDeltaDeg", s.rot_delta_deg); __o.finish() }
                 })
                 .collect(),
         );
@@ -105,12 +100,7 @@ impl MotionQaReport {
             self.angular_spikes
                 .iter()
                 .map(|s| {
-                    JsonValue::obj(vec![
-                        ("animation", JsonValue::String(s.animation.clone())),
-                        ("bone", JsonValue::String(s.bone.clone())),
-                        ("time", JsonValue::num(s.time)),
-                        ("deltaDeg", JsonValue::num(s.delta_deg)),
-                    ])
+                    { let mut __o = crate::json::JsonObj::new(); __o.str("animation", &s.animation); __o.str("bone", &s.bone); __o.num("time", s.time); __o.num("deltaDeg", s.delta_deg); __o.finish() }
                 })
                 .collect(),
         );
@@ -128,13 +118,7 @@ impl MotionQaReport {
                 .map(JsonValue::String)
                 .collect(),
         );
-        JsonValue::obj(vec![
-            ("loopPop", JsonValue::Bool(self.loop_pop)),
-            ("loopSeamIssues", seams),
-            ("angularSpikes", spikes),
-            ("deadBones", dead),
-            ("emptySlots", empty),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.bool("loopPop", self.loop_pop); __o.kv("loopSeamIssues", seams); __o.kv("angularSpikes", spikes); __o.kv("deadBones", dead); __o.kv("emptySlots", empty); __o.finish() }
     }
 }
 
@@ -252,81 +236,7 @@ pub fn audit_motion_qa(rig: &RigAsset) -> MotionQaReport {
     }
 
     // 3. Dead leaf bones & empty slots
-    let mut bone_used = vec![false; n_bones];
-    let mut mark = |bi: usize| {
-        if let Some(u) = bone_used.get_mut(bi) {
-            *u = true;
-        }
-    };
-    mark(0);
-    for b in &skel.bones {
-        if let Some(pi) = b.parent {
-            mark(pi);
-        }
-    }
-    for s in &skel.slots {
-        mark(s.bone_index);
-    }
-    for skin in std::iter::once(&skel.default_skin).chain(skel.skins.iter()) {
-        for att in skin.attachments.values() {
-            let ws: &[Vec<crate::skeleton::BoneWeight>] = match att {
-                Attachment::Mesh(m) => &m.weights,
-                Attachment::BoundingBox(bb) => &bb.weights,
-                Attachment::Clipping(c) => &c.weights,
-                _ => &[],
-            };
-            for vw in ws {
-                for bw in vw {
-                    mark(bw.bone_index);
-                }
-            }
-        }
-    }
-    for ik in &rig.constraints.ik {
-        for &bi in &ik.bones {
-            mark(bi);
-        }
-        mark(ik.target_bone);
-    }
-    for fb in &rig.constraints.fabrik {
-        for &bi in &fb.bones {
-            mark(bi);
-        }
-        mark(fb.target_bone);
-    }
-    for tc in &rig.constraints.transform {
-        for &bi in &tc.bones {
-            mark(bi);
-        }
-        mark(tc.target_bone);
-    }
-    for pc in &rig.constraints.path {
-        for &bi in &pc.bones {
-            mark(bi);
-        }
-    }
-    for ph in &rig.constraints.physics {
-        mark(ph.bone_index);
-    }
-    for ch in &rig.physics_chains {
-        for &bi in &ch.bones {
-            mark(bi);
-        }
-    }
-    for clip in &rig.animations {
-        for tl in &clip.bone_rotate {
-            mark(tl.bone_index);
-        }
-        for tl in &clip.bone_translate {
-            mark(tl.bone_index);
-        }
-        for tl in &clip.bone_scale {
-            mark(tl.bone_index);
-        }
-        for tl in &clip.bone_shear {
-            mark(tl.bone_index);
-        }
-    }
+    let bone_used = crate::animation::collect_used_bones(rig, true);
     for (bone, &used) in skel.bones.iter().zip(bone_used.iter()) {
         if !used {
             rep.dead_bones.push(bone.name.clone());
@@ -362,16 +272,13 @@ pub struct DrawCallAudit {
 
 impl DrawCallAudit {
     pub fn to_json(&self) -> JsonValue {
-        JsonValue::obj(vec![
-            ("estimatedDrawCalls", JsonValue::int(self.estimated_draw_calls as i64)),
-            ("blendModeSwitches", JsonValue::int(self.blend_mode_switches as i64)),
-            ("clippingCount", JsonValue::int(self.clipping_count as i64)),
-            ("totalMeshVertices", JsonValue::int(self.total_mesh_vertices as i64)),
-            (
-                "breakSlots",
-                JsonValue::Array(self.break_slots.iter().cloned().map(JsonValue::String).collect()),
-            ),
-        ])
+        let mut o = crate::json::JsonObj::new();
+        o.int("estimatedDrawCalls", self.estimated_draw_calls as i64)
+            .int("blendModeSwitches", self.blend_mode_switches as i64)
+            .int("clippingCount", self.clipping_count as i64)
+            .int("totalMeshVertices", self.total_mesh_vertices as i64)
+            .str_arr("breakSlots", &self.break_slots);
+        o.finish()
     }
 }
 
@@ -397,8 +304,10 @@ pub fn audit_draw_calls(rig: &RigAsset) -> DrawCallAudit {
                 active_blend = None;
                 active_clip_end = Some(cl.end_slot.as_str());
             }
-            Some(Attachment::Mesh(m)) => {
-                rep.total_mesh_vertices += m.vertices.len();
+            Some(Attachment::Mesh(_) | Attachment::Region(_)) => {
+                if let Some(Attachment::Mesh(m)) = att {
+                    rep.total_mesh_vertices += m.vertices.len();
+                }
                 match active_blend {
                     None => {
                         rep.estimated_draw_calls += 1;
@@ -413,19 +322,6 @@ pub fn audit_draw_calls(rig: &RigAsset) -> DrawCallAudit {
                     _ => {}
                 }
             }
-            Some(Attachment::Region(_)) => match active_blend {
-                None => {
-                    rep.estimated_draw_calls += 1;
-                    active_blend = Some(slot.blend);
-                }
-                Some(prev) if prev != slot.blend => {
-                    rep.blend_mode_switches += 1;
-                    rep.estimated_draw_calls += 1;
-                    rep.break_slots.push(slot.name.clone());
-                    active_blend = Some(slot.blend);
-                }
-                _ => {}
-            },
             _ => {}
         }
         if active_clip_end == Some(slot.name.as_str()) {
@@ -460,12 +356,7 @@ impl EvalReport {
             .issues
             .iter()
             .map(|i| {
-                JsonValue::obj(vec![
-                    ("kind", JsonValue::String(i.kind.as_str().into())),
-                    ("severity", JsonValue::String(i.severity.as_str().into())),
-                    ("target", JsonValue::String(i.target.clone())),
-                    ("message", JsonValue::String(i.message.clone())),
-                ])
+                { let mut __o = crate::json::JsonObj::new(); __o.kv("kind", JsonValue::String(i.kind.as_str().into())); __o.kv("severity", JsonValue::String(i.severity.as_str().into())); __o.str("target", &i.target); __o.str("message", &i.message); __o.finish() }
             })
             .collect();
         let fixes_arr: Vec<JsonValue> = self
@@ -473,20 +364,23 @@ impl EvalReport {
             .iter()
             .map(|f| JsonValue::String(f.clone()))
             .collect();
-        JsonValue::obj(vec![
-            ("score", JsonValue::int(self.score as i64)),
-            ("passed", JsonValue::Bool(self.passed)),
-            ("issueCount", JsonValue::int(self.issues.len() as i64)),
-            ("issues", JsonValue::Array(issues_arr)),
-            ("fixesApplied", JsonValue::Array(fixes_arr)),
-            ("motionQa", self.motion_qa.to_json()),
-            ("drawCalls", self.draw_calls.to_json()),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.int("score", self.score as i64); __o.bool("passed", self.passed); __o.int("issueCount", self.issues.len() as i64); __o.kv("issues", JsonValue::Array(issues_arr)); __o.kv("fixesApplied", JsonValue::Array(fixes_arr)); __o.kv("motionQa", self.motion_qa.to_json()); __o.kv("drawCalls", self.draw_calls.to_json()); __o.finish() }
     }
 }
 
 /// Evaluate a rigged asset + texture atlas across all clips for geometric, skinning,
 /// bone-stretch, loop-seam, UV/atlas-bleed, and physics anomalies.
+#[inline(never)]
+fn push_issue(
+    issues: &mut Vec<EvalIssue>,
+    kind: IssueKind,
+    severity: Severity,
+    target: String,
+    message: String,
+) {
+    issues.push(EvalIssue { kind, severity, target, message });
+}
+
 pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) -> EvalReport {
     let mut issues = Vec::new();
     let skel = &rig.skeleton;
@@ -538,12 +432,13 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                 }
             }
             if oob_uvs > 0 {
-                issues.push(EvalIssue {
-                    kind: IssueKind::TextureBleedOrUvOob,
-                    severity: Severity::Error,
-                    target: format!("{sname}/{aname}"),
-                    message: format!("{oob_uvs} mesh UVs out of [0, 1] range"),
-                });
+                push_issue(
+                    &mut issues,
+                    IssueKind::TextureBleedOrUvOob,
+                    Severity::Error,
+                    format!("{sname}/{aname}"),
+                    format!("{oob_uvs} mesh UVs out of [0, 1] range"),
+                );
             }
             if m.is_weighted() {
                 let mut bad_w = 0usize;
@@ -554,12 +449,13 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                     }
                 }
                 if bad_w > 0 {
-                    issues.push(EvalIssue {
-                        kind: IssueKind::SkinningTear,
-                        severity: Severity::Error,
-                        target: format!("{sname}/{aname}"),
-                        message: format!("{bad_w} vertices have unnormalized bone weight sums != 1.0"),
-                    });
+                    push_issue(
+                        &mut issues,
+                        IssueKind::SkinningTear,
+                        Severity::Error,
+                        format!("{sname}/{aname}"),
+                        format!("{bad_w} vertices have unnormalized bone weight sums != 1.0"),
+                    );
                 }
             }
         }
@@ -568,23 +464,22 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
     // 3. Physics stability checks
     for ch in &rig.physics_chains {
         if ch.damping < 0.04 || ch.damping > 0.96 {
-            issues.push(EvalIssue {
-                kind: IssueKind::PhysicsUnstable,
-                severity: Severity::Warning,
-                target: ch.name.clone(),
-                message: format!(
-                    "physics damping {:.3} outside safe range [0.04, 0.96]",
-                    ch.damping
-                ),
-            });
+            push_issue(
+                &mut issues,
+                IssueKind::PhysicsUnstable,
+                Severity::Warning,
+                ch.name.clone(),
+                format!("physics damping {:.3} outside safe range [0.04, 0.96]", ch.damping),
+            );
         }
         if ch.stiffness > 120.0 {
-            issues.push(EvalIssue {
-                kind: IssueKind::PhysicsUnstable,
-                severity: Severity::Warning,
-                target: ch.name.clone(),
-                message: format!("physics stiffness {:.1} may cause stiff jitter", ch.stiffness),
-            });
+            push_issue(
+                &mut issues,
+                IssueKind::PhysicsUnstable,
+                Severity::Warning,
+                ch.name.clone(),
+                format!("physics stiffness {:.1} may cause stiff jitter", ch.stiffness),
+            );
         }
     }
 
@@ -599,12 +494,13 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                 ) {
                     let d = shortest_angle_delta_deg(v0, v1).abs();
                     if d > 2.0 {
-                        issues.push(EvalIssue {
-                            kind: IssueKind::LoopSeamPop,
-                            severity: Severity::Error,
-                            target: format!("{}.{}", clip.name, skel.bones[tl.bone_index].name),
-                            message: format!("loop rotation seam jump of {d:.2}° (start={v0:.1}°, end={v1:.1}°)"),
-                        });
+                        push_issue(
+                            &mut issues,
+                            IssueKind::LoopSeamPop,
+                            Severity::Error,
+                            format!("{}.{}", clip.name, skel.bones[tl.bone_index].name),
+                            format!("loop rotation seam jump of {d:.2}° (start={v0:.1}°, end={v1:.1}°)"),
+                        );
                     }
                 }
             }
@@ -615,12 +511,13 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                 ) {
                     let dist = (x1 - x0).hypot(y1 - y0);
                     if dist > 1.5 {
-                        issues.push(EvalIssue {
-                            kind: IssueKind::LoopSeamPop,
-                            severity: Severity::Error,
-                            target: format!("{}.{}", clip.name, skel.bones[tl.bone_index].name),
-                            message: format!("loop translation seam jump of {dist:.2}px"),
-                        });
+                        push_issue(
+                            &mut issues,
+                            IssueKind::LoopSeamPop,
+                            Severity::Error,
+                            format!("{}.{}", clip.name, skel.bones[tl.bone_index].name),
+                            format!("loop translation seam jump of {dist:.2}px"),
+                        );
                     }
                 }
             }
@@ -630,12 +527,13 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                     sample_scalar(&tl.frames, clip.duration),
                 ) && (v1 - v0).abs() > 0.05
                 {
-                    issues.push(EvalIssue {
-                        kind: IssueKind::LoopSeamPop,
-                        severity: Severity::Warning,
-                        target: format!("{}.{}:{}", clip.name, tl.slot_name, tl.shape_name),
-                        message: format!("loop blendshape seam jump ({v0:.2} -> {v1:.2})"),
-                    });
+                    push_issue(
+                        &mut issues,
+                        IssueKind::LoopSeamPop,
+                        Severity::Warning,
+                        format!("{}.{}:{}", clip.name, tl.slot_name, tl.shape_name),
+                        format!("loop blendshape seam jump ({v0:.2} -> {v1:.2})"),
+                    );
                 }
             }
         }
@@ -666,14 +564,13 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                     || sy < 0.35
                 {
                     stretched_bones[bi] = true;
-                    issues.push(EvalIssue {
-                        kind: IssueKind::BoneHyperStretch,
-                        severity: Severity::Error,
-                        target: format!("{}.{}", clip.name, skel.bones[bi].name),
-                        message: format!(
-                            "extreme bone scale ({sx:.2}, {sy:.2}) at frame {fi}"
-                        ),
-                    });
+                    push_issue(
+                        &mut issues,
+                        IssueKind::BoneHyperStretch,
+                        Severity::Error,
+                        format!("{}.{}", clip.name, skel.bones[bi].name),
+                        format!("extreme bone scale ({sx:.2}, {sy:.2}) at frame {fi}"),
+                    );
                 }
             }
 
@@ -697,33 +594,19 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                             flipped += 1;
                         }
                     }
-                    let mut hull_cross = false;
-                    if m.hull_len >= 4 {
-                        let n = m.hull_len;
-                        'outer: for i in 0..n {
-                            let a = def[i];
-                            let b = def[(i + 1) % n];
-                            for j in (i + 2)..n {
-                                if i == 0 && j == n - 1 {
-                                    continue;
-                                }
-                                if segments_properly_intersect(a, b, def[j], def[(j + 1) % n]) {
-                                    hull_cross = true;
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
+                    let hull_cross = m.hull_len >= 4
+                        && crate::mesh_gen::polygon_has_self_intersection(&def[..m.hull_len]);
                     if flipped > 0 || hull_cross {
                         flipped_slots[si] = true;
-                        issues.push(EvalIssue {
-                            kind: IssueKind::MeshFlipOrSelfIntersect,
-                            severity: Severity::Error,
-                            target: format!("{}.{}", clip.name, sd.name),
-                            message: format!(
+                        push_issue(
+                            &mut issues,
+                            IssueKind::MeshFlipOrSelfIntersect,
+                            Severity::Error,
+                            format!("{}.{}", clip.name, sd.name),
+                            format!(
                                 "frame {fi}: {flipped} inverted triangles, hull_self_intersect={hull_cross}"
                             ),
-                        });
+                        );
                     }
                 }
 
@@ -750,14 +633,15 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
                     }
                     if max_ratio > max_allowed || min_ratio < min_allowed {
                         torn_slots[si] = true;
-                        issues.push(EvalIssue {
-                            kind: IssueKind::SkinningTear,
-                            severity: Severity::Warning,
-                            target: format!("{}.{}", clip.name, sd.name),
-                            message: format!(
+                        push_issue(
+                            &mut issues,
+                            IssueKind::SkinningTear,
+                            Severity::Warning,
+                            format!("{}.{}", clip.name, sd.name),
+                            format!(
                                 "frame {fi}: edge stretch ratio [{min_ratio:.2}x .. {max_ratio:.2}x] indicates skinning tear/pinch"
                             ),
-                        });
+                        );
                     }
                 }
             }
@@ -766,15 +650,16 @@ pub fn evaluate_rig(rig: &RigAsset, atlas: &TextureAtlas, sample_frames: usize) 
 
     let motion_qa = audit_motion_qa(rig);
     for sp in &motion_qa.angular_spikes {
-        issues.push(EvalIssue {
-            kind: IssueKind::AngularVelocitySpike,
-            severity: Severity::Warning,
-            target: format!("{}.{}", sp.animation, sp.bone),
-            message: format!(
+        push_issue(
+            &mut issues,
+            IssueKind::AngularVelocitySpike,
+            Severity::Warning,
+            format!("{}.{}", sp.animation, sp.bone),
+            format!(
                 "angular velocity / IK flip spike {:.1} deg/step at t={:.2}s",
                 sp.delta_deg, sp.time
             ),
-        });
+        );
     }
 
     let mut penalty = 0u32;
@@ -1038,11 +923,9 @@ impl RigInspection {
             .animations
             .iter()
             .map(|(n, dur, looped)| {
-                JsonValue::obj(vec![
-                    ("name", JsonValue::String(n.clone())),
-                    ("duration", JsonValue::num(*dur)),
-                    ("looped", JsonValue::Bool(*looped)),
-                ])
+                let mut o = crate::json::JsonObj::new();
+                o.str("name", n).num("duration", *dur).bool("looped", *looped);
+                o.finish()
             })
             .collect();
         let skins: Vec<JsonValue> = self
@@ -1051,58 +934,10 @@ impl RigInspection {
             .map(|s| JsonValue::String(s.clone()))
             .collect();
         let atlas_val = match &self.atlas {
-            Some(a) => JsonValue::obj(vec![
-                ("width", JsonValue::int(a.width as i64)),
-                ("height", JsonValue::int(a.height as i64)),
-                ("regions", JsonValue::int(a.region_count as i64)),
-                ("fillRatio", JsonValue::num(a.fill_ratio)),
-            ]),
+            Some(a) => { let mut __o = crate::json::JsonObj::new(); __o.int("width", a.width as i64); __o.int("height", a.height as i64); __o.int("regions", a.region_count as i64); __o.num("fillRatio", a.fill_ratio); __o.finish() },
             None => JsonValue::Null,
         };
-        JsonValue::obj(vec![
-            ("name", JsonValue::String(self.name.clone())),
-            ("width", JsonValue::num(self.width)),
-            ("height", JsonValue::num(self.height)),
-            ("fps", JsonValue::num(self.fps)),
-            ("bones", JsonValue::int(self.bone_count as i64)),
-            ("maxBoneDepth", JsonValue::int(self.max_bone_depth as i64)),
-            ("slots", JsonValue::int(self.slot_count as i64)),
-            ("meshes", JsonValue::int(self.mesh_count as i64)),
-            ("regions", JsonValue::int(self.region_count as i64)),
-            ("vertices", JsonValue::int(self.total_vertices as i64)),
-            ("triangles", JsonValue::int(self.total_triangles as i64)),
-            ("clippings", JsonValue::int(self.clipping_count as i64)),
-            ("hitboxes", JsonValue::int(self.hitbox_count as i64)),
-            ("points", JsonValue::int(self.point_count as i64)),
-            (
-                "constraints",
-                JsonValue::obj(vec![
-                    ("ik", JsonValue::int(self.ik_count as i64)),
-                    ("fabrik", JsonValue::int(self.fabrik_count as i64)),
-                    ("transform", JsonValue::int(self.transform_count as i64)),
-                    ("path", JsonValue::int(self.path_count as i64)),
-                    ("physics", JsonValue::int(self.native_physics_count as i64)),
-                    (
-                        "secondaryPhysics",
-                        JsonValue::int(self.secondary_physics_count as i64),
-                    ),
-                ]),
-            ),
-            ("skins", JsonValue::Array(skins)),
-            ("animations", JsonValue::Array(anims)),
-            ("pathTimelines", JsonValue::int(self.path_timeline_count as i64)),
-            (
-                "physicsTimelines",
-                JsonValue::int(self.physics_timeline_count as i64),
-            ),
-            ("events", JsonValue::int(self.event_count as i64)),
-            ("paramGrids", JsonValue::int(self.param_grid_count as i64)),
-            ("warpDeformers", JsonValue::int(self.warp_deformer_count as i64)),
-            ("atlas", atlas_val),
-            ("motionQa", self.motion_qa.to_json()),
-            ("drawCalls", self.draw_calls.to_json()),
-            ("budget", self.budget.to_json()),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.str("name", &self.name); __o.num("width", self.width); __o.num("height", self.height); __o.num("fps", self.fps); __o.int("bones", self.bone_count as i64); __o.int("maxBoneDepth", self.max_bone_depth as i64); __o.int("slots", self.slot_count as i64); __o.int("meshes", self.mesh_count as i64); __o.int("regions", self.region_count as i64); __o.int("vertices", self.total_vertices as i64); __o.int("triangles", self.total_triangles as i64); __o.int("clippings", self.clipping_count as i64); __o.int("hitboxes", self.hitbox_count as i64); __o.int("points", self.point_count as i64); __o.kv("constraints", { let mut __o = crate::json::JsonObj::new(); __o.int("ik", self.ik_count as i64); __o.int("fabrik", self.fabrik_count as i64); __o.int("transform", self.transform_count as i64); __o.int("path", self.path_count as i64); __o.int("physics", self.native_physics_count as i64); __o.int("secondaryPhysics", self.secondary_physics_count as i64); __o.finish() }); __o.kv("skins", JsonValue::Array(skins)); __o.kv("animations", JsonValue::Array(anims)); __o.int("pathTimelines", self.path_timeline_count as i64); __o.int("physicsTimelines", self.physics_timeline_count as i64); __o.int("events", self.event_count as i64); __o.int("paramGrids", self.param_grid_count as i64); __o.int("warpDeformers", self.warp_deformer_count as i64); __o.kv("atlas", atlas_val); __o.kv("motionQa", self.motion_qa.to_json()); __o.kv("drawCalls", self.draw_calls.to_json()); __o.kv("budget", self.budget.to_json()); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -1198,19 +1033,7 @@ pub struct RigBudgetReport {
 
 impl RigBudgetReport {
     pub fn to_json(&self) -> JsonValue {
-        JsonValue::obj(vec![
-            ("skeletonRamBytes", JsonValue::int(self.skeleton_ram_bytes as i64)),
-            ("animationRamBytes", JsonValue::int(self.animation_ram_bytes as i64)),
-            ("totalRamBytes", JsonValue::int(self.total_ram_bytes as i64)),
-            ("maxMeshVertices", JsonValue::int(self.max_mesh_vertices as i64)),
-            ("maxMeshTriangles", JsonValue::int(self.max_mesh_triangles as i64)),
-            ("estimatedDrawCalls", JsonValue::int(self.estimated_draw_calls as i64)),
-            ("atlasWidth", JsonValue::int(self.atlas_width as i64)),
-            ("atlasHeight", JsonValue::int(self.atlas_height as i64)),
-            ("vramRgba8Bytes", JsonValue::int(self.vram_rgba8_bytes as i64)),
-            ("vramRgba8MipmapBytes", JsonValue::int(self.vram_rgba8_mipmap_bytes as i64)),
-            ("vramAstc4x4Bytes", JsonValue::int(self.vram_astc4x4_bytes as i64)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.int("skeletonRamBytes", self.skeleton_ram_bytes as i64); __o.int("animationRamBytes", self.animation_ram_bytes as i64); __o.int("totalRamBytes", self.total_ram_bytes as i64); __o.int("maxMeshVertices", self.max_mesh_vertices as i64); __o.int("maxMeshTriangles", self.max_mesh_triangles as i64); __o.int("estimatedDrawCalls", self.estimated_draw_calls as i64); __o.int("atlasWidth", self.atlas_width as i64); __o.int("atlasHeight", self.atlas_height as i64); __o.int("vramRgba8Bytes", self.vram_rgba8_bytes as i64); __o.int("vramRgba8MipmapBytes", self.vram_rgba8_mipmap_bytes as i64); __o.int("vramAstc4x4Bytes", self.vram_astc4x4_bytes as i64); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -1556,9 +1379,6 @@ impl RigDiff {
     }
 
     pub fn to_json(&self) -> JsonValue {
-        let str_arr = |xs: &[String]| {
-            JsonValue::Array(xs.iter().map(|s| JsonValue::String(s.clone())).collect())
-        };
         let opt_str = |o: &Option<String>| {
             o.as_ref()
                 .map_or(JsonValue::Null, |s| JsonValue::String(s.clone()))
@@ -1567,17 +1387,14 @@ impl RigDiff {
             self.bones_modified
                 .iter()
                 .map(|b| {
-                    let mut f = vec![
-                        ("name", JsonValue::String(b.name.clone())),
-                        ("transformChanged", JsonValue::Bool(b.transform_changed)),
-                    ];
+                    let mut o = crate::json::JsonObj::new();
+                    o.str("name", &b.name).bool("transformChanged", b.transform_changed);
                     if let Some((op, np)) = &b.parent_changed {
-                        f.push((
-                            "parentChanged",
-                            JsonValue::obj(vec![("old", opt_str(op)), ("new", opt_str(np))]),
-                        ));
+                        let mut p = crate::json::JsonObj::new();
+                        p.kv("old", opt_str(op)).kv("new", opt_str(np));
+                        o.kv("parentChanged", p.finish());
                     }
-                    JsonValue::obj(f)
+                    o.finish()
                 })
                 .collect(),
         );
@@ -1585,23 +1402,19 @@ impl RigDiff {
             self.slots_modified
                 .iter()
                 .map(|s| {
-                    let mut f = vec![("name", JsonValue::String(s.name.clone()))];
+                    let mut o = crate::json::JsonObj::new();
+                    o.str("name", &s.name);
                     if let Some((oa, na)) = &s.attachment_changed {
-                        f.push((
-                            "attachmentChanged",
-                            JsonValue::obj(vec![("old", opt_str(oa)), ("new", opt_str(na))]),
-                        ));
+                        let mut a = crate::json::JsonObj::new();
+                        a.kv("old", opt_str(oa)).kv("new", opt_str(na));
+                        o.kv("attachmentChanged", a.finish());
                     }
                     if let Some((ob, nb)) = &s.blend_changed {
-                        f.push((
-                            "blendChanged",
-                            JsonValue::obj(vec![
-                                ("old", JsonValue::String(ob.clone())),
-                                ("new", JsonValue::String(nb.clone())),
-                            ]),
-                        ));
+                        let mut b = crate::json::JsonObj::new();
+                        b.str("old", ob).str("new", nb);
+                        o.kv("blendChanged", b.finish());
                     }
-                    JsonValue::obj(f)
+                    o.finish()
                 })
                 .collect(),
         );
@@ -1609,14 +1422,14 @@ impl RigDiff {
             self.mesh_deltas
                 .iter()
                 .map(|m| {
-                    JsonValue::obj(vec![
-                        ("slot", JsonValue::String(m.slot.clone())),
-                        ("attachment", JsonValue::String(m.attachment.clone())),
-                        ("oldVerts", JsonValue::int(m.old_verts as i64)),
-                        ("newVerts", JsonValue::int(m.new_verts as i64)),
-                        ("oldTris", JsonValue::int(m.old_tris as i64)),
-                        ("newTris", JsonValue::int(m.new_tris as i64)),
-                    ])
+                    let mut o = crate::json::JsonObj::new();
+                    o.str("slot", &m.slot)
+                        .str("attachment", &m.attachment)
+                        .int("oldVerts", m.old_verts as i64)
+                        .int("newVerts", m.new_verts as i64)
+                        .int("oldTris", m.old_tris as i64)
+                        .int("newTris", m.new_tris as i64);
+                    o.finish()
                 })
                 .collect(),
         );
@@ -1624,84 +1437,48 @@ impl RigDiff {
             self.anims_modified
                 .iter()
                 .map(|a| {
-                    JsonValue::obj(vec![
-                        ("name", JsonValue::String(a.name.clone())),
-                        ("oldDuration", JsonValue::num(a.old_duration)),
-                        ("newDuration", JsonValue::num(a.new_duration)),
-                        ("oldLooped", JsonValue::Bool(a.old_looped)),
-                        ("newLooped", JsonValue::Bool(a.new_looped)),
-                    ])
+                    let mut o = crate::json::JsonObj::new();
+                    o.str("name", &a.name)
+                        .num("oldDuration", a.old_duration)
+                        .num("newDuration", a.new_duration)
+                        .bool("oldLooped", a.old_looped)
+                        .bool("newLooped", a.new_looped);
+                    o.finish()
                 })
                 .collect(),
         );
 
-        JsonValue::obj(vec![
-            ("oldName", JsonValue::String(self.old_name.clone())),
-            ("newName", JsonValue::String(self.new_name.clone())),
-            ("identical", JsonValue::Bool(self.is_empty())),
-            (
-                "bones",
-                JsonValue::obj(vec![
-                    ("added", str_arr(&self.bones_added)),
-                    ("removed", str_arr(&self.bones_removed)),
-                    ("modified", bones_mod),
-                ]),
-            ),
-            (
-                "slots",
-                JsonValue::obj(vec![
-                    ("added", str_arr(&self.slots_added)),
-                    ("removed", str_arr(&self.slots_removed)),
-                    ("modified", slots_mod),
-                ]),
-            ),
-            (
-                "geometry",
-                JsonValue::obj(vec![
-                    ("vertexDelta", JsonValue::int(self.vertex_delta as i64)),
-                    ("triangleDelta", JsonValue::int(self.triangle_delta as i64)),
-                    ("meshDeltas", meshes),
-                ]),
-            ),
-            (
-                "constraints",
-                JsonValue::obj(vec![
-                    ("added", str_arr(&self.constraints_added)),
-                    ("removed", str_arr(&self.constraints_removed)),
-                ]),
-            ),
-            (
-                "skins",
-                JsonValue::obj(vec![
-                    ("added", str_arr(&self.skins_added)),
-                    ("removed", str_arr(&self.skins_removed)),
-                ]),
-            ),
-            (
-                "animations",
-                JsonValue::obj(vec![
-                    ("added", str_arr(&self.anims_added)),
-                    ("removed", str_arr(&self.anims_removed)),
-                    ("modified", anims_mod),
-                ]),
-            ),
-            ("hitboxesDelta", JsonValue::int(self.hitboxes_delta as i64)),
-            ("pointsDelta", JsonValue::int(self.points_delta as i64)),
-            ("eventsDelta", JsonValue::int(self.events_delta as i64)),
-            (
-                "pathTimelinesDelta",
-                JsonValue::int(self.path_timelines_delta as i64),
-            ),
-            (
-                "physicsTimelinesDelta",
-                JsonValue::int(self.physics_timelines_delta as i64),
-            ),
-            ("paramGridsDelta", JsonValue::int(self.param_grids_delta as i64)),
-            (
-                "warpDeformersDelta",
-                JsonValue::int(self.warp_deformers_delta as i64),
-            ),
-        ])
+        let mut bones_o = crate::json::JsonObj::new();
+        bones_o.str_arr("added", &self.bones_added).str_arr("removed", &self.bones_removed).kv("modified", bones_mod);
+        let mut slots_o = crate::json::JsonObj::new();
+        slots_o.str_arr("added", &self.slots_added).str_arr("removed", &self.slots_removed).kv("modified", slots_mod);
+        let mut geom_o = crate::json::JsonObj::new();
+        geom_o.int("vertexDelta", self.vertex_delta as i64).int("triangleDelta", self.triangle_delta as i64).kv("meshDeltas", meshes);
+        let mut con_o = crate::json::JsonObj::new();
+        con_o.str_arr("added", &self.constraints_added).str_arr("removed", &self.constraints_removed);
+        let mut sk_o = crate::json::JsonObj::new();
+        sk_o.str_arr("added", &self.skins_added).str_arr("removed", &self.skins_removed);
+        let mut an_o = crate::json::JsonObj::new();
+        an_o.str_arr("added", &self.anims_added).str_arr("removed", &self.anims_removed).kv("modified", anims_mod);
+
+        let mut o = crate::json::JsonObj::new();
+        o.str("oldName", &self.old_name)
+            .str("newName", &self.new_name)
+            .bool("identical", self.is_empty())
+            .kv("bones", bones_o.finish())
+            .kv("slots", slots_o.finish())
+            .kv("geometry", geom_o.finish())
+            .kv("constraints", con_o.finish())
+            .kv("skins", sk_o.finish())
+            .kv("animations", an_o.finish())
+            .int("hitboxesDelta", self.hitboxes_delta as i64)
+            .int("pointsDelta", self.points_delta as i64)
+            .int("eventsDelta", self.events_delta as i64)
+            .int("pathTimelinesDelta", self.path_timelines_delta as i64)
+            .int("physicsTimelinesDelta", self.physics_timelines_delta as i64)
+            .int("paramGridsDelta", self.param_grids_delta as i64)
+            .int("warpDeformersDelta", self.warp_deformers_delta as i64);
+        o.finish()
     }
 
     pub fn format_human(&self) -> String {
@@ -1807,6 +1584,7 @@ impl RigDiff {
     }
 }
 
+#[inline(never)]
 fn collect_constraint_labels(rig: &RigAsset) -> Vec<String> {
     let mut v = Vec::new();
     for c in &rig.constraints.ik {
@@ -1832,6 +1610,7 @@ fn collect_constraint_labels(rig: &RigAsset) -> Vec<String> {
     v
 }
 
+#[inline(never)]
 fn collect_mesh_counts(rig: &RigAsset) -> Vec<(&str, &str, usize, usize)> {
     let mut out = Vec::new();
     for ((slot, att), a) in &rig.skeleton.default_skin.attachments {

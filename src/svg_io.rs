@@ -533,30 +533,18 @@ fn parse_svg_color(raw: &str) -> Option<Option<Color>> {
         return None;
     }
 
-    let named = match s.as_str() {
-        "black" => Some((0, 0, 0)),
-        "white" => Some((255, 255, 255)),
-        "red" => Some((255, 0, 0)),
-        "green" => Some((0, 128, 0)),
-        "lime" => Some((0, 255, 0)),
-        "blue" => Some((0, 0, 255)),
-        "yellow" => Some((255, 255, 0)),
-        "cyan" | "aqua" => Some((0, 255, 255)),
-        "magenta" | "fuchsia" => Some((255, 0, 255)),
-        "gray" | "grey" => Some((128, 128, 128)),
-        "silver" => Some((192, 192, 192)),
-        "orange" => Some((255, 165, 0)),
-        "purple" => Some((128, 0, 128)),
-        "pink" => Some((255, 192, 203)),
-        "brown" => Some((165, 42, 42)),
-        "gold" => Some((255, 215, 0)),
-        "navy" => Some((0, 0, 128)),
-        "teal" => Some((0, 128, 128)),
-        "maroon" => Some((128, 0, 0)),
-        "olive" => Some((128, 128, 0)),
-        _ => None,
-    };
-    named.map(|(r, g, b)| Some(Color::from_rgba8(r, g, b, 255)))
+    const NAMED: &[(&str, u32)] = &[
+        ("black", 0x000000), ("white", 0xFFFFFF), ("red", 0xFF0000), ("green", 0x008000),
+        ("lime", 0x00FF00), ("blue", 0x0000FF), ("yellow", 0xFFFF00), ("cyan", 0x00FFFF),
+        ("aqua", 0x00FFFF), ("magenta", 0xFF00FF), ("fuchsia", 0xFF00FF), ("gray", 0x808080),
+        ("grey", 0x808080), ("silver", 0xC0C0C0), ("orange", 0xFFA500), ("purple", 0x800080),
+        ("pink", 0xFFC0CB), ("brown", 0xA52A2A), ("gold", 0xFFD700), ("navy", 0x000080),
+        ("teal", 0x008080), ("maroon", 0x800000), ("olive", 0x808000),
+    ];
+    NAMED
+        .iter()
+        .find(|&&(k, _)| k == s)
+        .map(|&(_, hex)| Some(Color::from_rgb_hex(hex)))
 }
 
 fn parse_inline_style(style: &str) -> SmallAttrMap {

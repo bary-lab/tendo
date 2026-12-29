@@ -39,19 +39,131 @@ pub fn export_spine_38_json(rig: &RigAsset) -> String {
 }
 
 #[inline(never)]
-fn push_nums(e: &mut Vec<(&'static str, JsonValue)>, pairs: &[(&'static str, f32)]) {
+fn push_nums(o: &mut crate::json::JsonObj, pairs: &[(&'static str, f32)]) {
     for &(k, v) in pairs {
-        e.push((k, JsonValue::num(v)));
+        o.num(k, v);
     }
 }
 
 #[inline(never)]
-fn push_nums_ne(e: &mut Vec<(&'static str, JsonValue)>, triples: &[(&'static str, f32, f32)]) {
+fn push_nums_ne(o: &mut crate::json::JsonObj, triples: &[(&'static str, f32, f32)]) {
     for &(k, v, def) in triples {
         if (v - def).abs() > 1e-4 {
-            e.push((k, JsonValue::num(v)));
+            o.num(k, v);
         }
     }
+}
+
+#[inline(never)]
+fn serialize_weighted_or_plain_verts(
+    vertices: &[Vec2],
+    weights: &[Vec<crate::skeleton::BoneWeight>],
+) -> JsonValue {
+    let mut verts = Vec::new();
+    if weights.len() == vertices.len() && !weights.is_empty() {
+        for infs in weights {
+            verts.push(JsonValue::int(infs.len() as i64));
+            for bw in infs {
+                verts.push(JsonValue::int(bw.bone_index as i64));
+                verts.push(JsonValue::num(bw.bind_local.x));
+                verts.push(JsonValue::num(bw.bind_local.y));
+                verts.push(JsonValue::num(bw.weight));
+            }
+        }
+    } else {
+        verts.reserve(vertices.len() * 2);
+        for &v in vertices {
+            verts.push(JsonValue::num(v.x));
+            verts.push(JsonValue::num(v.y));
+        }
+    }
+    JsonValue::Array(verts)
+}
+
+#[inline(never)]
+fn parse_weighted_or_plain_verts(
+    vr: &[JsonValue],
+    v_count: usize,
+    skel: &SkeletonData,
+) -> (Vec<Vec2>, Vec<Vec<crate::skeleton::BoneWeight>>) {
+    let mut vertices = Vec::with_capacity(v_count);
+    let mut weights = Vec::new();
+    if v_count > 0 && vr.len() > v_count * 2 {
+        let mut p = 0usize;
+        while p < vr.len() && vertices.len() < v_count {
+            let b_cnt = vr[p].as_i64().unwrap_or(0).max(0) as usize;
+            p += 1;
+            let mut infs = Vec::with_capacity(b_cnt);
+            let mut bind_world_v = Vec2::ZERO;
+            for _ in 0..b_cnt {
+                if p + 4 > vr.len() {
+                    break;
+                }
+                let bi = vr[p].as_i64().unwrap_or(0).max(0) as usize;
+                let lp = Vec2::new(
+                    vr[p + 1].as_f64().unwrap_or(0.0) as f32,
+                    vr[p + 2].as_f64().unwrap_or(0.0) as f32,
+                );
+                let wt = vr[p + 3].as_f64().unwrap_or(0.0) as f32;
+                p += 4;
+                if bi < skel.bind_world.len() {
+                    bind_world_v += skel.bind_world[bi].transform_point(lp) * wt;
+                }
+                infs.push(crate::skeleton::BoneWeight {
+                    bone_index: bi,
+                    bind_local: lp,
+                    weight: wt,
+                });
+            }
+            vertices.push(bind_world_v);
+            weights.push(infs);
+        }
+    } else {
+        for c in vr.chunks_exact(2) {
+            vertices.push(Vec2::new(
+                c[0].as_f64().unwrap_or(0.0) as f32,
+                c[1].as_f64().unwrap_or(0.0) as f32,
+            ));
+        }
+    }
+    (vertices, weights)
+}
+
+#[inline(never)]
+fn parse_bone_index_list(c: &JsonValue, skel: &SkeletonData) -> Vec<usize> {
+    c.get_arr("bones")
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[inline(never)]
+fn parse_vec2_keys_json(
+    arr: &[JsonValue],
+    def_x: f32,
+    def_y: f32,
+    duration: &mut f32,
+    parse_bezier: bool,
+) -> Vec<crate::animation::Vec2Keyframe> {
+    let mut frames = Vec::with_capacity(arr.len());
+    for (i, k) in arr.iter().enumerate() {
+        let t = k.get_f32_or("time", 0.0);
+        let x = k.get_f32_or("x", def_x);
+        let y = k.get_f32_or("y", def_y);
+        *duration = duration.max(t);
+        let curve = if parse_bezier {
+            parse_spine_vec2_curve(k, arr.get(i + 1), t, x)
+        } else if k.get_str("curve") == Some("stepped") {
+            Curve::Stepped
+        } else {
+            Curve::Linear
+        };
+        frames.push(crate::animation::Vec2Keyframe::new(t, x, y, curve));
+    }
+    frames
 }
 
 #[inline(never)]
@@ -84,25 +196,26 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
     let hash_str = format!("{:08x}", compute_rig_hash(rig));
 
     let mut root_entries: Vec<(String, JsonValue)> = Vec::new();
-    let mut skel_e = vec![
-        ("hash", JsonValue::String(hash_str)),
-        ("spine", JsonValue::String(if v38 { "3.8.99" } else { SPINE_VERSION }.into())),
-        ("images", JsonValue::String("./images/".into())),
-    ];
-    push_nums(&mut skel_e, &[("x", bx), ("y", by), ("width", bw), ("height", bh), ("fps", skel.fps)]);
-    root_entries.push(("skeleton".into(), JsonValue::obj(skel_e)));
+    let mut skel_o = crate::json::JsonObj::new();
+    skel_o
+        .str("hash", &hash_str)
+        .str("spine", if v38 { "3.8.99" } else { SPINE_VERSION })
+        .str("images", "./images/");
+    push_nums(&mut skel_o, &[("x", bx), ("y", by), ("width", bw), ("height", bh), ("fps", skel.fps)]);
+    root_entries.push(("skeleton".into(), skel_o.finish()));
 
     // Bones
     let bones_json: Vec<JsonValue> = skel
         .bones
         .iter()
         .map(|b| {
-            let mut e: Vec<(&'static str, JsonValue)> = vec![("name", JsonValue::String(b.name.clone()))];
+            let mut o = crate::json::JsonObj::new();
+            o.str("name", &b.name);
             if let Some(pi) = b.parent {
-                e.push(("parent", JsonValue::String(skel.bones[pi].name.clone())));
+                o.str("parent", &skel.bones[pi].name);
             }
             push_nums_ne(
-                &mut e,
+                &mut o,
                 &[
                     ("length", b.length, 0.0),
                     ("x", b.x, 0.0),
@@ -115,12 +228,9 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
                 ],
             );
             if b.inherit != InheritMode::Normal {
-                e.push((
-                    if v38 { "transform" } else { "inherit" },
-                    JsonValue::String(b.inherit.as_spine_str().into()),
-                ));
+                o.str(if v38 { "transform" } else { "inherit" }, b.inherit.as_spine_str());
             }
-            JsonValue::obj(e)
+            o.finish()
         })
         .collect();
     root_entries.push(("bones".into(), JsonValue::Array(bones_json)));
@@ -130,23 +240,21 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
         .slots
         .iter()
         .map(|s| {
-            let mut e: Vec<(&str, JsonValue)> = vec![
-                ("name", JsonValue::String(s.name.clone())),
-                ("bone", JsonValue::String(skel.bones[s.bone_index].name.clone())),
-            ];
+            let mut o = crate::json::JsonObj::new();
+            o.str("name", &s.name).str("bone", &skel.bones[s.bone_index].name);
             if s.color != Color::WHITE {
-                e.push(("color", JsonValue::String(s.color.to_hex_string())));
+                o.kv("color", JsonValue::String(s.color.to_hex_string()));
             }
             if let Some(dark) = s.dark_color {
-                e.push(("dark", JsonValue::String(dark.to_rgb_hex_string())));
+                o.kv("dark", JsonValue::String(dark.to_rgb_hex_string()));
             }
             if let Some(att) = &s.attachment {
-                e.push(("attachment", JsonValue::String(att.clone())));
+                o.str("attachment", att);
             }
             if s.blend != BlendMode::Normal {
-                e.push(("blend", JsonValue::String(s.blend.as_spine_str().into())));
+                o.str("blend", s.blend.as_spine_str());
             }
-            JsonValue::obj(e)
+            o.finish()
         })
         .collect();
     root_entries.push(("slots".into(), JsonValue::Array(slots_json)));
@@ -155,26 +263,19 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
     if !rig.constraints.ik.is_empty() || !rig.constraints.fabrik.is_empty() {
         let mut iks = Vec::new();
         for c in &rig.constraints.ik {
-            let mut e = vec![
-                ("name", JsonValue::String(c.name.clone())),
-                ("order", JsonValue::int(c.order as i64)),
-                ("bones", bone_names_json(skel, &c.bones)),
-                ("target", JsonValue::String(skel.bones[c.target_bone].name.clone())),
-                ("bendPositive", JsonValue::Bool(c.bend_positive)),
-                ("compress", JsonValue::Bool(c.compress)),
-                ("stretch", JsonValue::Bool(c.stretch)),
-            ];
-            push_nums(&mut e, &[("mix", c.mix), ("softness", c.softness)]);
-            iks.push(JsonValue::obj(e));
+            let mut o = crate::json::JsonObj::new();
+            o.str("name", &c.name)
+                .int("order", c.order as i64)
+                .kv("bones", bone_names_json(skel, &c.bones))
+                .str("target", &skel.bones[c.target_bone].name)
+                .bool("bendPositive", c.bend_positive)
+                .bool("compress", c.compress)
+                .bool("stretch", c.stretch);
+            push_nums(&mut o, &[("mix", c.mix), ("softness", c.softness)]);
+            iks.push(o.finish());
         }
         for c in &rig.constraints.fabrik {
-            iks.push(JsonValue::obj(vec![
-                ("name", JsonValue::String(c.name.clone())),
-                ("order", JsonValue::int(c.order as i64)),
-                ("bones", bone_names_json(skel, &c.bones)),
-                ("target", JsonValue::String(skel.bones[c.target_bone].name.clone())),
-                ("mix", JsonValue::num(c.mix)),
-            ]));
+            iks.push({ let mut __o = crate::json::JsonObj::new(); __o.str("name", &c.name); __o.int("order", c.order as i64); __o.kv("bones", bone_names_json(skel, &c.bones)); __o.str("target", &skel.bones[c.target_bone].name); __o.num("mix", c.mix); __o.finish() });
         }
         root_entries.push(("ik".into(), JsonValue::Array(iks)));
     }
@@ -186,16 +287,15 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
             .transform
             .iter()
             .map(|c| {
-                let mut e = vec![
-                    ("name", JsonValue::String(c.name.clone())),
-                    ("order", JsonValue::int(c.order as i64)),
-                    ("bones", bone_names_json(skel, &c.bones)),
-                    ("target", JsonValue::String(skel.bones[c.target_bone].name.clone())),
-                    ("local", JsonValue::Bool(c.local)),
-                    ("relative", JsonValue::Bool(c.relative)),
-                ];
+                let mut o = crate::json::JsonObj::new();
+                o.str("name", &c.name)
+                    .int("order", c.order as i64)
+                    .kv("bones", bone_names_json(skel, &c.bones))
+                    .str("target", &skel.bones[c.target_bone].name)
+                    .bool("local", c.local)
+                    .bool("relative", c.relative);
                 push_nums(
-                    &mut e,
+                    &mut o,
                     &[
                         ("mixRotate", c.rotate_mix),
                         ("mixX", c.translate_mix_x),
@@ -208,7 +308,7 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
                         ("y", c.offset_y),
                     ],
                 );
-                JsonValue::obj(e)
+                o.finish()
             })
             .collect();
         root_entries.push(("transform".into(), JsonValue::Array(tcs)));
@@ -235,17 +335,16 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
                     RotateMode::Chain => "chain",
                     RotateMode::ChainScale => "chainScale",
                 };
-                let mut e = vec![
-                    ("name", JsonValue::String(c.name.clone())),
-                    ("order", JsonValue::int(c.order as i64)),
-                    ("bones", bone_names_json(skel, &c.bones)),
-                    ("target", JsonValue::String(c.target_slot.clone())),
-                    ("positionMode", JsonValue::String(pos_mode.into())),
-                    ("spacingMode", JsonValue::String(sp_mode.into())),
-                    ("rotateMode", JsonValue::String(rot_mode.into())),
-                ];
+                let mut o = crate::json::JsonObj::new();
+                o.str("name", &c.name)
+                    .int("order", c.order as i64)
+                    .kv("bones", bone_names_json(skel, &c.bones))
+                    .str("target", &c.target_slot)
+                    .str("positionMode", pos_mode)
+                    .str("spacingMode", sp_mode)
+                    .str("rotateMode", rot_mode);
                 push_nums(
-                    &mut e,
+                    &mut o,
                     &[
                         ("rotation", c.offset_rotation),
                         ("position", c.position),
@@ -255,7 +354,7 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
                         ("mixY", c.mix_y),
                     ],
                 );
-                JsonValue::obj(e)
+                o.finish()
             })
             .collect();
         root_entries.push(("path".into(), JsonValue::Array(pcs)));
@@ -294,13 +393,12 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
             .iter()
             .filter(|p| p.bone_index < skel.bones.len())
             .map(|p| {
-                let mut e = vec![
-                    ("name", JsonValue::String(p.name.clone())),
-                    ("order", JsonValue::int(p.order as i64)),
-                    ("bone", JsonValue::String(skel.bones[p.bone_index].name.clone())),
-                ];
+                let mut o = crate::json::JsonObj::new();
+                o.str("name", &p.name)
+                    .int("order", p.order as i64)
+                    .str("bone", &skel.bones[p.bone_index].name);
                 push_nums(
-                    &mut e,
+                    &mut o,
                     &[
                         ("x", p.x),
                         ("y", p.y),
@@ -318,7 +416,7 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
                         ("mix", p.mix),
                     ],
                 );
-                JsonValue::obj(e)
+                o.finish()
             })
             .collect();
         root_entries.push(("physics".into(), JsonValue::Array(phys_arr)));
@@ -343,26 +441,26 @@ fn export_spine_json_value_ex(rig: &RigAsset, v38: bool) -> JsonValue {
     if !all_events.is_empty() {
         let mut ev_entries = Vec::with_capacity(all_events.len());
         for ev in &all_events {
-            let mut fields: Vec<(&str, JsonValue)> = Vec::new();
+            let mut o = crate::json::JsonObj::new();
             if ev.int_value != 0 {
-                fields.push(("int", JsonValue::int(ev.int_value as i64)));
+                o.int("int", ev.int_value as i64);
             }
             if ev.float_value.abs() > 1e-6 {
-                fields.push(("float", JsonValue::num(ev.float_value)));
+                o.num("float", ev.float_value);
             }
             if !ev.string_value.is_empty() {
-                fields.push(("string", JsonValue::String(ev.string_value.clone())));
+                o.str("string", &ev.string_value);
             }
             if let Some(audio) = &ev.audio_path {
-                fields.push(("audio", JsonValue::String(audio.clone())));
+                o.str("audio", audio);
                 if (ev.volume - 1.0).abs() > 1e-5 {
-                    fields.push(("volume", JsonValue::num(ev.volume)));
+                    o.num("volume", ev.volume);
                 }
                 if ev.balance.abs() > 1e-5 {
-                    fields.push(("balance", JsonValue::num(ev.balance)));
+                    o.num("balance", ev.balance);
                 }
             }
-            ev_entries.push((ev.name.clone(), JsonValue::obj(fields)));
+            ev_entries.push((ev.name.clone(), o.finish()));
         }
         root_entries.push(("events".into(), JsonValue::Object(ev_entries)));
     }
@@ -391,16 +489,7 @@ fn serialize_skin(skel: &SkeletonData, skin: &Skin) -> JsonValue {
 
         for (aname, att) in matching {
             let att_json = match att {
-                Attachment::Region(r) => JsonValue::obj(vec![
-                    ("name", JsonValue::String(r.region_name.clone())),
-                    ("x", JsonValue::num(r.x)),
-                    ("y", JsonValue::num(r.y)),
-                    ("rotation", JsonValue::num(r.rotation)),
-                    ("scaleX", JsonValue::num(r.scale_x)),
-                    ("scaleY", JsonValue::num(r.scale_y)),
-                    ("width", JsonValue::num(r.width)),
-                    ("height", JsonValue::num(r.height)),
-                ]),
+                Attachment::Region(r) => { let mut __o = crate::json::JsonObj::new(); __o.str("name", &r.region_name); __o.num("x", r.x); __o.num("y", r.y); __o.num("rotation", r.rotation); __o.num("scaleX", r.scale_x); __o.num("scaleY", r.scale_y); __o.num("width", r.width); __o.num("height", r.height); __o.finish() },
                 Attachment::Mesh(m) => serialize_mesh_attachment(m),
                 Attachment::Path(p) => {
                     let mut verts = Vec::with_capacity(p.vertices.len() * 2);
@@ -409,76 +498,33 @@ fn serialize_skin(skel: &SkeletonData, skin: &Skin) -> JsonValue {
                         verts.push(JsonValue::num(v.y));
                     }
                     let lens: Vec<JsonValue> = p.lengths.iter().map(|&l| JsonValue::num(l)).collect();
-                    JsonValue::obj(vec![
-                        ("type", JsonValue::String("path".into())),
-                        ("closed", JsonValue::Bool(p.closed)),
-                        ("constantSpeed", JsonValue::Bool(p.constant_speed)),
-                        ("vertexCount", JsonValue::int(p.vertices.len() as i64)),
-                        ("vertices", JsonValue::Array(verts)),
-                        ("lengths", JsonValue::Array(lens)),
-                    ])
+                    { let mut __o = crate::json::JsonObj::new(); __o.str("type", "path"); __o.bool("closed", p.closed); __o.bool("constantSpeed", p.constant_speed); __o.int("vertexCount", p.vertices.len() as i64); __o.kv("vertices", JsonValue::Array(verts)); __o.kv("lengths", JsonValue::Array(lens)); __o.finish() }
                 }
                 Attachment::Clipping(c) => {
-                    let mut verts = Vec::new();
-                    if c.weights.len() == c.vertices.len() && !c.weights.is_empty() {
-                        for infs in &c.weights {
-                            verts.push(JsonValue::int(infs.len() as i64));
-                            for bw in infs {
-                                verts.push(JsonValue::int(bw.bone_index as i64));
-                                verts.push(JsonValue::num(bw.bind_local.x));
-                                verts.push(JsonValue::num(bw.bind_local.y));
-                                verts.push(JsonValue::num(bw.weight));
-                            }
-                        }
-                    } else {
-                        for &v in &c.vertices {
-                            verts.push(JsonValue::num(v.x));
-                            verts.push(JsonValue::num(v.y));
-                        }
-                    }
-                    JsonValue::obj(vec![
-                        ("type", JsonValue::String("clipping".into())),
-                        ("end", JsonValue::String(c.end_slot.clone())),
-                        ("vertexCount", JsonValue::int(c.vertices.len() as i64)),
-                        ("vertices", JsonValue::Array(verts)),
-                    ])
+                    let verts = serialize_weighted_or_plain_verts(&c.vertices, &c.weights);
+                    let mut o = crate::json::JsonObj::new();
+                    o.str("type", "clipping").str("end", &c.end_slot).int("vertexCount", c.vertices.len() as i64).kv("vertices", verts);
+                    o.finish()
                 }
                 Attachment::BoundingBox(bb) => {
-                    let mut verts = Vec::new();
-                    if bb.is_weighted() {
-                        for infs in &bb.weights {
-                            verts.push(JsonValue::int(infs.len() as i64));
-                            for bw in infs {
-                                verts.push(JsonValue::int(bw.bone_index as i64));
-                                verts.push(JsonValue::num(bw.bind_local.x));
-                                verts.push(JsonValue::num(bw.bind_local.y));
-                                verts.push(JsonValue::num(bw.weight));
-                            }
-                        }
-                    } else {
-                        for &v in &bb.vertices {
-                            verts.push(JsonValue::num(v.x));
-                            verts.push(JsonValue::num(v.y));
-                        }
-                    }
-                    JsonValue::obj(vec![
-                        ("type", JsonValue::String("boundingbox".into())),
-                        ("vertexCount", JsonValue::int(bb.vertices.len() as i64)),
-                        ("vertices", JsonValue::Array(verts)),
-                    ])
+                    let verts = serialize_weighted_or_plain_verts(&bb.vertices, &bb.weights);
+                    let mut o = crate::json::JsonObj::new();
+                    o.str("type", "boundingbox").int("vertexCount", bb.vertices.len() as i64).kv("vertices", verts);
+                    o.finish()
                 }
                 Attachment::Point(pt) => {
-                    let mut fields = vec![("type", JsonValue::String("point".into()))];
+                    let mut o = crate::json::JsonObj::new();
+                    o.str("type", "point");
                     if pt.x.abs() > 1e-5 {
-                        fields.push(("x", JsonValue::num(pt.x)));
+                        o.num("x", pt.x);
                     }
                     if pt.y.abs() > 1e-5 {
-                        fields.push(("y", JsonValue::num(pt.y)));
+                        o.num("y", pt.y);
                     }
                     if pt.rotation.abs() > 1e-5 {
-                        fields.push(("rotation", JsonValue::num(pt.rotation)));
+                        o.num("rotation", pt.rotation);
                     }
-                    JsonValue::obj(fields)
+                    o.finish()
                 }
             };
             att_entries.push((aname.clone(), att_json));
@@ -494,27 +540,16 @@ fn serialize_skin(skel: &SkeletonData, skin: &Skin) -> JsonValue {
             .map(|(slot, atts)| (slot, JsonValue::Object(atts)))
             .collect(),
     );
-    let mut obj = vec![("name", JsonValue::String(skin.name.clone()))];
+    let mut o = crate::json::JsonObj::new();
+    o.str("name", &skin.name);
     if !skin.bones.is_empty() {
-        obj.push((
-            "bones",
-            JsonValue::Array(skin.bones.iter().cloned().map(JsonValue::String).collect()),
-        ));
+        o.str_arr("bones", &skin.bones);
     }
     if !skin.constraints.is_empty() {
-        obj.push((
-            "constraints",
-            JsonValue::Array(
-                skin.constraints
-                    .iter()
-                    .cloned()
-                    .map(JsonValue::String)
-                    .collect(),
-            ),
-        ));
+        o.str_arr("constraints", &skin.constraints);
     }
-    obj.push(("attachments", skin_attachments));
-    JsonValue::obj(obj)
+    o.kv("attachments", skin_attachments);
+    o.finish()
 }
 
 fn serialize_mesh_attachment(m: &MeshAttachment) -> JsonValue {
@@ -526,30 +561,12 @@ fn serialize_mesh_attachment(m: &MeshAttachment) -> JsonValue {
 
     let mut triangles = Vec::with_capacity(m.triangles.len() * 3);
     for &[a, b, c] in &m.triangles {
-        // Spine default mesh winding is clockwise; convert CCW -> CW if needed or keep consistent
         triangles.push(JsonValue::int(a as i64));
         triangles.push(JsonValue::int(c as i64));
         triangles.push(JsonValue::int(b as i64));
     }
 
-    let mut vertices = Vec::new();
-    if m.is_weighted() {
-        // Spine 4.2 weighted mesh layout: [numBones, boneIdx, bindX, bindY, weight, ...]
-        for infs in &m.weights {
-            vertices.push(JsonValue::int(infs.len() as i64));
-            for bw in infs {
-                vertices.push(JsonValue::int(bw.bone_index as i64));
-                vertices.push(JsonValue::num(bw.bind_local.x));
-                vertices.push(JsonValue::num(bw.bind_local.y));
-                vertices.push(JsonValue::num(bw.weight));
-            }
-        }
-    } else {
-        for &v in &m.vertices {
-            vertices.push(JsonValue::num(v.x));
-            vertices.push(JsonValue::num(v.y));
-        }
-    }
+    let vertices = serialize_weighted_or_plain_verts(&m.vertices, &m.weights);
 
     let mut edges = Vec::with_capacity(m.hull_len * 2);
     if m.hull_len >= 3 {
@@ -559,24 +576,23 @@ fn serialize_mesh_attachment(m: &MeshAttachment) -> JsonValue {
         }
     }
 
-    let mut fields = vec![
-        ("type", JsonValue::String("mesh".into())),
-        ("name", JsonValue::String(m.region_name.clone())),
-        ("width", JsonValue::num(m.width)),
-        ("height", JsonValue::num(m.height)),
-        ("uvs", JsonValue::Array(uvs)),
-        ("triangles", JsonValue::Array(triangles)),
-        ("vertices", JsonValue::Array(vertices)),
-        ("hull", JsonValue::int(m.hull_len as i64)),
-    ];
+    let mut o = crate::json::JsonObj::new();
+    o.str("type", "mesh")
+        .str("name", &m.region_name)
+        .num("width", m.width)
+        .num("height", m.height)
+        .kv("uvs", JsonValue::Array(uvs))
+        .kv("triangles", JsonValue::Array(triangles))
+        .kv("vertices", vertices)
+        .int("hull", m.hull_len as i64);
     if !edges.is_empty() {
-        fields.push(("edges", JsonValue::Array(edges)));
+        o.kv("edges", JsonValue::Array(edges));
     }
-    JsonValue::obj(fields)
+    o.finish()
 }
 
 fn push_spine_curve(
-    entries: &mut Vec<(&str, JsonValue)>,
+    o: &mut crate::json::JsonObj,
     curve: Curve,
     t0: f32,
     t1: f32,
@@ -585,11 +601,13 @@ fn push_spine_curve(
 ) {
     match curve {
         Curve::Linear => {}
-        Curve::Stepped => entries.push(("curve", JsonValue::String("stepped".into()))),
+        Curve::Stepped => {
+            o.str("curve", "stepped");
+        }
         Curve::Bezier(cx1, cy1, cx2, cy2) => {
             let dt = t1 - t0;
             let dv = v1 - v0;
-            entries.push((
+            o.kv(
                 "curve",
                 JsonValue::Array(vec![
                     JsonValue::num(t0 + cx1 * dt),
@@ -597,17 +615,19 @@ fn push_spine_curve(
                     JsonValue::num(t0 + cx2 * dt),
                     JsonValue::num(v0 + cy2 * dv),
                 ]),
-            ));
+            );
         }
     }
 }
 
-fn push_spine_38_curve(entries: &mut Vec<(&str, JsonValue)>, curve: Curve) {
+fn push_spine_38_curve(o: &mut crate::json::JsonObj, curve: Curve) {
     match curve {
         Curve::Linear => {}
-        Curve::Stepped => entries.push(("curve", JsonValue::String("stepped".into()))),
+        Curve::Stepped => {
+            o.str("curve", "stepped");
+        }
         Curve::Bezier(cx1, cy1, cx2, cy2) => {
-            entries.push((
+            o.kv(
                 "curve",
                 JsonValue::Array(vec![
                     JsonValue::num(cx1),
@@ -615,7 +635,7 @@ fn push_spine_38_curve(entries: &mut Vec<(&str, JsonValue)>, curve: Curve) {
                     JsonValue::num(cx2),
                     JsonValue::num(cy2),
                 ]),
-            ));
+            );
         }
     }
 }
@@ -623,18 +643,16 @@ fn push_spine_38_curve(entries: &mut Vec<(&str, JsonValue)>, curve: Curve) {
 fn serialize_scalar_keys_json_key(frames: &[ScalarKeyframe], val_key: &str, v38: bool) -> JsonValue {
     let mut keys = Vec::with_capacity(frames.len());
     for (i, k) in frames.iter().enumerate() {
-        let mut e = vec![
-            ("time", JsonValue::num(k.time)),
-            (val_key, JsonValue::num(k.value)),
-        ];
+        let mut o = crate::json::JsonObj::new();
+        o.num("time", k.time).num(val_key, k.value);
         if let Some(nxt) = frames.get(i + 1) {
             if v38 {
-                push_spine_38_curve(&mut e, k.curve);
+                push_spine_38_curve(&mut o, k.curve);
             } else {
-                push_spine_curve(&mut e, k.curve, k.time, nxt.time, k.value, nxt.value);
+                push_spine_curve(&mut o, k.curve, k.time, nxt.time, k.value, nxt.value);
             }
         }
-        keys.push(JsonValue::obj(e));
+        keys.push(o.finish());
     }
     JsonValue::Array(keys)
 }
@@ -650,23 +668,22 @@ fn serialize_vec2_keys_json(
 ) -> JsonValue {
     let mut keys = Vec::with_capacity(frames.len());
     for (i, k) in frames.iter().enumerate() {
-        let mut e = vec![
-            ("time", JsonValue::num(k.time)),
-            ("x", JsonValue::num(k.x)),
-            ("y", JsonValue::num(k.y)),
-        ];
+        let mut o = crate::json::JsonObj::new();
+        o.num("time", k.time).num("x", k.x).num("y", k.y);
         if let Some(nxt) = frames.get(i + 1) {
             if v38 {
-                push_spine_38_curve(&mut e, k.curve);
+                push_spine_38_curve(&mut o, k.curve);
             } else {
                 match k.curve {
                     Curve::Linear => {}
-                    Curve::Stepped => e.push(("curve", JsonValue::String("stepped".into()))),
+                    Curve::Stepped => {
+                        o.str("curve", "stepped");
+                    }
                     Curve::Bezier(c1, c2, c3, c4) if full_bezier => {
                         let dt = nxt.time - k.time;
                         let dx = nxt.x - k.x;
                         let dy = nxt.y - k.y;
-                        e.push((
+                        o.kv(
                             "curve",
                             JsonValue::Array(vec![
                                 JsonValue::num(k.time + c1 * dt),
@@ -678,13 +695,13 @@ fn serialize_vec2_keys_json(
                                 JsonValue::num(k.time + c3 * dt),
                                 JsonValue::num(k.y + c4 * dy),
                             ]),
-                        ));
+                        );
                     }
                     Curve::Bezier(..) => {}
                 }
             }
         }
-        keys.push(JsonValue::obj(e));
+        keys.push(o.finish());
     }
     JsonValue::Array(keys)
 }
@@ -761,14 +778,12 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             .iter()
             .enumerate()
             .map(|(i, k)| {
-                let mut e = vec![
-                    ("time", JsonValue::num(k.time)),
-                    ("color", JsonValue::String(k.color.to_hex_string())),
-                ];
+                let mut o = crate::json::JsonObj::new();
+                o.num("time", k.time).kv("color", JsonValue::String(k.color.to_hex_string()));
                 if v38 && tl.frames.get(i + 1).is_some() {
-                    push_spine_38_curve(&mut e, k.curve);
+                    push_spine_38_curve(&mut o, k.curve);
                 }
-                JsonValue::obj(e)
+                o.finish()
             })
             .collect();
         push_stl(
@@ -784,19 +799,18 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             .iter()
             .enumerate()
             .map(|(i, k)| {
-                let mut e = vec![
-                    ("time", JsonValue::num(k.time)),
-                    ("light", JsonValue::String(k.light.to_hex_string())),
-                    ("dark", JsonValue::String(k.dark.to_rgb_hex_string())),
-                ];
+                let mut o = crate::json::JsonObj::new();
+                o.num("time", k.time)
+                    .kv("light", JsonValue::String(k.light.to_hex_string()))
+                    .kv("dark", JsonValue::String(k.dark.to_rgb_hex_string()));
                 if tl.frames.get(i + 1).is_some() {
                     if v38 {
-                        push_spine_38_curve(&mut e, k.curve);
+                        push_spine_38_curve(&mut o, k.curve);
                     } else if matches!(k.curve, Curve::Stepped) {
-                        e.push(("curve", JsonValue::String("stepped".into())));
+                        o.str("curve", "stepped");
                     }
                 }
-                JsonValue::obj(e)
+                o.finish()
             })
             .collect();
         push_stl(
@@ -815,7 +829,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                     Some(s) => JsonValue::String(s.clone()),
                     None => JsonValue::Null,
                 };
-                JsonValue::obj(vec![("time", JsonValue::num(k.time)), ("name", name_v)])
+                { let mut __o = crate::json::JsonObj::new(); __o.num("time", k.time); __o.kv("name", name_v); __o.finish() }
             })
             .collect();
         push_stl(
@@ -857,10 +871,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                     verts.push(JsonValue::num(d.x));
                     verts.push(JsonValue::num(d.y));
                 }
-                JsonValue::obj(vec![
-                    ("time", JsonValue::num(k.time)),
-                    ("vertices", JsonValue::Array(verts)),
-                ])
+                { let mut __o = crate::json::JsonObj::new(); __o.num("time", k.time); __o.kv("vertices", JsonValue::Array(verts)); __o.finish() }
             })
             .collect();
         set_deform(&mut deform_slots, (tl.slot_name.clone(), tl.attachment_name.clone()), keys);
@@ -907,10 +918,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                 verts.push(JsonValue::num(d.x));
                 verts.push(JsonValue::num(d.y));
             }
-            keys.push(JsonValue::obj(vec![
-                ("time", JsonValue::num(t)),
-                ("vertices", JsonValue::Array(verts)),
-            ]));
+            keys.push({ let mut __o = crate::json::JsonObj::new(); __o.num("time", t); __o.kv("vertices", JsonValue::Array(verts)); __o.finish() });
         }
         set_deform(&mut deform_slots, (sname, aname), keys);
     }
@@ -921,7 +929,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             let val = if v38 {
                 JsonValue::Array(keys)
             } else {
-                JsonValue::obj(vec![("deform", JsonValue::Array(keys))])
+                { let mut __o = crate::json::JsonObj::new(); __o.kv("deform", JsonValue::Array(keys)); __o.finish() }
             };
             if let Some((_, list)) = by_slot.iter_mut().find(|(s, _)| *s == sname) {
                 list.push((aname, val));
@@ -939,7 +947,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
         crate::math::compact_sort_by(&mut slot_entries, |a, b| a.0.cmp(&b.0));
         anim_obj.push((
             if v38 { "deform" } else { "attachments" }.into(),
-            JsonValue::obj(vec![("default", JsonValue::Object(slot_entries))]),
+            { let mut __o = crate::json::JsonObj::new(); __o.kv("default", JsonValue::Object(slot_entries)); __o.finish() },
         ));
     }
 
@@ -952,10 +960,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                     .frames
                     .iter()
                     .map(|k| {
-                        JsonValue::obj(vec![
-                            ("time", JsonValue::num(k.time)),
-                            ("mix", JsonValue::num(k.value)),
-                        ])
+                        { let mut __o = crate::json::JsonObj::new(); __o.num("time", k.time); __o.num("mix", k.value); __o.finish() }
                     })
                     .collect();
                 ik_entries.push((ik.name.clone(), JsonValue::Array(keys)));
@@ -996,33 +1001,28 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             if let Some(tl) = mix_tl {
                 let mut keys = Vec::with_capacity(tl.frames.len());
                 for (i, k) in tl.frames.iter().enumerate() {
-                    let mut e = if v38 {
-                        vec![
-                            ("time", JsonValue::num(k.time)),
-                            ("rotateMix", JsonValue::num(k.mix_rotate)),
-                            ("translateMix", JsonValue::num(k.mix_x)),
-                        ]
+                    let mut o = crate::json::JsonObj::new();
+                    o.num("time", k.time);
+                    if v38 {
+                        o.num("rotateMix", k.mix_rotate).num("translateMix", k.mix_x);
                     } else {
-                        vec![
-                            ("time", JsonValue::num(k.time)),
-                            ("mixRotate", JsonValue::num(k.mix_rotate)),
-                            ("mixX", JsonValue::num(k.mix_x)),
-                            ("mixY", JsonValue::num(k.mix_y)),
-                        ]
-                    };
+                        o.num("mixRotate", k.mix_rotate).num("mixX", k.mix_x).num("mixY", k.mix_y);
+                    }
                     if let Some(nxt) = tl.frames.get(i + 1) {
                         if v38 {
-                            push_spine_38_curve(&mut e, k.curve);
+                            push_spine_38_curve(&mut o, k.curve);
                         } else {
                             match k.curve {
                                 Curve::Linear => {}
-                                Curve::Stepped => e.push(("curve", JsonValue::String("stepped".into()))),
+                                Curve::Stepped => {
+                                    o.str("curve", "stepped");
+                                }
                                 Curve::Bezier(c1, c2, c3, c4) => {
                                     let dt = nxt.time - k.time;
                                     let dr = nxt.mix_rotate - k.mix_rotate;
                                     let dx = nxt.mix_x - k.mix_x;
                                     let dy = nxt.mix_y - k.mix_y;
-                                    e.push((
+                                    o.kv(
                                         "curve",
                                         JsonValue::Array(vec![
                                             JsonValue::num(k.time + c1 * dt),
@@ -1038,12 +1038,12 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                                             JsonValue::num(k.time + c3 * dt),
                                             JsonValue::num(k.mix_y + c4 * dy),
                                         ]),
-                                    ));
+                                    );
                                 }
                             }
                         }
                     }
-                    keys.push(JsonValue::obj(e));
+                    keys.push(o.finish());
                 }
                 sub.push(("mix".into(), JsonValue::Array(keys)));
             }
@@ -1072,7 +1072,7 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
                     let keys: Vec<JsonValue> = tl
                         .frames
                         .iter()
-                        .map(|k| JsonValue::obj(vec![("time", JsonValue::num(k.time))]))
+                        .map(|k| { let mut __o = crate::json::JsonObj::new(); __o.num("time", k.time); __o.finish() })
                         .collect();
                     sub.push(("reset".into(), JsonValue::Array(keys)));
                 } else {
@@ -1097,23 +1097,23 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             .draw_order
             .iter()
             .map(|kf| {
-                let mut entry = vec![("time", JsonValue::num(kf.time))];
+                let mut o = crate::json::JsonObj::new();
+                o.num("time", kf.time);
                 let offsets = kf.to_spine_offsets(skel.slots.len());
                 if !offsets.is_empty() {
                     let off_arr: Vec<JsonValue> = offsets
                         .into_iter()
                         .filter_map(|(si, off)| {
                             skel.slots.get(si).map(|s| {
-                                JsonValue::obj(vec![
-                                    ("slot", JsonValue::String(s.name.clone())),
-                                    ("offset", JsonValue::int(off as i64)),
-                                ])
+                                let mut oo = crate::json::JsonObj::new();
+                                oo.str("slot", &s.name).int("offset", off as i64);
+                                oo.finish()
                             })
                         })
                         .collect();
-                    entry.push(("offsets", JsonValue::Array(off_arr)));
+                    o.kv("offsets", JsonValue::Array(off_arr));
                 }
-                JsonValue::obj(entry)
+                o.finish()
             })
             .collect();
         anim_obj.push(("drawOrder".into(), JsonValue::Array(do_keys)));
@@ -1125,26 +1125,24 @@ fn serialize_animation(rig: &RigAsset, clip: &AnimationClip, v38: bool) -> JsonV
             .events
             .iter()
             .map(|ev| {
-                let mut e = vec![
-                    ("time", JsonValue::num(ev.time)),
-                    ("name", JsonValue::String(ev.name.clone())),
-                ];
+                let mut o = crate::json::JsonObj::new();
+                o.num("time", ev.time).str("name", &ev.name);
                 if ev.int_value != 0 {
-                    e.push(("int", JsonValue::int(ev.int_value as i64)));
+                    o.int("int", ev.int_value as i64);
                 }
                 if ev.float_value.abs() > 1e-6 {
-                    e.push(("float", JsonValue::num(ev.float_value)));
+                    o.num("float", ev.float_value);
                 }
                 if !ev.string_value.is_empty() {
-                    e.push(("string", JsonValue::String(ev.string_value.clone())));
+                    o.str("string", &ev.string_value);
                 }
                 if (ev.volume - 1.0).abs() > 1e-5 {
-                    e.push(("volume", JsonValue::num(ev.volume)));
+                    o.num("volume", ev.volume);
                 }
                 if ev.balance.abs() > 1e-5 {
-                    e.push(("balance", JsonValue::num(ev.balance)));
+                    o.num("balance", ev.balance);
                 }
-                JsonValue::obj(e)
+                o.finish()
             })
             .collect();
         anim_obj.push(("events".into(), JsonValue::Array(ev_keys)));
@@ -1281,28 +1279,21 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
             for (aname, att) in att_list {
                 if att.get_str("type") == Some("mesh") {
                     mesh_count += 1;
-                    let uvs = att
-                        .get_arr("uvs")
-                        .ok_or(format!("mesh '{aname}' missing uvs"))?;
-                    let verts = att
-                        .get_arr("vertices")
-                        .ok_or(format!("mesh '{aname}' missing vertices"))?;
-                    let tris = att
-                        .get_arr("triangles")
-                        .ok_or(format!("mesh '{aname}' missing triangles"))?;
+                    let merr = |msg: &str| format!("mesh '{aname}' {msg}");
+                    let uvs = att.get_arr("uvs").ok_or_else(|| merr("missing uvs"))?;
+                    let verts = att.get_arr("vertices").ok_or_else(|| merr("missing vertices"))?;
+                    let tris = att.get_arr("triangles").ok_or_else(|| merr("missing triangles"))?;
                     let v_count = uvs.len() / 2;
                     if uvs.len() % 2 != 0 || v_count < 3 {
-                        return Err(format!("mesh '{aname}' invalid uv length {}", uvs.len()));
+                        return Err(merr("invalid uv length"));
                     }
                     if tris.len() % 3 != 0 || tris.is_empty() {
-                        return Err(format!("mesh '{aname}' invalid triangle count"));
+                        return Err(merr("invalid triangle count"));
                     }
                     for ti in tris {
                         let idx = ti.as_i64().ok_or("non-numeric triangle index")?;
                         if idx < 0 || (idx as usize) >= v_count {
-                            return Err(format!(
-                                "mesh '{aname}' triangle index {idx} out of bounds (v_count={v_count})"
-                            ));
+                            return Err(merr("triangle index out of bounds"));
                         }
                     }
                     total_triangles += tris.len() / 3;
@@ -1317,30 +1308,22 @@ pub fn validate_spine_json(json_str: &str) -> Result<SpineValidationReport, Stri
                             let mut w_sum = 0.0f64;
                             for _ in 0..b_cnt {
                                 if p + 4 > verts.len() {
-                                    return Err(format!(
-                                        "mesh '{aname}' truncated weighted vertex packet"
-                                    ));
+                                    return Err(merr("truncated weighted vertex packet"));
                                 }
                                 let bi = verts[p].as_i64().ok_or("bad bone index")?;
                                 if bi < 0 || (bi as usize) >= bones.len() {
-                                    return Err(format!(
-                                        "mesh '{aname}' bone index {bi} out of bounds"
-                                    ));
+                                    return Err(merr("bone index out of bounds"));
                                 }
                                 w_sum += verts[p + 3].as_f64().unwrap_or(0.0);
                                 p += 4;
                             }
                             if (w_sum - 1.0).abs() > 0.02 {
-                                return Err(format!(
-                                    "mesh '{aname}' vertex {decoded} weight sum {w_sum:.4} != 1.0"
-                                ));
+                                return Err(merr("vertex weight sum != 1.0"));
                             }
                             decoded += 1;
                         }
                         if decoded != v_count {
-                            return Err(format!(
-                                "mesh '{aname}' weighted vertex count {decoded} != uv count {v_count}"
-                            ));
+                            return Err(merr("weighted vertex count != uv count"));
                         }
                     }
                 }
@@ -1386,7 +1369,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
     use crate::animation::{
         AttachmentKeyframe, ColorKeyframe, DeformKeyframe, DeformTimeline, EventKeyframe,
         IkMixTimeline, ScalarKeyframe, SlotAttachmentTimeline, SlotColorTimeline,
-        SlotTwoColorTimeline, TwoColorKeyframe, Vec2Keyframe,
+        SlotTwoColorTimeline, TwoColorKeyframe,
     };
     use crate::constraints::{
         ConstraintRig, FabrikConstraintData, IkConstraintData, PathConstraintData,
@@ -1394,7 +1377,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
     };
     use crate::physics::PhysicsConstraintData;
     use crate::skeleton::{
-        BoneData, BoneWeight, ClippingAttachment, PathAttachment, RegionAttachment, SkinningMode,
+        BoneData, ClippingAttachment, PathAttachment, RegionAttachment, SkinningMode,
         SlotData,
     };
 
@@ -1527,45 +1510,8 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                                     c[1].as_i64().unwrap_or(0) as u32,
                                 ]);
                             }
-                            let mut vertices = Vec::with_capacity(v_count);
-                            let mut weights = Vec::new();
-                            if verts_raw.len() > uvs_raw.len() {
-                                let mut p = 0usize;
-                                while p < verts_raw.len() && vertices.len() < v_count {
-                                    let b_cnt = verts_raw[p].as_i64().unwrap_or(0) as usize;
-                                    p += 1;
-                                    let mut infs = Vec::with_capacity(b_cnt);
-                                    let mut bind_world_v = Vec2::ZERO;
-                                    for _ in 0..b_cnt {
-                                        if p + 4 > verts_raw.len() {
-                                            break;
-                                        }
-                                        let bi = verts_raw[p].as_i64().unwrap_or(0) as usize;
-                                        let lx = verts_raw[p + 1].as_f64().unwrap_or(0.0) as f32;
-                                        let ly = verts_raw[p + 2].as_f64().unwrap_or(0.0) as f32;
-                                        let w = verts_raw[p + 3].as_f64().unwrap_or(0.0) as f32;
-                                        p += 4;
-                                        let local_p = Vec2::new(lx, ly);
-                                        if bi < skel.bind_world.len() {
-                                            bind_world_v += skel.bind_world[bi].transform_point(local_p) * w;
-                                        }
-                                        infs.push(BoneWeight {
-                                            bone_index: bi,
-                                            bind_local: local_p,
-                                            weight: w,
-                                        });
-                                    }
-                                    vertices.push(bind_world_v);
-                                    weights.push(infs);
-                                }
-                            } else {
-                                for c in verts_raw.chunks_exact(2) {
-                                    vertices.push(Vec2::new(
-                                        c[0].as_f64().unwrap_or(0.0) as f32,
-                                        c[1].as_f64().unwrap_or(0.0) as f32,
-                                    ));
-                                }
-                            }
+                            let (vertices, weights) =
+                                parse_weighted_or_plain_verts(verts_raw, v_count, &skel);
                             let rname = att
                                 .get_str("name")
                                 .unwrap_or(aname)
@@ -1598,49 +1544,10 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                                 .get("vertexCount")
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(0) as usize;
-                            let verts_raw = att.get_arr("vertices");
-                            let mut vertices = Vec::with_capacity(v_count);
-                            let mut weights = Vec::new();
-                            if let Some(vr) = verts_raw {
-                                if vr.len() > v_count * 2 {
-                                    let mut p = 0usize;
-                                    while p < vr.len() && vertices.len() < v_count {
-                                        let b_cnt = vr[p].as_i64().unwrap_or(0) as usize;
-                                        p += 1;
-                                        let mut infs = Vec::with_capacity(b_cnt);
-                                        let mut bw_v = Vec2::ZERO;
-                                        for _ in 0..b_cnt {
-                                            if p + 4 > vr.len() {
-                                                break;
-                                            }
-                                            let bi = vr[p].as_i64().unwrap_or(0) as usize;
-                                            let lp = Vec2::new(
-                                                vr[p + 1].as_f64().unwrap_or(0.0) as f32,
-                                                vr[p + 2].as_f64().unwrap_or(0.0) as f32,
-                                            );
-                                            let wt = vr[p + 3].as_f64().unwrap_or(0.0) as f32;
-                                            p += 4;
-                                            if bi < skel.bind_world.len() {
-                                                bw_v += skel.bind_world[bi].transform_point(lp) * wt;
-                                            }
-                                            infs.push(BoneWeight {
-                                                bone_index: bi,
-                                                bind_local: lp,
-                                                weight: wt,
-                                            });
-                                        }
-                                        vertices.push(bw_v);
-                                        weights.push(infs);
-                                    }
-                                } else {
-                                    for c in vr.chunks_exact(2) {
-                                        vertices.push(Vec2::new(
-                                            c[0].as_f64().unwrap_or(0.0) as f32,
-                                            c[1].as_f64().unwrap_or(0.0) as f32,
-                                        ));
-                                    }
-                                }
-                            }
+                            let (vertices, weights) = att
+                                .get_arr("vertices")
+                                .map(|vr| parse_weighted_or_plain_verts(vr, v_count, &skel))
+                                .unwrap_or_default();
                             parsed_skin.insert(
                                 sname.clone(),
                                 Attachment::Clipping(ClippingAttachment {
@@ -1657,48 +1564,10 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                                 .get("vertexCount")
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(0) as usize;
-                            let verts_raw = att.get_arr("vertices");
-                            let mut vertices = Vec::new();
-                            let mut weights = Vec::new();
-                            if let Some(vr) = verts_raw {
-                                if v_count > 0 && vr.len() > v_count * 2 {
-                                    let mut idx = 0usize;
-                                    while idx < vr.len() {
-                                        let cnt = vr[idx].as_i64().unwrap_or(0).max(0) as usize;
-                                        idx += 1;
-                                        let mut infs = Vec::with_capacity(cnt);
-                                        let mut bw_v = Vec2::ZERO;
-                                        for _ in 0..cnt {
-                                            if idx + 3 >= vr.len() {
-                                                break;
-                                            }
-                                            let bi = vr[idx].as_i64().unwrap_or(0).max(0) as usize;
-                                            let lx = vr[idx + 1].as_f64().unwrap_or(0.0) as f32;
-                                            let ly = vr[idx + 2].as_f64().unwrap_or(0.0) as f32;
-                                            let wt = vr[idx + 3].as_f64().unwrap_or(0.0) as f32;
-                                            idx += 4;
-                                            let lp = Vec2::new(lx, ly);
-                                            if bi < skel.bind_world.len() {
-                                                bw_v += skel.bind_world[bi].transform_point(lp) * wt;
-                                            }
-                                            infs.push(BoneWeight {
-                                                bone_index: bi,
-                                                bind_local: lp,
-                                                weight: wt,
-                                            });
-                                        }
-                                        vertices.push(bw_v);
-                                        weights.push(infs);
-                                    }
-                                } else {
-                                    for c in vr.chunks_exact(2) {
-                                        vertices.push(Vec2::new(
-                                            c[0].as_f64().unwrap_or(0.0) as f32,
-                                            c[1].as_f64().unwrap_or(0.0) as f32,
-                                        ));
-                                    }
-                                }
-                            }
+                            let (vertices, weights) = att
+                                .get_arr("vertices")
+                                .map(|vr| parse_weighted_or_plain_verts(vr, v_count, &skel))
+                                .unwrap_or_default();
                             parsed_skin.insert(
                                 sname.clone(),
                                 Attachment::BoundingBox(BoundingBoxAttachment {
@@ -1803,10 +1672,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
     if let Some(iks) = root.get_arr("ik") {
         for c in iks {
             let cname = c.get_str("name").unwrap_or("ik");
-            let b_idxs: Vec<usize> = c
-                .get_arr("bones")
-                .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n))).collect())
-                .unwrap_or_default();
+            let b_idxs = parse_bone_index_list(c, &skel);
             let Some(target) = c.get_str("target").and_then(|n| skel.find_bone(n)) else {
                 continue;
             };
@@ -1836,10 +1702,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
     if let Some(tcs) = root.get_arr("transform") {
         for c in tcs {
             let cname = c.get_str("name").unwrap_or("tc");
-            let b_idxs: Vec<usize> = c
-                .get_arr("bones")
-                .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n))).collect())
-                .unwrap_or_default();
+            let b_idxs = parse_bone_index_list(c, &skel);
             let Some(target) = c.get_str("target").and_then(|n| skel.find_bone(n)) else {
                 continue;
             };
@@ -1860,10 +1723,7 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
     if let Some(pcs) = root.get_arr("path") {
         for c in pcs {
             let cname = c.get_str("name").unwrap_or("path");
-            let b_idxs: Vec<usize> = c
-                .get_arr("bones")
-                .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|n| skel.find_bone(n))).collect())
-                .unwrap_or_default();
+            let b_idxs = parse_bone_index_list(c, &skel);
             let Some(target) = c.get_str("target") else {
                 continue;
             };
@@ -1926,53 +1786,19 @@ fn import_spine_json_inner(json_str: &str, fallback_name: String) -> Result<RigA
                         continue;
                     };
                     if let Some(rot_arr) = btl.get_arr("rotate") {
-                        let mut frames = Vec::new();
-                        for (i, k) in rot_arr.iter().enumerate() {
-                            let t = k.get_f32_or("time", 0.0);
-                            let v = k.get_f32_or("value", 0.0);
-                            duration = duration.max(t);
-                            let curve = parse_spine_scalar_curve(k, rot_arr.get(i + 1), t, v);
-                            frames.push(ScalarKeyframe::new(t, v, curve));
-                        }
+                        let frames = parse_scalar_keys_json(rot_arr, "angle", &mut duration);
                         clip.add_rotate(bi, frames);
                     }
                     if let Some(tr_arr) = btl.get_arr("translate") {
-                        let mut frames = Vec::new();
-                        for (i, k) in tr_arr.iter().enumerate() {
-                            let t = k.get_f32_or("time", 0.0);
-                            let x = k.get_f32_or("x", 0.0);
-                            let y = k.get_f32_or("y", 0.0);
-                            duration = duration.max(t);
-                            let curve = parse_spine_vec2_curve(k, tr_arr.get(i + 1), t, x);
-                            frames.push(Vec2Keyframe::new(t, x, y, curve));
-                        }
+                        let frames = parse_vec2_keys_json(tr_arr, 0.0, 0.0, &mut duration, true);
                         clip.add_translate(bi, frames);
                     }
                     if let Some(sc_arr) = btl.get_arr("scale") {
-                        let mut frames = Vec::new();
-                        for k in sc_arr {
-                            let t = k.get_f32_or("time", 0.0);
-                            let x = k.get_f32_or("x", 1.0);
-                            let y = k.get_f32_or("y", 1.0);
-                            duration = duration.max(t);
-                            let curve = if k.get_str("curve") == Some("stepped") {
-                                Curve::Stepped
-                            } else {
-                                Curve::Linear
-                            };
-                            frames.push(Vec2Keyframe::new(t, x, y, curve));
-                        }
+                        let frames = parse_vec2_keys_json(sc_arr, 1.0, 1.0, &mut duration, false);
                         clip.add_scale(bi, frames);
                     }
                     if let Some(sh_arr) = btl.get_arr("shear") {
-                        let mut frames = Vec::new();
-                        for k in sh_arr {
-                            let t = k.get_f32_or("time", 0.0);
-                            let x = k.get_f32_or("x", 0.0);
-                            let y = k.get_f32_or("y", 0.0);
-                            duration = duration.max(t);
-                            frames.push(Vec2Keyframe::new(t, x, y, Curve::Linear));
-                        }
+                        let frames = parse_vec2_keys_json(sh_arr, 0.0, 0.0, &mut duration, false);
                         clip.add_shear(bi, frames);
                     }
                 }
@@ -2627,6 +2453,7 @@ fn import_dragonbones_value(root: &JsonValue, fallback_name: &str) -> Result<Rig
     })
 }
 
+#[inline(never)]
 fn parse_spine_scalar_curve(
     cur: &JsonValue,
     next: Option<&JsonValue>,
@@ -2663,6 +2490,7 @@ fn parse_spine_scalar_curve(
     Curve::Linear
 }
 
+#[inline(never)]
 fn parse_spine_vec2_curve(cur: &JsonValue, next: Option<&JsonValue>, t0: f32, x0: f32) -> Curve {
     let Some(c) = cur.get("curve") else {
         return Curve::Linear;

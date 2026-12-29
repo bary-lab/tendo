@@ -556,7 +556,8 @@ fn subdivide_polygon_adaptive(poly: &[Vec2], max_len: f32) -> Vec<Vec2> {
     out
 }
 
-fn convex_hull_ccw(points: &[Vec2]) -> Vec<Vec2> {
+#[inline(never)]
+pub(crate) fn convex_hull_ccw(points: &[Vec2]) -> Vec<Vec2> {
     if points.len() <= 3 {
         return points.to_vec();
     }
@@ -593,7 +594,7 @@ fn convex_hull_ccw(points: &[Vec2]) -> Vec<Vec2> {
     lower
 }
 
-fn polygon_has_self_intersection(poly: &[Vec2]) -> bool {
+pub(crate) fn polygon_has_self_intersection(poly: &[Vec2]) -> bool {
     let n = poly.len();
     for i in 0..n {
         let a = poly[i];

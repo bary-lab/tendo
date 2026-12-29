@@ -4374,3 +4374,104 @@ fn cli_additive_layer_and_fmt_check_write_idempotence_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_validate_catches_skinning_defects_and_fix_weights_heals_end_to_end() {
+    use std::process::Command;
+    use tendo::animation::RigAsset;
+    use tendo::constraints::ConstraintRig;
+    use tendo::json::parse_json;
+    use tendo::math::{Color, Vec2};
+    use tendo::skeleton::{Attachment, BoneData, BoneWeight, MeshAttachment, SkeletonData, SkinningMode, SlotData};
+    use tendo::skinning::audit_skinning_qa;
+    use tendo::spine_io::export_spine_json_value;
+
+    let bin = env!("CARGO_BIN_EXE_tendo");
+    let dir = std::env::temp_dir().join("tendo_e2e_v4531_fix_weights");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut s = SkeletonData::new("cloak_hero");
+    for i in 0..6 {
+        let p = if i == 0 { None } else { Some(i - 1) };
+        s.add_bone(BoneData::new(format!("b{i}"), p).with_pos(10.0, 0.0).with_length(10.0));
+    }
+    s.add_slot(SlotData::new("cape", 1));
+    s.compute_bind_poses();
+    // Weighted mesh with 6-bone vertex, unnormalized weight, orphan vertex & degenerate triangle
+    let bad_mesh = MeshAttachment {
+        name: "cape".into(),
+        region_name: "cape".into(),
+        width: 40.0,
+        height: 40.0,
+        vertices: vec![Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(10.0, 0.0)],
+        uvs: vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.5, 0.0)],
+        triangles: vec![[0, 1, 2], [0, 3, 2]],
+        hull_len: 4,
+        weights: vec![
+            vec![
+                BoneWeight { bone_index: 0, bind_local: Vec2::ZERO, weight: 0.3 },
+                BoneWeight { bone_index: 1, bind_local: Vec2::ZERO, weight: 0.3 },
+                BoneWeight { bone_index: 2, bind_local: Vec2::ZERO, weight: 0.2 },
+                BoneWeight { bone_index: 3, bind_local: Vec2::ZERO, weight: 0.2 },
+                BoneWeight { bone_index: 4, bind_local: Vec2::ZERO, weight: 0.1 },
+                BoneWeight { bone_index: 5, bind_local: Vec2::ZERO, weight: 0.1 },
+            ],
+            vec![BoneWeight { bone_index: 1, bind_local: Vec2::new(20.0, 20.0), weight: 0.5 }],
+            vec![],
+            vec![BoneWeight { bone_index: 0, bind_local: Vec2::ZERO, weight: 1.0 }],
+        ],
+        skinning: SkinningMode::Dqs,
+        blendshapes: Vec::new(),
+        color: Color::WHITE,
+    };
+    s.default_skin.insert("cape", Attachment::Mesh(bad_mesh));
+    let rig = RigAsset {
+        skeleton: s,
+        constraints: ConstraintRig::default(),
+        physics_chains: Vec::new(),
+        animations: Vec::new(),
+    };
+    let in_json = dir.join("bad_cape.json");
+    let fixed_skel = dir.join("fixed_cape.skel");
+    fs::write(&in_json, export_spine_json_value(&rig).to_json_string(true)).unwrap();
+
+    // 1. `tendo validate` must FAIL and report skinning QA violation
+    let v1 = Command::new(bin)
+        .args(["validate", in_json.to_str().unwrap()])
+        .output()
+        .expect("run validate on bad mesh");
+    assert!(!v1.status.success(), "validate must fail on defective skinning mesh");
+    assert!(String::from_utf8_lossy(&v1.stdout).contains("skinning QA"));
+
+    // 2. `tendo fix-weights` repairs and exports valid Spine 4.2 `.skel`
+    let f1 = Command::new(bin)
+        .args([
+            "fix-weights",
+            in_json.to_str().unwrap(),
+            "--max-influences",
+            "4",
+            "--out",
+            fixed_skel.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run fix-weights");
+    assert!(f1.status.success(), "fix-weights failed: {}", String::from_utf8_lossy(&f1.stderr));
+    let fj = parse_json(&String::from_utf8_lossy(&f1.stdout)).expect("parse fix-weights json");
+    assert_eq!(fj.get("fixedMeshes").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(fj.get("cappedOverInfluenceVertices").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(fj.get("reboundOrphanVertices").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(fj.get("removedDegenerateTriangles").and_then(|v| v.as_i64()), Some(1));
+
+    // 3. Re-validate repaired `.skel`: strictly PASSES both CLI `validate` and `audit_skinning_qa`!
+    let v2 = Command::new(bin)
+        .args(["validate", fixed_skel.to_str().unwrap()])
+        .output()
+        .expect("run validate on fixed mesh");
+    assert!(v2.status.success(), "validate must pass after fix-weights: {}", String::from_utf8_lossy(&v2.stdout));
+    let rt = tendo::spine_skel::import_spine_skel(&fs::read(&fixed_skel).unwrap(), "rt").unwrap();
+    assert!(audit_skinning_qa(&rt, 4).passed);
+
+    let _ = fs::remove_dir_all(&dir);
+}

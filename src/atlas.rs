@@ -452,33 +452,14 @@ pub fn unpack_atlas_pages_to_dir(
         }
     }
 
-    let manifest = JsonValue::obj(vec![
-        ("pageCount", JsonValue::int(pages.len() as i64)),
-        ("regionCount", JsonValue::int(entries.len() as i64)),
-        ("restoreOffsets", JsonValue::Bool(restore_offsets)),
-        (
-            "regions",
-            JsonValue::Array(
+    let manifest = { let mut __o = crate::json::JsonObj::new(); __o.int("pageCount", pages.len() as i64); __o.int("regionCount", entries.len() as i64); __o.bool("restoreOffsets", restore_offsets); __o.kv("regions", JsonValue::Array(
                 entries
                     .iter()
                     .map(|e| {
-                        JsonValue::obj(vec![
-                            ("name", JsonValue::String(e.name.clone())),
-                            ("file", JsonValue::String(e.file.clone())),
-                            ("page", JsonValue::String(e.page.clone())),
-                            ("width", JsonValue::int(e.width as i64)),
-                            ("height", JsonValue::int(e.height as i64)),
-                            ("origWidth", JsonValue::int(e.orig_width as i64)),
-                            ("origHeight", JsonValue::int(e.orig_height as i64)),
-                            ("offsetX", JsonValue::int(e.offset_x as i64)),
-                            ("offsetY", JsonValue::int(e.offset_y as i64)),
-                            ("rotated", JsonValue::Bool(e.rotated)),
-                        ])
+                        { let mut __o = crate::json::JsonObj::new(); __o.str("name", &e.name); __o.str("file", &e.file); __o.str("page", &e.page); __o.int("width", e.width as i64); __o.int("height", e.height as i64); __o.int("origWidth", e.orig_width as i64); __o.int("origHeight", e.orig_height as i64); __o.int("offsetX", e.offset_x as i64); __o.int("offsetY", e.offset_y as i64); __o.bool("rotated", e.rotated); __o.finish() }
                     })
                     .collect(),
-            ),
-        ),
-    ]);
+            )); __o.finish() };
     std::fs::write(out_dir.join("manifest.json"), manifest.to_json_string(true))
         .map_err(|e| format!("write manifest.json: {e}"))?;
 
@@ -937,28 +918,13 @@ pub struct RepackAtlasReport {
 impl RepackAtlasReport {
     pub fn to_json(&self) -> crate::json::JsonValue {
         use crate::json::JsonValue;
-        JsonValue::obj(vec![
-            ("beforeRegions", JsonValue::int(self.before_regions as i64)),
-            ("afterRegions", JsonValue::int(self.after_regions as i64)),
-            ("droppedRegions", JsonValue::int(self.dropped_regions as i64)),
-            (
-                "missingRegions",
-                JsonValue::Array(
+        { let mut __o = crate::json::JsonObj::new(); __o.int("beforeRegions", self.before_regions as i64); __o.int("afterRegions", self.after_regions as i64); __o.int("droppedRegions", self.dropped_regions as i64); __o.kv("missingRegions", JsonValue::Array(
                     self.missing_regions
                         .iter()
                         .cloned()
                         .map(JsonValue::String)
                         .collect(),
-                ),
-            ),
-            ("beforeWidth", JsonValue::int(self.before_width as i64)),
-            ("beforeHeight", JsonValue::int(self.before_height as i64)),
-            ("afterWidth", JsonValue::int(self.after_width as i64)),
-            ("afterHeight", JsonValue::int(self.after_height as i64)),
-            ("beforeVramBytes", JsonValue::int(self.before_vram_bytes as i64)),
-            ("afterVramBytes", JsonValue::int(self.after_vram_bytes as i64)),
-            ("vramSavingsPct", JsonValue::num(self.vram_savings_pct)),
-        ])
+                )); __o.int("beforeWidth", self.before_width as i64); __o.int("beforeHeight", self.before_height as i64); __o.int("afterWidth", self.after_width as i64); __o.int("afterHeight", self.after_height as i64); __o.int("beforeVramBytes", self.before_vram_bytes as i64); __o.int("afterVramBytes", self.after_vram_bytes as i64); __o.num("vramSavingsPct", self.vram_savings_pct); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {

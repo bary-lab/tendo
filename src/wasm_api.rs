@@ -292,6 +292,19 @@ impl WasmSession {
             .collect();
         JsonValue::Array(items).to_json_string(false)
     }
+
+    /// Run 2D mesh skinning QA audit (weight normalization, GPU max-influence limit,
+    /// orphan vertices, OOB bones, degenerate triangles) and return compact JSON telemetry.
+    pub fn audit_skinning_json(&self, max_influences: usize) -> String {
+        tendo_audit_skinning_json(&self.rig, max_influences)
+    }
+}
+
+/// Standalone lightweight skinning QA JSON serializer for WASM / JS runtimes.
+pub fn tendo_audit_skinning_json(rig: &RigAsset, max_influences: usize) -> String {
+    crate::skinning::audit_skinning_qa(rig, max_influences)
+        .to_json()
+        .to_json_string(false)
 }
 
 /// Optional zero-dep C-ABI exports compiled on `wasm32` targets for direct JS `WebAssembly.Instance` interop.
@@ -612,5 +625,52 @@ mod tests {
         assert_eq!(session.params.get("CustomParam"), Some(&0.75));
         session.step(0.0);
         assert_eq!(session.render_rgba_frame().len(), 16 * 16 * 4);
+    }
+
+    #[test]
+    fn wasm_session_audit_skinning_json_reports_clean_and_defective_meshes() {
+        use crate::math::{Color, Vec2};
+        use crate::skeleton::{Attachment, BoneData, BoneWeight, MeshAttachment, SkeletonData, SkinningMode, SlotData};
+
+        let mut skel = SkeletonData::new("wasm_qa");
+        let b0 = skel.add_bone(BoneData::new("root", None));
+        skel.add_slot(SlotData::new("m", b0));
+        skel.compute_bind_poses();
+        skel.default_skin.insert(
+            "m",
+            Attachment::Mesh(MeshAttachment {
+                name: "m".into(),
+                region_name: "m".into(),
+                width: 20.0,
+                height: 20.0,
+                vertices: vec![Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0)],
+                uvs: vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)],
+                triangles: vec![[0, 1, 2]],
+                hull_len: 3,
+                weights: vec![
+                    vec![BoneWeight { bone_index: 9, bind_local: Vec2::ZERO, weight: 0.5 }],
+                    vec![],
+                    vec![BoneWeight { bone_index: 0, bind_local: Vec2::ZERO, weight: 1.0 }],
+                ],
+                skinning: SkinningMode::Lbs,
+                blendshapes: Vec::new(),
+                color: Color::WHITE,
+            }),
+        );
+        let rig = RigAsset {
+            skeleton: skel,
+            constraints: ConstraintRig::default(),
+            physics_chains: Vec::new(),
+            animations: Vec::new(),
+        };
+        let mut session = WasmSession::from_rig(rig, TextureAtlas::empty("e.png"), 16, 16);
+        let j_bad = session.audit_skinning_json(4);
+        assert!(j_bad.contains("\"passed\":false"));
+        assert!(j_bad.contains("\"oobBoneIndices\":1"));
+        assert!(j_bad.contains("\"orphanVertices\":1"));
+
+        crate::skinning::fix_mesh_weights(&mut session.rig, 4);
+        let j_ok = session.audit_skinning_json(4);
+        assert!(j_ok.contains("\"passed\":true"));
     }
 }

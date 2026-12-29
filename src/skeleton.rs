@@ -668,6 +668,7 @@ impl SkeletonData {
     }
 
     /// Resolve an attachment using Spine 4.2 precedence: active named skin first, then `default_skin`.
+    #[inline(never)]
     pub fn get_attachment(
         &self,
         skin_name: Option<&str>,
@@ -694,14 +695,17 @@ impl SkeletonData {
         idx
     }
 
+    #[inline(never)]
     pub fn find_event(&self, name: &str) -> Option<usize> {
         self.events.iter().position(|e| e.name == name)
     }
 
+    #[inline(never)]
     pub fn find_bone(&self, name: &str) -> Option<usize> {
         self.bones.iter().position(|b| b.name == name)
     }
 
+    #[inline(never)]
     pub fn find_slot(&self, name: &str) -> Option<usize> {
         self.slots.iter().position(|s| s.name == name)
     }

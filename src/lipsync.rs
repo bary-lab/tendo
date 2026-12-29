@@ -548,24 +548,10 @@ pub fn lipsync_to_json(res: &LipSyncResult) -> JsonValue {
         .frames
         .iter()
         .map(|f| {
-            JsonValue::obj(vec![
-                ("time", JsonValue::num(f.time)),
-                ("viseme", JsonValue::String(f.viseme.as_str().into())),
-                ("energy", JsonValue::num(f.energy)),
-                ("A", JsonValue::num(f.weights[0])),
-                ("I", JsonValue::num(f.weights[1])),
-                ("U", JsonValue::num(f.weights[2])),
-                ("E", JsonValue::num(f.weights[3])),
-                ("O", JsonValue::num(f.weights[4])),
-            ])
+            { let mut __o = crate::json::JsonObj::new(); __o.num("time", f.time); __o.kv("viseme", JsonValue::String(f.viseme.as_str().into())); __o.num("energy", f.energy); __o.num("A", f.weights[0]); __o.num("I", f.weights[1]); __o.num("U", f.weights[2]); __o.num("E", f.weights[3]); __o.num("O", f.weights[4]); __o.finish() }
         })
         .collect();
-    JsonValue::obj(vec![
-        ("duration", JsonValue::num(res.duration)),
-        ("fps", JsonValue::num(res.fps)),
-        ("frameCount", JsonValue::int(res.frames.len() as i64)),
-        ("frames", JsonValue::Array(arr)),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.num("duration", res.duration); __o.num("fps", res.fps); __o.int("frameCount", res.frames.len() as i64); __o.kv("frames", JsonValue::Array(arr)); __o.finish() }
 }
 
 #[cfg(test)]

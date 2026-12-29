@@ -282,12 +282,43 @@ pub enum DslKeyTrack {
 }
 
 /// Parse a declarative `.tendo` DSL script into a typed `DslRigSpec`.
+#[inline(never)]
 fn line_err(line_no: usize, msg: &str) -> String {
     format!("line {line_no}: {msg}")
 }
 
+#[inline(never)]
 fn line_err_arg(line_no: usize, msg: &str, arg: &str) -> String {
     format!("line {line_no}: {msg} '{arg}'")
+}
+
+#[inline(never)]
+fn parse_csv_strings(s: &str) -> Vec<String> {
+    s.trim_matches(|c| c == '[' || c == ']' || c == '(' || c == ')')
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+#[inline(never)]
+fn parse_semicolon_pts(s: &str, line_no: usize) -> Result<Vec<Vec2>, String> {
+    let mut pts = Vec::new();
+    for pair in s.split(';').filter(|p| !p.trim().is_empty()) {
+        let (px, py) = parse_pair(pair.trim(), line_no)?;
+        pts.push(Vec2::new(px, py));
+    }
+    Ok(pts)
+}
+
+#[inline(never)]
+fn parse_time_tok(tok: &str, line_no: usize) -> Result<f32, String> {
+    let t = tok
+        .strip_prefix("t=")
+        .or_else(|| tok.strip_prefix("time="))
+        .unwrap_or(tok);
+    parse_f32(t, line_no)
 }
 
 pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
@@ -387,14 +418,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 };
                 let targets: Vec<String> = kv
                     .get("targets")
-                    .map(|t| {
-                        t.trim_matches(|c| c == '[' || c == ']' || c == '(' || c == ')')
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .collect()
-                    })
+                    .map(|t| parse_csv_strings(t))
                     .unwrap_or_default();
                 let interpolation = kv
                     .get("interp")
@@ -512,7 +536,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let layer = kv.get("layer").copied().unwrap_or(&name).to_string();
                 let bind_bones: Vec<String> = kv
                     .get("bind")
-                    .map(|s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
+                    .map(|s| parse_csv_strings(s))
                     .unwrap_or_else(|| vec![bone.clone()]);
                 let skinning = match kv.get("skin").copied().unwrap_or("dqs") {
                     "lbs" => SkinningMode::Lbs,
@@ -610,11 +634,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let pts_str = kv
                     .get("pts")
                     .ok_or_else(|| line_err(line_no, "path missing pts=x0,y0;x1,y1;..."))?;
-                let mut knots = Vec::new();
-                for pair in pts_str.split(';').filter(|s| !s.is_empty()) {
-                    let (px, py) = parse_pair(pair, line_no)?;
-                    knots.push(Vec2::new(px, py));
-                }
+                let knots = parse_semicolon_pts(pts_str, line_no)?;
                 if knots.len() < 2 {
                     return Err(line_err(line_no, "path requires >= 2 knots"));
                 }
@@ -673,11 +693,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let pts_str = kv
                     .get("pts")
                     .ok_or_else(|| line_err(line_no, "clipping missing pts=x0,y0;x1,y1;..."))?;
-                let mut vertices = Vec::new();
-                for pair in pts_str.split(';').filter(|s| !s.is_empty()) {
-                    let (px, py) = parse_pair(pair, line_no)?;
-                    vertices.push(Vec2::new(px, py));
-                }
+                let vertices = parse_semicolon_pts(pts_str, line_no)?;
                 if vertices.len() < 3 {
                     return Err(line_err(line_no, "clipping requires >= 3 polygon vertices"));
                 }
@@ -742,8 +758,9 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "hitbox" => {
                 if tokens.len() < 3 {
-                    return Err(format!(
-                        "line {line_no}: expected `hitbox <slot> pts=[(x,y),...] [bone=<bone>] [bind=b1,b2]`"
+                    return Err(line_err(
+                        line_no,
+                        "expected `hitbox <slot> pts=[(x,y),...] [bone=<bone>] [bind=b1,b2]`",
                     ));
                 }
                 let slot = tokens[1].to_string();
@@ -755,16 +772,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let kv = parse_kv(&rem_tokens);
                 let name = kv.get("name").copied().unwrap_or(&slot).to_string();
                 let bone = kv.get("bone").map(|s| (*s).to_string());
-                let bind_bones = kv
-                    .get("bind")
-                    .map(|s| {
-                        s.split(',')
-                            .map(str::trim)
-                            .filter(|x| !x.is_empty())
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let bind_bones = kv.get("bind").map(|s| parse_csv_strings(s)).unwrap_or_default();
                 spec.hitboxes.push(DslHitbox {
                     slot,
                     name,
@@ -785,13 +793,7 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                 let raw_bones = kv
                     .get("bones")
                     .ok_or_else(|| line_err(line_no, "auto_weight missing bones=..."))?;
-                let bones: Vec<String> = raw_bones
-                    .trim_matches(|c| c == '[' || c == ']')
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
+                let bones = parse_csv_strings(raw_bones);
                 if bones.is_empty() {
                     return Err(line_err(line_no, "auto_weight requires >= 1 bone"));
                 }
@@ -814,8 +816,9 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
             }
             "point" => {
                 if tokens.len() < 3 {
-                    return Err(format!(
-                        "line {line_no}: expected `point <slot> at=(x,y) [rot=deg] [bone=<bone>]`"
+                    return Err(line_err(
+                        line_no,
+                        "expected `point <slot> at=(x,y) [rot=deg] [bone=<bone>]`",
                     ));
                 }
                 let slot = tokens[1].to_string();
@@ -866,16 +869,13 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     .last_mut()
                     .ok_or_else(|| line_err(line_no, "'attach' outside 'anim' block"))?;
                 if tokens.len() < 4 {
-                    return Err(format!(
-                        "line {line_no}: expected `attach <slot> t=<time> \"<name>\"|null`"
+                    return Err(line_err(
+                        line_no,
+                        "expected `attach <slot> t=<time> \"<name>\"|null`",
                     ));
                 }
                 let slot = tokens[1].to_string();
-                let time_tok = tokens[2]
-                    .strip_prefix("t=")
-                    .or_else(|| tokens[2].strip_prefix("time="))
-                    .unwrap_or(tokens[2]);
-                let time = parse_f32(time_tok, line_no)?;
+                let time = parse_time_tok(tokens[2], line_no)?;
                 let raw_att = tokens[3].trim();
                 let attachment = if raw_att.eq_ignore_ascii_case("null")
                     || raw_att.eq_ignore_ascii_case("none")
@@ -901,15 +901,12 @@ pub fn parse_dsl(src: &str) -> Result<DslRigSpec, String> {
                     .last_mut()
                     .ok_or_else(|| line_err(line_no, "'draw_order' outside 'anim' block"))?;
                 if tokens.len() < 3 {
-                    return Err(format!(
-                        "line {line_no}: expected `draw_order t=<time> [slot_a, slot_b, ...]`"
+                    return Err(line_err(
+                        line_no,
+                        "expected `draw_order t=<time> [slot_a, slot_b, ...]`",
                     ));
                 }
-                let time_tok = tokens[1]
-                    .strip_prefix("t=")
-                    .or_else(|| tokens[1].strip_prefix("time="))
-                    .unwrap_or(tokens[1]);
-                let time = parse_f32(time_tok, line_no)?;
+                let time = parse_time_tok(tokens[1], line_no)?;
                 let rest = tokens[2..].join(" ");
                 let rest_trim = rest.trim();
                 let slots = if rest_trim.eq_ignore_ascii_case("reset") || rest_trim == "[]" {
@@ -1349,6 +1346,7 @@ impl<'a> KvMap<'a> {
     }
 }
 
+#[inline(never)]
 fn parse_kv<'a>(tokens: &[&'a str]) -> KvMap<'a> {
     let mut m = Vec::with_capacity(tokens.len());
     for &t in tokens {
@@ -1359,11 +1357,13 @@ fn parse_kv<'a>(tokens: &[&'a str]) -> KvMap<'a> {
     KvMap(m)
 }
 
+#[inline(never)]
 fn parse_f32(s: &str, line_no: usize) -> Result<f32, String> {
     s.parse::<f32>()
         .map_err(|_| line_err_arg(line_no, "invalid float", s))
 }
 
+#[inline(never)]
 fn parse_pair(s: &str, line_no: usize) -> Result<(f32, f32), String> {
     let (a, b) = s
         .split_once(',')
@@ -1371,6 +1371,7 @@ fn parse_pair(s: &str, line_no: usize) -> Result<(f32, f32), String> {
     Ok((parse_f32(a, line_no)?, parse_f32(b, line_no)?))
 }
 
+#[inline(never)]
 fn parse_curve(s: &str, line_no: usize) -> Result<Curve, String> {
     match s {
         "linear" => Ok(Curve::Linear),
@@ -1393,6 +1394,53 @@ fn parse_curve(s: &str, line_no: usize) -> Result<Curve, String> {
             }
         }
     }
+}
+
+#[inline(never)]
+fn find_bone_req(skel: &SkeletonData, kind: &str, owner: &str, bname: &str) -> Result<usize, String> {
+    skel.find_bone(bname)
+        .ok_or_else(|| format!("{kind} '{owner}' unknown bone '{bname}'"))
+}
+
+#[inline(never)]
+fn resolve_bones_req(
+    skel: &SkeletonData,
+    kind: &str,
+    owner: &str,
+    names: &[String],
+) -> Result<Vec<usize>, String> {
+    let mut out = Vec::with_capacity(names.len());
+    for bn in names {
+        out.push(find_bone_req(skel, kind, owner, bn)?);
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn ensure_slot_for_att(
+    skel: &mut SkeletonData,
+    slot_name: &str,
+    bone_opt: Option<&str>,
+    att_name: &str,
+    kind: &str,
+) -> Result<(), String> {
+    let bone_idx = if let Some(bname) = bone_opt {
+        find_bone_req(skel, kind, slot_name, bname)?
+    } else if let Some(si) = skel.find_slot(slot_name) {
+        skel.slots[si].bone_index
+    } else {
+        0
+    };
+    if let Some(si) = skel.find_slot(slot_name) {
+        if skel.slots[si].attachment.is_none() {
+            skel.slots[si].attachment = Some(att_name.to_string());
+        }
+    } else {
+        let mut slot = SlotData::new(slot_name, bone_idx);
+        slot.attachment = Some(att_name.to_string());
+        skel.add_slot(slot);
+    }
+    Ok(())
 }
 
 /// Compile a parsed `DslRigSpec` together with layered artwork into a fully packed, CDT-meshed,
@@ -1540,9 +1588,7 @@ pub fn compile_dsl(
 
     // 3c. Build PathAttachments declared via `path` directive
     for pdef in &spec.paths {
-        let bidx = skel
-            .find_bone(&pdef.bone)
-            .ok_or_else(|| format!("path '{}' unknown bone '{}'", pdef.name, pdef.bone))?;
+        let bidx = find_bone_req(&skel, "path", &pdef.name, &pdef.bone)?;
         skel.add_slot(SlotData::new(&pdef.name, bidx));
         let k = pdef.knots.len();
         let mut verts = Vec::with_capacity(k * 3);
@@ -1574,16 +1620,8 @@ pub fn compile_dsl(
     // 4. Build constraints
     let mut constraints = ConstraintRig::default();
     for (idx, ik) in spec.iks.iter().enumerate() {
-        let mut b_idxs = Vec::new();
-        for bn in &ik.bones {
-            b_idxs.push(
-                skel.find_bone(bn)
-                    .ok_or_else(|| format!("ik '{}' unknown bone '{}'", ik.name, bn))?,
-            );
-        }
-        let target = skel
-            .find_bone(&ik.target)
-            .ok_or_else(|| format!("ik '{}' unknown target '{}'", ik.name, ik.target))?;
+        let b_idxs = resolve_bones_req(&skel, "ik", &ik.name, &ik.bones)?;
+        let target = find_bone_req(&skel, "ik", &ik.name, &ik.target)?;
         constraints.ik.push(IkConstraintData {
             name: ik.name.clone(),
             order: idx as i32,
@@ -1597,16 +1635,8 @@ pub fn compile_dsl(
         });
     }
     for (idx, fk) in spec.fabriks.iter().enumerate() {
-        let mut b_idxs = Vec::new();
-        for bn in &fk.bones {
-            b_idxs.push(
-                skel.find_bone(bn)
-                    .ok_or_else(|| format!("fabrik '{}' unknown bone '{}'", fk.name, bn))?,
-            );
-        }
-        let target = skel
-            .find_bone(&fk.target)
-            .ok_or_else(|| format!("fabrik '{}' unknown target '{}'", fk.name, fk.target))?;
+        let b_idxs = resolve_bones_req(&skel, "fabrik", &fk.name, &fk.bones)?;
+        let target = find_bone_req(&skel, "fabrik", &fk.name, &fk.target)?;
         let mut f = FabrikConstraintData::new(&fk.name, b_idxs, target);
         f.order = 50 + idx as i32;
         f.mix = fk.mix;
@@ -1614,16 +1644,8 @@ pub fn compile_dsl(
         constraints.fabrik.push(f);
     }
     for (idx, tc) in spec.transforms.iter().enumerate() {
-        let mut b_idxs = Vec::new();
-        for bn in &tc.bones {
-            b_idxs.push(
-                skel.find_bone(bn)
-                    .ok_or_else(|| format!("transform '{}' unknown bone '{}'", tc.name, bn))?,
-            );
-        }
-        let target = skel
-            .find_bone(&tc.target)
-            .ok_or_else(|| format!("transform '{}' unknown target '{}'", tc.name, tc.target))?;
+        let b_idxs = resolve_bones_req(&skel, "transform", &tc.name, &tc.bones)?;
+        let target = find_bone_req(&skel, "transform", &tc.name, &tc.target)?;
         let mut t = TransformConstraintData::new(&tc.name, b_idxs, target);
         t.order = 80 + idx as i32;
         t.rotate_mix = tc.rotate_mix;
@@ -1632,13 +1654,7 @@ pub fn compile_dsl(
         constraints.transform.push(t);
     }
     for (idx, pc) in spec.path_constraints.iter().enumerate() {
-        let mut b_idxs = Vec::new();
-        for bn in &pc.bones {
-            b_idxs.push(
-                skel.find_bone(bn)
-                    .ok_or_else(|| format!("path_constraint '{}' unknown bone '{}'", pc.name, bn))?,
-            );
-        }
+        let b_idxs = resolve_bones_req(&skel, "path_constraint", &pc.name, &pc.bones)?;
         let mut c = crate::constraints::PathConstraintData::new(&pc.name, b_idxs, &pc.target);
         c.order = 90 + idx as i32;
         c.position = pc.position;
@@ -1648,9 +1664,7 @@ pub fn compile_dsl(
 
     // 4b. Attach declarative Clipping stencil masks (DSL v3)
     for dc in &spec.clippings {
-        let bone_idx = skel
-            .find_bone(&dc.bone)
-            .ok_or_else(|| format!("clipping '{}' unknown bone '{}'", dc.name, dc.bone))?;
+        let bone_idx = find_bone_req(&skel, "clipping", &dc.name, &dc.bone)?;
         let slot = SlotData::new(&dc.name, bone_idx);
         if let Some(before) = &dc.before_slot
             && let Some(pos) = skel.find_slot(before)
@@ -1673,23 +1687,7 @@ pub fn compile_dsl(
 
     // 4d. Compile Spine 4.2 animated polygon hitboxes (`hitbox <slot> pts=[...]`)
     for hb in &spec.hitboxes {
-        let bone_idx = if let Some(bname) = &hb.bone {
-            skel.find_bone(bname)
-                .ok_or_else(|| format!("hitbox '{}' references unknown bone '{bname}'", hb.slot))?
-        } else if let Some(si) = skel.find_slot(&hb.slot) {
-            skel.slots[si].bone_index
-        } else {
-            0
-        };
-        if let Some(si) = skel.find_slot(&hb.slot) {
-            if skel.slots[si].attachment.is_none() {
-                skel.slots[si].attachment = Some(hb.name.clone());
-            }
-        } else {
-            let mut slot = SlotData::new(&hb.slot, bone_idx);
-            slot.attachment = Some(hb.name.clone());
-            skel.add_slot(slot);
-        }
+        ensure_slot_for_att(&mut skel, &hb.slot, hb.bone.as_deref(), &hb.name, "hitbox")?;
 
         let mut bind_indices = Vec::new();
         for bn in &hb.bind_bones {
@@ -1735,23 +1733,7 @@ pub fn compile_dsl(
 
     // 4e. Compile Spine 4.2 VFX / weapon socket points (`point <slot> at=(x,y) [rot=deg] [bone=<bone>]`)
     for dp in &spec.points {
-        let bone_idx = if let Some(bname) = &dp.bone {
-            skel.find_bone(bname)
-                .ok_or_else(|| format!("point '{}' references unknown bone '{bname}'", dp.slot))?
-        } else if let Some(si) = skel.find_slot(&dp.slot) {
-            skel.slots[si].bone_index
-        } else {
-            0
-        };
-        if let Some(si) = skel.find_slot(&dp.slot) {
-            if skel.slots[si].attachment.is_none() {
-                skel.slots[si].attachment = Some(dp.name.clone());
-            }
-        } else {
-            let mut slot = SlotData::new(&dp.slot, bone_idx);
-            slot.attachment = Some(dp.name.clone());
-            skel.add_slot(slot);
-        }
+        ensure_slot_for_att(&mut skel, &dp.slot, dp.bone.as_deref(), &dp.name, "point")?;
         skel.default_skin.insert(
             &dp.slot,
             Attachment::Point(PointAttachment::new(&dp.name, dp.x, dp.y, dp.rotation)),
@@ -1761,13 +1743,7 @@ pub fn compile_dsl(
     // 5. Secondary physics chains
     let mut physics_chains = Vec::new();
     for (idx, pc) in spec.physics.iter().enumerate() {
-        let mut b_idxs = Vec::new();
-        for bn in &pc.bones {
-            b_idxs.push(
-                skel.find_bone(bn)
-                    .ok_or_else(|| format!("physics '{}' unknown bone '{}'", pc.name, bn))?,
-            );
-        }
+        let b_idxs = resolve_bones_req(&skel, "physics", &pc.name, &pc.bones)?;
         physics_chains.push(PhysicsChainData {
             name: pc.name.clone(),
             order: 100 + idx as i32,
@@ -2150,6 +2126,7 @@ pub fn load_layers_from_source(source: &Path) -> Result<Vec<LayerImage>, String>
 }
 
 /// Format a float cleanly without noisy trailing zeros for readable `.tendo` DSL export.
+#[inline(never)]
 fn dsl_num(v: f32) -> String {
     let clean = if v.abs() < 1e-5 { 0.0 } else { v };
     let s = format!("{clean:.4}");
@@ -2161,6 +2138,7 @@ fn dsl_num(v: f32) -> String {
     }
 }
 
+#[inline(never)]
 fn dsl_ident(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
@@ -2191,6 +2169,7 @@ fn dsl_curve_token(c: Curve) -> Option<String> {
     }
 }
 
+#[inline(never)]
 fn write_scalar_key_line(out: &mut String, target: &str, frames: &[ScalarKeyframe]) {
     use std::fmt::Write as _;
     if frames.is_empty() {
@@ -2213,6 +2192,7 @@ fn write_scalar_key_line(out: &mut String, target: &str, frames: &[ScalarKeyfram
     out.push('\n');
 }
 
+#[inline(never)]
 fn write_vec2_key_line(out: &mut String, target: &str, frames: &[Vec2Keyframe]) {
     use std::fmt::Write as _;
     if frames.is_empty() {

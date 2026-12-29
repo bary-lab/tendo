@@ -88,30 +88,36 @@ impl SkelWriter {
         idx
     }
 
+    #[inline(never)]
     fn write_u8(&mut self, v: u8) {
         self.buf.push(v);
     }
 
     fn write_bool(&mut self, v: bool) {
-        self.buf.push(u8::from(v));
+        self.write_u8(u8::from(v));
     }
 
+    #[inline(never)]
     fn write_u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    #[inline(never)]
     fn write_i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    #[inline(never)]
     fn write_u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    #[inline(never)]
     fn write_f32(&mut self, v: f32) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    #[inline(never)]
     fn write_varint(&mut self, value: i32, optimize_positive: bool) {
         let mut v: u32 = if optimize_positive {
             value as u32
@@ -131,6 +137,7 @@ impl SkelWriter {
         }
     }
 
+    #[inline(never)]
     fn write_string(&mut self, s: Option<&str>) {
         match s {
             None => self.write_varint(0, true),
@@ -143,6 +150,7 @@ impl SkelWriter {
         }
     }
 
+    #[inline(never)]
     fn write_string_ref(&mut self, s: Option<&str>) {
         match s {
             None => self.write_varint(0, true),
@@ -169,6 +177,7 @@ impl<'a> SkelReader<'a> {
         }
     }
 
+    #[inline(never)]
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self
             .pos
@@ -186,6 +195,7 @@ impl<'a> SkelReader<'a> {
         Ok(s)
     }
 
+    #[inline(never)]
     fn read_count(&mut self, max: usize, label: &str) -> Result<usize, String> {
         let v = self.read_varint(true)?;
         if v < 0 {
@@ -198,34 +208,41 @@ impl<'a> SkelReader<'a> {
         Ok(n)
     }
 
+    #[inline(never)]
     fn read_u8(&mut self) -> Result<u8, String> {
         Ok(self.read_bytes(1)?[0])
     }
 
+    #[inline(never)]
     fn read_bool(&mut self) -> Result<bool, String> {
         Ok(self.read_u8()? != 0)
     }
 
+    #[inline(never)]
     fn read_u16(&mut self) -> Result<u16, String> {
         let b = self.read_bytes(2)?;
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
+    #[inline(never)]
     fn read_i32(&mut self) -> Result<i32, String> {
         let b = self.read_bytes(4)?;
         Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline(never)]
     fn read_u32(&mut self) -> Result<u32, String> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline(never)]
     fn read_f32(&mut self) -> Result<f32, String> {
         let b = self.read_bytes(4)?;
         Ok(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline(never)]
     fn read_varint(&mut self, optimize_positive: bool) -> Result<i32, String> {
         let mut result: u32 = 0;
         let mut shift = 0u32;
@@ -244,6 +261,7 @@ impl<'a> SkelReader<'a> {
         Err("malformed varint (> 5 bytes) in .skel".into())
     }
 
+    #[inline(never)]
     fn read_string(&mut self) -> Result<Option<String>, String> {
         let len = self.read_varint(true)?;
         if len <= 0 {
@@ -258,6 +276,7 @@ impl<'a> SkelReader<'a> {
         Ok(Some(s.to_string()))
     }
 
+    #[inline(never)]
     fn read_string_ref(&mut self) -> Result<Option<String>, String> {
         let idx = self.read_varint(true)?;
         if idx <= 0 {
@@ -701,24 +720,7 @@ fn write_attachment(w: &mut SkelWriter, key_name: &str, att: &Attachment) {
                 w.write_u16(c as u16);
                 w.write_u16(b as u16);
             }
-            let weighted = m.is_weighted();
-            w.write_bool(weighted);
-            if weighted {
-                for infs in &m.weights {
-                    w.write_varint(infs.len() as i32, true);
-                    for bw in infs {
-                        w.write_varint(bw.bone_index as i32, true);
-                        w.write_f32(bw.bind_local.x);
-                        w.write_f32(bw.bind_local.y);
-                        w.write_f32(bw.weight);
-                    }
-                }
-            } else {
-                for &v in &m.vertices {
-                    w.write_f32(v.x);
-                    w.write_f32(v.y);
-                }
-            }
+            write_weighted_or_plain_verts(w, &m.vertices, &m.weights);
             w.write_varint(m.hull_len as i32, true);
             // Nonessential width & height
             w.write_f32(m.width);
@@ -742,52 +744,104 @@ fn write_attachment(w: &mut SkelWriter, key_name: &str, att: &Attachment) {
             w.write_u8(ATT_CLIPPING);
             w.write_string_ref(Some(&c.end_slot));
             w.write_varint(c.vertices.len() as i32, true);
-            let weighted = c.weights.len() == c.vertices.len() && !c.weights.is_empty();
-            w.write_bool(weighted);
-            if weighted {
-                for infs in &c.weights {
-                    w.write_varint(infs.len() as i32, true);
-                    for bw in infs {
-                        w.write_varint(bw.bone_index as i32, true);
-                        w.write_f32(bw.bind_local.x);
-                        w.write_f32(bw.bind_local.y);
-                        w.write_f32(bw.weight);
-                    }
-                }
-            } else {
-                for &v in &c.vertices {
-                    w.write_f32(v.x);
-                    w.write_f32(v.y);
-                }
-            }
+            write_weighted_or_plain_verts(w, &c.vertices, &c.weights);
         }
         Attachment::BoundingBox(bb) => {
             w.write_u8(ATT_BOUNDING_BOX);
             w.write_varint(bb.vertices.len() as i32, true);
-            let weighted = bb.is_weighted();
-            w.write_bool(weighted);
-            if weighted {
-                for infs in &bb.weights {
-                    w.write_varint(infs.len() as i32, true);
-                    for bw in infs {
-                        w.write_varint(bw.bone_index as i32, true);
-                        w.write_f32(bw.bind_local.x);
-                        w.write_f32(bw.bind_local.y);
-                        w.write_f32(bw.weight);
-                    }
-                }
-            } else {
-                for &v in &bb.vertices {
-                    w.write_f32(v.x);
-                    w.write_f32(v.y);
-                }
-            }
+            write_weighted_or_plain_verts(w, &bb.vertices, &bb.weights);
         }
         Attachment::Point(pt) => {
             w.write_u8(ATT_POINT);
             w.write_f32(pt.rotation);
             w.write_f32(pt.x);
             w.write_f32(pt.y);
+        }
+    }
+}
+
+#[inline(never)]
+fn write_weighted_or_plain_verts(
+    w: &mut SkelWriter,
+    vertices: &[Vec2],
+    weights: &[Vec<BoneWeight>],
+) {
+    let weighted = weights.len() == vertices.len() && !weights.is_empty();
+    w.write_bool(weighted);
+    if weighted {
+        for infs in weights {
+            w.write_varint(infs.len() as i32, true);
+            for bw in infs {
+                w.write_varint(bw.bone_index as i32, true);
+                w.write_f32(bw.bind_local.x);
+                w.write_f32(bw.bind_local.y);
+                w.write_f32(bw.weight);
+            }
+        }
+    } else {
+        for &v in vertices {
+            w.write_f32(v.x);
+            w.write_f32(v.y);
+        }
+    }
+}
+
+#[inline(never)]
+fn read_weighted_or_plain_verts(
+    r: &mut SkelReader<'_>,
+    skel: &SkeletonData,
+    v_count: usize,
+) -> Result<(Vec<Vec2>, Vec<Vec<BoneWeight>>), String> {
+    let weighted = r.read_bool()?;
+    let mut vertices = Vec::with_capacity(v_count.min(4096));
+    let mut weights = Vec::new();
+    if weighted {
+        weights.reserve(v_count.min(4096));
+        for _ in 0..v_count {
+            let b_cnt = r.read_count(256, "vertex bone weights")?;
+            let mut infs = Vec::with_capacity(b_cnt);
+            let mut bind_world_v = Vec2::ZERO;
+            for _ in 0..b_cnt {
+                let bi = r.read_varint(true)? as usize;
+                let lp = Vec2::new(r.read_f32()?, r.read_f32()?);
+                let wt = r.read_f32()?;
+                if bi < skel.bind_world.len() {
+                    bind_world_v += skel.bind_world[bi].transform_point(lp) * wt;
+                }
+                infs.push(BoneWeight {
+                    bone_index: bi,
+                    bind_local: lp,
+                    weight: wt,
+                });
+            }
+            vertices.push(bind_world_v);
+            weights.push(infs);
+        }
+    } else {
+        for _ in 0..v_count {
+            vertices.push(Vec2::new(r.read_f32()?, r.read_f32()?));
+        }
+    }
+    Ok((vertices, weights))
+}
+
+#[inline(never)]
+fn write_vec2_frames_2d(w: &mut SkelWriter, tag: u8, frames: &[Vec2Keyframe]) {
+    w.write_u8(tag);
+    w.write_varint(frames.len() as i32, true);
+    for (i, k) in frames.iter().enumerate() {
+        w.write_f32(k.time);
+        w.write_f32(k.x);
+        w.write_f32(k.y);
+        if let Some(nxt) = frames.get(i + 1) {
+            write_curve_2d(
+                w,
+                k.curve,
+                k.time,
+                nxt.time,
+                Vec2::new(k.x, k.y),
+                Vec2::new(nxt.x, nxt.y),
+            );
         }
     }
 }
@@ -1036,61 +1090,13 @@ fn write_animation(
             write_scalar_frames_1d(w, &tl.frames);
         }
         if let Some(tl) = tr {
-            w.write_u8(BONE_TRANSLATE);
-            w.write_varint(tl.frames.len() as i32, true);
-            for (i, k) in tl.frames.iter().enumerate() {
-                w.write_f32(k.time);
-                w.write_f32(k.x);
-                w.write_f32(k.y);
-                if let Some(nxt) = tl.frames.get(i + 1) {
-                    write_curve_2d(
-                        w,
-                        k.curve,
-                        k.time,
-                        nxt.time,
-                        Vec2::new(k.x, k.y),
-                        Vec2::new(nxt.x, nxt.y),
-                    );
-                }
-            }
+            write_vec2_frames_2d(w, BONE_TRANSLATE, &tl.frames);
         }
         if let Some(tl) = sc {
-            w.write_u8(BONE_SCALE);
-            w.write_varint(tl.frames.len() as i32, true);
-            for (i, k) in tl.frames.iter().enumerate() {
-                w.write_f32(k.time);
-                w.write_f32(k.x);
-                w.write_f32(k.y);
-                if let Some(nxt) = tl.frames.get(i + 1) {
-                    write_curve_2d(
-                        w,
-                        k.curve,
-                        k.time,
-                        nxt.time,
-                        Vec2::new(k.x, k.y),
-                        Vec2::new(nxt.x, nxt.y),
-                    );
-                }
-            }
+            write_vec2_frames_2d(w, BONE_SCALE, &tl.frames);
         }
         if let Some(tl) = sh {
-            w.write_u8(BONE_SHEAR);
-            w.write_varint(tl.frames.len() as i32, true);
-            for (i, k) in tl.frames.iter().enumerate() {
-                w.write_f32(k.time);
-                w.write_f32(k.x);
-                w.write_f32(k.y);
-                if let Some(nxt) = tl.frames.get(i + 1) {
-                    write_curve_2d(
-                        w,
-                        k.curve,
-                        k.time,
-                        nxt.time,
-                        Vec2::new(k.x, k.y),
-                        Vec2::new(nxt.x, nxt.y),
-                    );
-                }
-            }
+            write_vec2_frames_2d(w, BONE_SHEAR, &tl.frames);
         }
     }
 
@@ -1680,38 +1686,7 @@ fn read_attachment(
                 // CW back to internal CCW
                 triangles.push([a, b, c]);
             }
-            let weighted = r.read_bool()?;
-            let mut vertices = Vec::with_capacity(v_count.min(4096));
-            let mut weights = Vec::new();
-            if weighted {
-                weights.reserve(v_count.min(4096));
-                for _ in 0..v_count {
-                    let b_cnt = r.read_count(64, "vertex bone weights")?;
-                    let mut infs = Vec::with_capacity(b_cnt);
-                    let mut bind_world_v = Vec2::ZERO;
-                    for _ in 0..b_cnt {
-                        let bi = r.read_varint(true)? as usize;
-                        let lx = r.read_f32()?;
-                        let ly = r.read_f32()?;
-                        let wt = r.read_f32()?;
-                        let lp = Vec2::new(lx, ly);
-                        if bi < skel.bind_world.len() {
-                            bind_world_v += skel.bind_world[bi].transform_point(lp) * wt;
-                        }
-                        infs.push(BoneWeight {
-                            bone_index: bi,
-                            bind_local: lp,
-                            weight: wt,
-                        });
-                    }
-                    vertices.push(bind_world_v);
-                    weights.push(infs);
-                }
-            } else {
-                for _ in 0..v_count {
-                    vertices.push(Vec2::new(r.read_f32()?, r.read_f32()?));
-                }
-            }
+            let (vertices, weights) = read_weighted_or_plain_verts(r, skel, v_count)?;
             let hull_len = r.read_varint(true)? as usize;
             let (width, height) = if nonessential {
                 (r.read_f32()?, r.read_f32()?)
@@ -1756,36 +1731,7 @@ fn read_attachment(
         }
         ATT_BOUNDING_BOX => {
             let v_count = r.read_count(65_536, "boundingbox vertices")?;
-            let weighted = r.read_bool()?;
-            let mut vertices = Vec::with_capacity(v_count);
-            let mut weights = Vec::new();
-            if weighted {
-                weights.reserve(v_count);
-                for _ in 0..v_count {
-                    let b_cnt = r.read_count(256, "boundingbox vertex bones")?;
-                    let mut infs = Vec::with_capacity(b_cnt);
-                    let mut bw_v = Vec2::ZERO;
-                    for _ in 0..b_cnt {
-                        let bi = r.read_count(4096, "boundingbox bone")?;
-                        let lp = Vec2::new(r.read_f32()?, r.read_f32()?);
-                        let wt = r.read_f32()?;
-                        if bi < skel.bind_world.len() {
-                            bw_v += skel.bind_world[bi].transform_point(lp) * wt;
-                        }
-                        infs.push(BoneWeight {
-                            bone_index: bi,
-                            bind_local: lp,
-                            weight: wt,
-                        });
-                    }
-                    vertices.push(bw_v);
-                    weights.push(infs);
-                }
-            } else {
-                for _ in 0..v_count {
-                    vertices.push(Vec2::new(r.read_f32()?, r.read_f32()?));
-                }
-            }
+            let (vertices, weights) = read_weighted_or_plain_verts(r, skel, v_count)?;
             Ok(Attachment::BoundingBox(BoundingBoxAttachment {
                 name: key_name.to_string(),
                 vertices,
@@ -1805,37 +1751,8 @@ fn read_attachment(
         }
         ATT_CLIPPING => {
             let end_slot = r.read_string_ref()?.unwrap_or_default();
-            let v_count = r.read_varint(true)? as usize;
-            let weighted = r.read_bool()?;
-            let mut vertices = Vec::with_capacity(v_count);
-            let mut weights = Vec::new();
-            if weighted {
-                weights.reserve(v_count);
-                for _ in 0..v_count {
-                    let b_cnt = r.read_varint(true)? as usize;
-                    let mut infs = Vec::with_capacity(b_cnt);
-                    let mut bw_v = Vec2::ZERO;
-                    for _ in 0..b_cnt {
-                        let bi = r.read_varint(true)? as usize;
-                        let lp = Vec2::new(r.read_f32()?, r.read_f32()?);
-                        let wt = r.read_f32()?;
-                        if bi < skel.bind_world.len() {
-                            bw_v += skel.bind_world[bi].transform_point(lp) * wt;
-                        }
-                        infs.push(BoneWeight {
-                            bone_index: bi,
-                            bind_local: lp,
-                            weight: wt,
-                        });
-                    }
-                    vertices.push(bw_v);
-                    weights.push(infs);
-                }
-            } else {
-                for _ in 0..v_count {
-                    vertices.push(Vec2::new(r.read_f32()?, r.read_f32()?));
-                }
-            }
+            let v_count = r.read_count(65_536, "clipping vertices")?;
+            let (vertices, weights) = read_weighted_or_plain_verts(r, skel, v_count)?;
             Ok(Attachment::Clipping(ClippingAttachment {
                 name: key_name.to_string(),
                 end_slot,

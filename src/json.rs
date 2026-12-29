@@ -14,10 +14,69 @@ pub enum JsonValue {
     Object(Vec<(String, JsonValue)>),
 }
 
+/// Compact JSON object builder with `#[inline(never)]` field setters to minimize binary size.
+#[derive(Default)]
+pub struct JsonObj(pub Vec<(String, JsonValue)>);
+
+impl JsonObj {
+    #[inline(never)]
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[inline(never)]
+    pub fn kv(&mut self, k: &str, v: JsonValue) -> &mut Self {
+        self.0.push((k.to_string(), v));
+        self
+    }
+
+    #[inline(never)]
+    pub fn str(&mut self, k: &str, v: &str) -> &mut Self {
+        self.kv(k, JsonValue::String(v.to_string()))
+    }
+
+    #[inline(never)]
+    pub fn int(&mut self, k: &str, v: i64) -> &mut Self {
+        self.kv(k, JsonValue::Number(v as f64))
+    }
+
+    #[inline(never)]
+    pub fn usize(&mut self, k: &str, v: usize) -> &mut Self {
+        self.kv(k, JsonValue::Number(v as f64))
+    }
+
+    #[inline(never)]
+    pub fn num(&mut self, k: &str, v: f32) -> &mut Self {
+        let jv = JsonValue::num(v);
+        self.kv(k, jv)
+    }
+
+    #[inline(never)]
+    pub fn bool(&mut self, k: &str, v: bool) -> &mut Self {
+        self.kv(k, JsonValue::Bool(v))
+    }
+
+    #[inline(never)]
+    pub fn str_arr(&mut self, k: &str, items: &[String]) -> &mut Self {
+        let jv = JsonValue::str_arr(items);
+        self.kv(k, jv)
+    }
+
+    #[inline(never)]
+    pub fn finish(self) -> JsonValue {
+        JsonValue::Object(self.0)
+    }
+}
+
 impl JsonValue {
     #[inline(never)]
     pub fn obj(entries: Vec<(impl Into<String>, JsonValue)>) -> Self {
         Self::Object(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+
+    #[inline(never)]
+    pub fn str_arr(items: &[String]) -> Self {
+        Self::Array(items.iter().map(|s| Self::String(s.clone())).collect())
     }
 
     #[inline(never)]

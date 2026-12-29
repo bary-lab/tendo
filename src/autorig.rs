@@ -215,6 +215,7 @@ struct PlannedBone {
     world_xform: Affine2D,
 }
 
+#[inline(never)]
 fn add_world_bone(
     bones: &mut Vec<PlannedBone>,
     name: String,

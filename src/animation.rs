@@ -1010,6 +1010,7 @@ impl AnimationClip {
     }
 }
 
+#[inline(never)]
 pub fn sample_scalar(frames: &[ScalarKeyframe], t: f32) -> Option<f32> {
     if frames.is_empty() {
         return None;
@@ -1030,6 +1031,7 @@ pub fn sample_scalar(frames: &[ScalarKeyframe], t: f32) -> Option<f32> {
     Some(lerp_f32(k0.value, k1.value, f))
 }
 
+#[inline(never)]
 pub fn sample_path_mix(frames: &[PathMixKeyframe], t: f32) -> Option<(f32, f32, f32)> {
     if frames.is_empty() {
         return None;
@@ -1056,6 +1058,7 @@ pub fn sample_path_mix(frames: &[PathMixKeyframe], t: f32) -> Option<(f32, f32, 
     ))
 }
 
+#[inline(never)]
 pub fn sample_vec2(frames: &[Vec2Keyframe], t: f32) -> Option<(f32, f32)> {
     if frames.is_empty() {
         return None;
@@ -1076,6 +1079,7 @@ pub fn sample_vec2(frames: &[Vec2Keyframe], t: f32) -> Option<(f32, f32)> {
     Some((lerp_f32(k0.x, k1.x, f), lerp_f32(k0.y, k1.y, f)))
 }
 
+#[inline(never)]
 fn sample_color(frames: &[ColorKeyframe], t: f32) -> Option<Color> {
     if frames.is_empty() {
         return None;
@@ -1096,6 +1100,7 @@ fn sample_color(frames: &[ColorKeyframe], t: f32) -> Option<Color> {
     Some(k0.color.lerp(k1.color, f))
 }
 
+#[inline(never)]
 fn sample_two_color(frames: &[TwoColorKeyframe], t: f32) -> Option<(Color, Color)> {
     if frames.is_empty() {
         return None;
@@ -1116,6 +1121,7 @@ fn sample_two_color(frames: &[TwoColorKeyframe], t: f32) -> Option<(Color, Color
     Some((k0.light.lerp(k1.light, f), k0.dark.lerp(k1.dark, f)))
 }
 
+#[inline(never)]
 fn sample_deform(frames: &[DeformKeyframe], t: f32) -> Option<Vec<Vec2>> {
     if frames.is_empty() {
         return None;
@@ -1851,6 +1857,7 @@ pub struct RigAsset {
 }
 
 impl RigAsset {
+    #[inline(never)]
     pub fn find_animation(&self, name: &str) -> Option<usize> {
         self.animations.iter().position(|a| a.name == name)
     }
@@ -2336,14 +2343,7 @@ pub struct OptimizeReport {
 
 impl OptimizeReport {
     pub fn to_json(&self) -> crate::json::JsonValue {
-        use crate::json::JsonValue;
-        JsonValue::obj(vec![
-            ("keyframesBefore", JsonValue::int(self.keyframes_before as i64)),
-            ("keyframesAfter", JsonValue::int(self.keyframes_after as i64)),
-            ("removed", JsonValue::int(self.removed as i64)),
-            ("reductionRatio", JsonValue::num(self.reduction_ratio)),
-            ("tolerance", JsonValue::num(self.tolerance)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.int("keyframesBefore", self.keyframes_before as i64); __o.int("keyframesAfter", self.keyframes_after as i64); __o.int("removed", self.removed as i64); __o.num("reductionRatio", self.reduction_ratio); __o.num("tolerance", self.tolerance); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -2957,23 +2957,10 @@ pub fn event_cue_sheet_to_json(cues: &[EventCue], fps: f32) -> crate::json::Json
     let arr: Vec<JsonValue> = cues
         .iter()
         .map(|c| {
-            JsonValue::obj(vec![
-                ("clip", JsonValue::String(c.clip.clone())),
-                ("time_sec", JsonValue::num(c.time_sec)),
-                ("frame", JsonValue::int(c.frame as i64)),
-                ("event", JsonValue::String(c.event.clone())),
-                ("int", JsonValue::int(c.int_value as i64)),
-                ("float", JsonValue::num(c.float_value)),
-                ("string", JsonValue::String(c.string_value.clone())),
-                ("audio", JsonValue::String(c.audio.clone())),
-            ])
+            { let mut __o = crate::json::JsonObj::new(); __o.str("clip", &c.clip); __o.num("time_sec", c.time_sec); __o.int("frame", c.frame as i64); __o.str("event", &c.event); __o.int("int", c.int_value as i64); __o.num("float", c.float_value); __o.str("string", &c.string_value); __o.str("audio", &c.audio); __o.finish() }
         })
         .collect();
-    JsonValue::obj(vec![
-        ("fps", JsonValue::num(fps)),
-        ("count", JsonValue::int(cues.len() as i64)),
-        ("events", JsonValue::Array(arr)),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.num("fps", fps); __o.int("count", cues.len() as i64); __o.kv("events", JsonValue::Array(arr)); __o.finish() }
 }
 
 fn csv_escape(s: &str) -> String {
@@ -3025,13 +3012,7 @@ impl RetargetReport {
             .iter()
             .map(|s| JsonValue::String(s.clone()))
             .collect();
-        JsonValue::obj(vec![
-            ("clip", JsonValue::String(self.clip_name.clone())),
-            ("matchedBones", JsonValue::Array(matched)),
-            ("skippedBones", JsonValue::Array(skipped)),
-            ("transferredTimelines", JsonValue::int(self.transferred_timelines as i64)),
-            ("scaleRatio", JsonValue::num(self.scale_ratio)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.str("clip", &self.clip_name); __o.kv("matchedBones", JsonValue::Array(matched)); __o.kv("skippedBones", JsonValue::Array(skipped)); __o.int("transferredTimelines", self.transferred_timelines as i64); __o.num("scaleRatio", self.scale_ratio); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -3323,24 +3304,12 @@ pub fn world_hitbox_to_json(hb: &crate::skeleton::WorldHitbox) -> crate::json::J
         JsonValue::num(hb.aabb.max.x),
         JsonValue::num(hb.aabb.max.y),
     ]);
-    JsonValue::obj(vec![
-        ("slot", JsonValue::String(hb.slot_name.clone())),
-        ("attachment", JsonValue::String(hb.attachment_name.clone())),
-        ("aabb", aabb),
-        ("vertices", JsonValue::Array(verts)),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.str("slot", &hb.slot_name); __o.str("attachment", &hb.attachment_name); __o.kv("aabb", aabb); __o.kv("vertices", JsonValue::Array(verts)); __o.finish() }
 }
 
 /// Convert a world-space `Point` socket into structured JSON (shared with WASM API).
 pub fn world_point_to_json(pt: &crate::skeleton::WorldPoint) -> crate::json::JsonValue {
-    use crate::json::JsonValue;
-    JsonValue::obj(vec![
-        ("slot", JsonValue::String(pt.slot_name.clone())),
-        ("attachment", JsonValue::String(pt.attachment_name.clone())),
-        ("x", JsonValue::num(pt.position.x)),
-        ("y", JsonValue::num(pt.position.y)),
-        ("rotation", JsonValue::num(pt.rotation)),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.str("slot", &pt.slot_name); __o.str("attachment", &pt.attachment_name); __o.num("x", pt.position.x); __o.num("y", pt.position.y); __o.num("rotation", pt.rotation); __o.finish() }
 }
 
 /// Single sampled animation frame of evaluated world-space hitboxes and VFX/weapon socket points.
@@ -3369,22 +3338,10 @@ impl ClipHitboxTable {
             .frames
             .iter()
             .map(|f| {
-                JsonValue::obj(vec![
-                    ("frame", JsonValue::int(f.frame as i64)),
-                    ("time", JsonValue::num(f.time)),
-                    ("hitboxes", JsonValue::Array(f.hitboxes.iter().map(world_hitbox_to_json).collect())),
-                    ("points", JsonValue::Array(f.points.iter().map(world_point_to_json).collect())),
-                ])
+                { let mut __o = crate::json::JsonObj::new(); __o.int("frame", f.frame as i64); __o.num("time", f.time); __o.kv("hitboxes", JsonValue::Array(f.hitboxes.iter().map(world_hitbox_to_json).collect())); __o.kv("points", JsonValue::Array(f.points.iter().map(world_point_to_json).collect())); __o.finish() }
             })
             .collect();
-        JsonValue::obj(vec![
-            ("clip", JsonValue::String(self.clip.clone())),
-            ("duration", JsonValue::num(self.duration)),
-            ("fps", JsonValue::num(self.fps)),
-            ("looped", JsonValue::Bool(self.looped)),
-            ("frameCount", JsonValue::int(self.frames.len() as i64)),
-            ("frames", JsonValue::Array(frames_arr)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.str("clip", &self.clip); __o.num("duration", self.duration); __o.num("fps", self.fps); __o.bool("looped", self.looped); __o.int("frameCount", self.frames.len() as i64); __o.kv("frames", JsonValue::Array(frames_arr)); __o.finish() }
     }
 }
 
@@ -3434,10 +3391,7 @@ pub fn extract_frame_hitboxes(
 /// Serialize one or more clip hitbox/socket tables into a single game-engine-ready JSON object.
 pub fn export_hitboxes_json(tables: &[ClipHitboxTable]) -> crate::json::JsonValue {
     use crate::json::JsonValue;
-    JsonValue::obj(vec![(
-        "clips",
-        JsonValue::Array(tables.iter().map(ClipHitboxTable::to_json).collect()),
-    )])
+    { let mut __o = crate::json::JsonObj::new(); __o.kv("clips", JsonValue::Array(tables.iter().map(ClipHitboxTable::to_json).collect())); __o.finish() }
 }
 
 fn scale_skin_geometry(skin: &mut crate::skeleton::Skin, factor: f32) {
@@ -3656,17 +3610,7 @@ fn bake_report_json(
     extra_val: crate::json::JsonValue,
 ) -> crate::json::JsonValue {
     use crate::json::JsonValue;
-    JsonValue::obj(vec![
-        ("clip", JsonValue::String(clip.to_string())),
-        (
-            "bakedBones",
-            JsonValue::Array(baked_bones.iter().cloned().map(JsonValue::String).collect()),
-        ),
-        ("sampledFrames", JsonValue::int(sampled_frames as i64)),
-        ("keyframesBefore", JsonValue::int(before as i64)),
-        ("keyframesAfter", JsonValue::int(after as i64)),
-        (extra_key, extra_val),
-    ])
+    { let mut __o = crate::json::JsonObj::new(); __o.str("clip", clip); __o.kv("bakedBones", JsonValue::Array(baked_bones.iter().cloned().map(JsonValue::String).collect())); __o.int("sampledFrames", sampled_frames as i64); __o.int("keyframesBefore", before as i64); __o.int("keyframesAfter", after as i64); __o.kv(extra_key, extra_val); __o.finish() }
 }
 
 #[inline(never)]
@@ -3979,13 +3923,7 @@ impl MergeClipsReport {
         let to_arr = |v: &[String]| {
             JsonValue::Array(v.iter().cloned().map(JsonValue::String).collect())
         };
-        JsonValue::obj(vec![
-            ("added", to_arr(&self.added)),
-            ("overwritten", to_arr(&self.overwritten)),
-            ("skippedDuplicates", to_arr(&self.skipped_duplicates)),
-            ("skippedBones", to_arr(&self.skipped_bones)),
-            ("totalClips", JsonValue::int(self.total_clips as i64)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.kv("added", to_arr(&self.added)); __o.kv("overwritten", to_arr(&self.overwritten)); __o.kv("skippedDuplicates", to_arr(&self.skipped_duplicates)); __o.kv("skippedBones", to_arr(&self.skipped_bones)); __o.int("totalClips", self.total_clips as i64); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -4158,24 +4096,13 @@ pub struct ProceduralAnimReport {
 impl ProceduralAnimReport {
     pub fn to_json(&self) -> crate::json::JsonValue {
         use crate::json::JsonValue;
-        JsonValue::obj(vec![
-            ("clip", JsonValue::String(self.clip_name.clone())),
-            ("kind", JsonValue::String(self.kind.clone())),
-            ("duration", JsonValue::num(self.duration)),
-            ("amplitude", JsonValue::num(self.amplitude)),
-            ("animatedBoneCount", JsonValue::int(self.animated_bones.len() as i64)),
-            (
-                "animatedBones",
-                JsonValue::Array(
+        { let mut __o = crate::json::JsonObj::new(); __o.str("clip", &self.clip_name); __o.str("kind", &self.kind); __o.num("duration", self.duration); __o.num("amplitude", self.amplitude); __o.int("animatedBoneCount", self.animated_bones.len() as i64); __o.kv("animatedBones", JsonValue::Array(
                     self.animated_bones
                         .iter()
                         .cloned()
                         .map(JsonValue::String)
                         .collect(),
-                ),
-            ),
-            ("keyframes", JsonValue::int(self.keyframe_count as i64)),
-        ])
+                )); __o.int("keyframes", self.keyframe_count as i64); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -4217,14 +4144,53 @@ fn classify_bone_side(lower: &str) -> BoneSide {
     }
 }
 
+#[inline(never)]
 fn has_any_kw(lower: &str, kws: &[&str]) -> bool {
     kws.iter().any(|k| lower.contains(k))
 }
 
-fn sample_periodic_scalar<F: Fn(f32) -> f32>(
+#[inline(never)]
+fn find_pelvis_bone(skel: &SkeletonData) -> usize {
+    skel.bones
+        .iter()
+        .position(|b| {
+            has_any_kw(
+                &b.name.to_ascii_lowercase(),
+                &["pelvis", "hip", "torso", "body", "chest", "spine"],
+            )
+        })
+        .unwrap_or(0)
+}
+
+#[inline(never)]
+fn sample_sine_scalar(
     duration: f32,
     steps: usize,
-    f: F,
+    base: f32,
+    amp: f32,
+    phase_off: f32,
+) -> Vec<ScalarKeyframe> {
+    let steps = steps.max(4);
+    let mut frames = Vec::with_capacity(steps + 1);
+    let v0 = base + amp * phase_off.sin();
+    for i in 0..=steps {
+        let t = duration * (i as f32 / steps as f32);
+        let val = if i == 0 || i == steps {
+            v0
+        } else {
+            let ph = std::f32::consts::TAU * (i as f32 / steps as f32);
+            base + amp * (ph + phase_off).sin()
+        };
+        frames.push(ScalarKeyframe::new(t, val, Curve::Linear));
+    }
+    frames
+}
+
+#[inline(never)]
+fn sample_periodic_scalar(
+    duration: f32,
+    steps: usize,
+    f: &dyn Fn(f32) -> f32,
 ) -> Vec<ScalarKeyframe> {
     let steps = steps.max(4);
     let mut frames = Vec::with_capacity(steps + 1);
@@ -4241,10 +4207,11 @@ fn sample_periodic_scalar<F: Fn(f32) -> f32>(
     frames
 }
 
-fn sample_periodic_vec2<F: Fn(f32) -> (f32, f32)>(
+#[inline(never)]
+fn sample_periodic_vec2(
     duration: f32,
     steps: usize,
-    f: F,
+    f: &dyn Fn(f32) -> (f32, f32),
 ) -> Vec<Vec2Keyframe> {
     let steps = steps.max(4);
     let mut frames = Vec::with_capacity(steps + 1);
@@ -4259,6 +4226,13 @@ fn sample_periodic_vec2<F: Fn(f32) -> (f32, f32)>(
         frames.push(Vec2Keyframe::new(t, x, y, Curve::Linear));
     }
     frames
+}
+
+#[inline(never)]
+fn push_anim_unique(set: &mut Vec<usize>, bi: usize) {
+    if !set.contains(&bi) {
+        set.push(bi);
+    }
 }
 
 /// Collect a bone subtree rooted at `root_bi` as `(bone_index, hop_depth)` pairs in BFS order.
@@ -4339,39 +4313,23 @@ pub fn generate_procedural_clip(
 
     let mut clip = AnimationClip::new(&clip_name, duration, true);
     let mut animated_set: Vec<usize> = Vec::new();
-    let push_anim = |set: &mut Vec<usize>, bi: usize| {
-        if !set.contains(&bi) {
-            set.push(bi);
-        }
-    };
+    let push_anim = push_anim_unique;
 
     match cfg.kind {
         ProceduralAnimKind::Idle => {
-            let mut torso_bi: Option<usize> = None;
-            for (bi, b) in skel.bones.iter().enumerate() {
-                let lower = b.name.to_ascii_lowercase();
-                if torso_bi.is_none()
-                    && has_any_kw(&lower, &["torso", "chest", "body", "spine", "pelvis", "hip"])
-                {
-                    torso_bi = Some(bi);
-                }
-            }
-            let breathe_bi = torso_bi.unwrap_or(0);
+            let breathe_bi = find_pelvis_bone(skel);
             clip.add_translate(
                 breathe_bi,
-                sample_periodic_vec2(duration, steps, |ph| (0.0, 3.0 * amp * ph.sin())),
+                sample_periodic_vec2(duration, steps, &|ph| (0.0, 3.0 * amp * ph.sin())),
             );
             clip.add_scale(
                 breathe_bi,
-                sample_periodic_vec2(duration, steps, |ph| {
+                sample_periodic_vec2(duration, steps, &|ph| {
                     let s = ph.sin();
                     (1.0 + 0.02 * amp * s, 1.0 - 0.015 * amp * s)
                 }),
             );
-            clip.add_rotate(
-                breathe_bi,
-                sample_periodic_scalar(duration, steps, |ph| 1.8 * amp * ph.sin()),
-            );
+            clip.add_rotate(breathe_bi, sample_sine_scalar(duration, steps, 0.0, 1.8 * amp, 0.0));
             push_anim(&mut animated_set, breathe_bi);
 
             for (bi, b) in skel.bones.iter().enumerate() {
@@ -4380,157 +4338,48 @@ pub fn generate_procedural_clip(
                 }
                 let lower = b.name.to_ascii_lowercase();
                 if has_any_kw(&lower, &["head", "neck"]) {
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| 3.2 * amp * (ph - 0.6).sin()),
-                    );
+                    clip.add_rotate(bi, sample_sine_scalar(duration, steps, 0.0, 3.2 * amp, -0.6));
                     push_anim(&mut animated_set, bi);
                 } else if has_any_kw(&lower, &["arm", "shoulder", "hand", "wing"]) {
                     let sign = match classify_bone_side(&lower) {
                         BoneSide::Right => -1.0,
                         _ => 1.0,
                     };
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| {
-                            sign * 4.0 * amp * (ph - 0.9).sin()
-                        }),
-                    );
+                    clip.add_rotate(bi, sample_sine_scalar(duration, steps, 0.0, sign * 4.0 * amp, -0.9));
                     push_anim(&mut animated_set, bi);
                 } else if has_any_kw(&lower, &["hair", "cape", "tail", "ribbon", "scarf"]) {
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| 5.5 * amp * (ph - 1.1).sin()),
-                    );
+                    clip.add_rotate(bi, sample_sine_scalar(duration, steps, 0.0, 5.5 * amp, -1.1));
                     push_anim(&mut animated_set, bi);
                 }
             }
-            // If only breathe_bi was matched and skeleton has additional generic bones, sway children softly
             if animated_set.len() == 1 && skel.bones.len() > 1 {
                 for (bi, _) in skel.bones.iter().enumerate().skip(1) {
-                    let lag = 0.45 * (bi as f32);
                     clip.add_rotate(
                         bi,
-                        sample_periodic_scalar(duration, steps, |ph| 3.0 * amp * (ph - lag).sin()),
+                        sample_sine_scalar(duration, steps, 0.0, 3.0 * amp, -0.45 * bi as f32),
                     );
                     push_anim(&mut animated_set, bi);
                 }
             }
         }
-        ProceduralAnimKind::Walk => {
-            // 1. Pelvis / torso / root double-frequency 2ω vertical bounce
-            let pelvis_bi = skel
-                .bones
-                .iter()
-                .position(|b| {
-                    has_any_kw(
-                        &b.name.to_ascii_lowercase(),
-                        &["pelvis", "hip", "torso", "body", "chest"],
-                    )
-                })
-                .unwrap_or(0);
-            clip.add_translate(
-                pelvis_bi,
-                sample_periodic_vec2(duration, steps, |ph| (0.0, 4.0 * amp * (2.0 * ph).sin())),
-            );
-            clip.add_rotate(
-                pelvis_bi,
-                sample_periodic_scalar(duration, steps, |ph| 3.5 * amp * ph.sin()),
-            );
-            push_anim(&mut animated_set, pelvis_bi);
+        ProceduralAnimKind::Walk | ProceduralAnimKind::Run => {
+            let is_run = matches!(cfg.kind, ProceduralAnimKind::Run);
+            let pelvis_bi = find_pelvis_bone(skel);
+            let bounce_y = if is_run { 7.5 } else { 4.0 } * amp;
+            let p_base = if is_run { -14.0 * amp } else { 0.0 };
+            let p_sway = if is_run { 5.0 } else { 3.5 } * amp;
+            let calf_amp = if is_run { -32.0 } else { -16.0 } * amp;
+            let calf_lag = if is_run { 0.55 } else { 0.65 };
+            let leg_amp = if is_run { 42.0 } else { 26.0 } * amp;
+            let arm_amp = if is_run { 36.0 } else { 20.0 } * amp;
+            let head_base = if is_run { 8.0 * amp } else { 0.0 };
+            let head_sway = if is_run { -3.0 } else { -2.2 } * amp;
 
-            // 2. Legs (strict 180° antiphase L vs R) & Arms (counter-swing opposite to same-side leg)
-            let mut leg_idx_fallback = 0usize;
-            let mut arm_idx_fallback = 0usize;
-            for (bi, b) in skel.bones.iter().enumerate() {
-                if bi == pelvis_bi {
-                    continue;
-                }
-                let lower = b.name.to_ascii_lowercase();
-                if has_any_kw(&lower, &["calf", "shin", "knee", "foot", "ankle"]) {
-                    let side = classify_bone_side(&lower);
-                    let phase_off = match side {
-                        BoneSide::Right => std::f32::consts::PI,
-                        _ => 0.0,
-                    };
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| {
-                            -16.0 * amp * (0.5 - 0.5 * (ph + phase_off - 0.65).cos())
-                        }),
-                    );
-                    push_anim(&mut animated_set, bi);
-                } else if has_any_kw(&lower, &["leg", "thigh"]) {
-                    let phase_off = match classify_bone_side(&lower) {
-                        BoneSide::Left => 0.0,
-                        BoneSide::Right => std::f32::consts::PI,
-                        BoneSide::Center => {
-                            let off = if leg_idx_fallback.is_multiple_of(2) {
-                                0.0
-                            } else {
-                                std::f32::consts::PI
-                            };
-                            leg_idx_fallback += 1;
-                            off
-                        }
-                    };
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| {
-                            26.0 * amp * (ph + phase_off).sin()
-                        }),
-                    );
-                    push_anim(&mut animated_set, bi);
-                } else if has_any_kw(&lower, &["arm", "shoulder", "hand"]) {
-                    let phase_off = match classify_bone_side(&lower) {
-                        BoneSide::Left => std::f32::consts::PI,
-                        BoneSide::Right => 0.0,
-                        BoneSide::Center => {
-                            let off = if arm_idx_fallback.is_multiple_of(2) {
-                                std::f32::consts::PI
-                            } else {
-                                0.0
-                            };
-                            arm_idx_fallback += 1;
-                            off
-                        }
-                    };
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| {
-                            20.0 * amp * (ph + phase_off).sin()
-                        }),
-                    );
-                    push_anim(&mut animated_set, bi);
-                } else if has_any_kw(&lower, &["head", "neck"]) {
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| -2.2 * amp * ph.sin()),
-                    );
-                    push_anim(&mut animated_set, bi);
-                }
-            }
-        }
-        ProceduralAnimKind::Run => {
-            // High-energy sprint cycle: forward torso lean, stronger 2ω airborne bounce & wide antiphase stride
-            let pelvis_bi = skel
-                .bones
-                .iter()
-                .position(|b| {
-                    has_any_kw(
-                        &b.name.to_ascii_lowercase(),
-                        &["pelvis", "hip", "torso", "body", "chest"],
-                    )
-                })
-                .unwrap_or(0);
             clip.add_translate(
                 pelvis_bi,
-                sample_periodic_vec2(duration, steps, |ph| (0.0, 7.5 * amp * (2.0 * ph).sin())),
+                sample_periodic_vec2(duration, steps, &|ph| (0.0, bounce_y * (2.0 * ph).sin())),
             );
-            clip.add_rotate(
-                pelvis_bi,
-                sample_periodic_scalar(duration, steps, |ph| -14.0 * amp + 5.0 * amp * ph.sin()),
-            );
+            clip.add_rotate(pelvis_bi, sample_sine_scalar(duration, steps, p_base, p_sway, 0.0));
             push_anim(&mut animated_set, pelvis_bi);
 
             let mut leg_idx_fb = 0usize;
@@ -4540,11 +4389,8 @@ pub fn generate_procedural_clip(
                     continue;
                 }
                 let lower = b.name.to_ascii_lowercase();
-                if has_any_kw(&lower, &["torso", "chest", "spine"]) {
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| -10.0 * amp + 4.0 * amp * ph.sin()),
-                    );
+                if is_run && has_any_kw(&lower, &["torso", "chest", "spine"]) {
+                    clip.add_rotate(bi, sample_sine_scalar(duration, steps, -10.0 * amp, 4.0 * amp, 0.0));
                     push_anim(&mut animated_set, bi);
                 } else if has_any_kw(&lower, &["calf", "shin", "knee", "foot", "ankle"]) {
                     let phase_off = match classify_bone_side(&lower) {
@@ -4553,8 +4399,8 @@ pub fn generate_procedural_clip(
                     };
                     clip.add_rotate(
                         bi,
-                        sample_periodic_scalar(duration, steps, |ph| {
-                            -32.0 * amp * (0.5 - 0.5 * (ph + phase_off - 0.55).cos())
+                        sample_periodic_scalar(duration, steps, &|ph| {
+                            calf_amp * (0.5 - 0.5 * (ph + phase_off - calf_lag).cos())
                         }),
                     );
                     push_anim(&mut animated_set, bi);
@@ -4568,10 +4414,7 @@ pub fn generate_procedural_clip(
                             off
                         }
                     };
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| 42.0 * amp * (ph + phase_off).sin()),
-                    );
+                    clip.add_rotate(bi, sample_sine_scalar(duration, steps, 0.0, leg_amp, phase_off));
                     push_anim(&mut animated_set, bi);
                 } else if has_any_kw(&lower, &["arm", "shoulder", "hand"]) {
                     let phase_off = match classify_bone_side(&lower) {
@@ -4583,16 +4426,10 @@ pub fn generate_procedural_clip(
                             off
                         }
                     };
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| 36.0 * amp * (ph + phase_off).sin()),
-                    );
+                    clip.add_rotate(bi, sample_sine_scalar(duration, steps, 0.0, arm_amp, phase_off));
                     push_anim(&mut animated_set, bi);
                 } else if has_any_kw(&lower, &["head", "neck"]) {
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| 8.0 * amp - 3.0 * amp * ph.sin()),
-                    );
+                    clip.add_rotate(bi, sample_sine_scalar(duration, steps, head_base, head_sway, 0.0));
                     push_anim(&mut animated_set, bi);
                 }
             }
@@ -4600,16 +4437,7 @@ pub fn generate_procedural_clip(
         ProceduralAnimKind::Jump => {
             // 3-phase Disney squash-and-stretch jump: anticipation crouch -> airborne stretch -> landing cushion
             clip.looped = false;
-            let pelvis_bi = skel
-                .bones
-                .iter()
-                .position(|b| {
-                    has_any_kw(
-                        &b.name.to_ascii_lowercase(),
-                        &["pelvis", "hip", "torso", "body", "chest"],
-                    )
-                })
-                .unwrap_or(0);
+            let pelvis_bi = find_pelvis_bone(skel);
             let t = |f: f32| duration * f;
             clip.add_translate(
                 pelvis_bi,
@@ -4679,16 +4507,7 @@ pub fn generate_procedural_clip(
             // 3-phase strike: windup anticipation -> explosive slash (+ "hit" event) -> follow-through recovery
             clip.looped = false;
             let t = |f: f32| duration * f;
-            let torso_bi = skel
-                .bones
-                .iter()
-                .position(|b| {
-                    has_any_kw(
-                        &b.name.to_ascii_lowercase(),
-                        &["torso", "chest", "body", "spine", "pelvis"],
-                    )
-                })
-                .unwrap_or(0);
+            let torso_bi = find_pelvis_bone(skel);
             clip.add_rotate(
                 torso_bi,
                 vec![
@@ -4759,10 +4578,7 @@ pub fn generate_procedural_clip(
                 for (bi, depth) in chain {
                     let deg = (12.0 * amp * (1.0 + 0.35 * depth as f32)).min(55.0);
                     let lag = (depth as f32) * phase_lag;
-                    clip.add_rotate(
-                        bi,
-                        sample_periodic_scalar(duration, steps, |ph| deg * (ph - lag).sin()),
-                    );
+                    clip.add_rotate(bi, sample_sine_scalar(duration, steps, 0.0, deg, -lag));
                     push_anim(&mut animated_set, bi);
                 }
             }
@@ -4845,17 +4661,7 @@ impl PruneReport {
         let to_arr = |v: &[String]| {
             JsonValue::Array(v.iter().cloned().map(JsonValue::String).collect())
         };
-        JsonValue::obj(vec![
-            ("bonesBefore", JsonValue::int(self.bones_before as i64)),
-            ("bonesAfter", JsonValue::int(self.bones_after as i64)),
-            ("slotsBefore", JsonValue::int(self.slots_before as i64)),
-            ("slotsAfter", JsonValue::int(self.slots_after as i64)),
-            ("eventsBefore", JsonValue::int(self.events_before as i64)),
-            ("eventsAfter", JsonValue::int(self.events_after as i64)),
-            ("removedBones", to_arr(&self.removed_bones)),
-            ("removedSlots", to_arr(&self.removed_slots)),
-            ("removedEvents", to_arr(&self.removed_events)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.int("bonesBefore", self.bones_before as i64); __o.int("bonesAfter", self.bones_after as i64); __o.int("slotsBefore", self.slots_before as i64); __o.int("slotsAfter", self.slots_after as i64); __o.int("eventsBefore", self.events_before as i64); __o.int("eventsAfter", self.events_after as i64); __o.kv("removedBones", to_arr(&self.removed_bones)); __o.kv("removedSlots", to_arr(&self.removed_slots)); __o.kv("removedEvents", to_arr(&self.removed_events)); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
@@ -4875,6 +4681,91 @@ impl PruneReport {
 /// animations, and descendants — never touching root or live ancestor chains), empty slots (zero
 /// attachments across all skins/timelines/clippings/paths/warp targets), and unused `EventData`
 /// definitions, accurately remapping all bone, slot, weight, constraint, and timeline indices.
+#[inline(never)]
+pub(crate) fn collect_used_bones(rig: &RigAsset, mark_all_parents: bool) -> Vec<bool> {
+    use crate::skeleton::Attachment;
+    let n = rig.skeleton.bones.len();
+    let mut used = vec![false; n];
+    let mark = |used: &mut [bool], bi: usize| {
+        if let Some(u) = used.get_mut(bi) {
+            *u = true;
+        }
+    };
+    mark(&mut used, 0);
+    if mark_all_parents {
+        for b in &rig.skeleton.bones {
+            if let Some(pi) = b.parent {
+                mark(&mut used, pi);
+            }
+        }
+    }
+    for s in &rig.skeleton.slots {
+        mark(&mut used, s.bone_index);
+    }
+    for skin in std::iter::once(&rig.skeleton.default_skin).chain(rig.skeleton.skins.iter()) {
+        for att in skin.attachments.values() {
+            let ws: &[Vec<crate::skeleton::BoneWeight>] = match att {
+                Attachment::Mesh(m) => &m.weights,
+                Attachment::BoundingBox(bb) => &bb.weights,
+                Attachment::Clipping(c) => &c.weights,
+                _ => &[],
+            };
+            for vw in ws {
+                for bw in vw {
+                    mark(&mut used, bw.bone_index);
+                }
+            }
+        }
+    }
+    for ik in &rig.constraints.ik {
+        for &bi in &ik.bones { mark(&mut used, bi); }
+        mark(&mut used, ik.target_bone);
+    }
+    for fb in &rig.constraints.fabrik {
+        for &bi in &fb.bones { mark(&mut used, bi); }
+        mark(&mut used, fb.target_bone);
+    }
+    for tc in &rig.constraints.transform {
+        for &bi in &tc.bones { mark(&mut used, bi); }
+        mark(&mut used, tc.target_bone);
+    }
+    for pc in &rig.constraints.path {
+        for &bi in &pc.bones { mark(&mut used, bi); }
+    }
+    for ph in &rig.constraints.physics {
+        mark(&mut used, ph.bone_index);
+    }
+    for ch in &rig.physics_chains {
+        for &bi in &ch.bones { mark(&mut used, bi); }
+        for cap in &ch.colliders { mark(&mut used, cap.bone_index); }
+    }
+    for g in &rig.skeleton.param_rig.grids {
+        for kf in &g.cells {
+            for bd in &kf.bone_deltas {
+                if let Some(bi) = rig.skeleton.find_bone(&bd.bone_name) {
+                    mark(&mut used, bi);
+                }
+            }
+        }
+    }
+    for clip in &rig.animations {
+        for tl in &clip.bone_rotate { mark(&mut used, tl.bone_index); }
+        for tl in &clip.bone_translate { mark(&mut used, tl.bone_index); }
+        for tl in &clip.bone_scale { mark(&mut used, tl.bone_index); }
+        for tl in &clip.bone_shear { mark(&mut used, tl.bone_index); }
+    }
+    if !mark_all_parents {
+        for bi in (0..n).rev() {
+            if used.get(bi).copied().unwrap_or(false)
+                && let Some(pi) = rig.skeleton.bones.get(bi).and_then(|b| b.parent)
+            {
+                mark(&mut used, pi);
+            }
+        }
+    }
+    used
+}
+
 pub fn prune_rig_assets(rig: &RigAsset, opts: PruneOptions) -> (RigAsset, PruneReport) {
     use crate::skeleton::Attachment;
 
@@ -4981,100 +4872,7 @@ pub fn prune_rig_assets(rig: &RigAsset, opts: PruneOptions) -> (RigAsset, PruneR
     // 2. Prune dead leaf bones (preserving root, every referenced bone, and all their ancestors)
     if opts.prune_dead_bones && !out.skeleton.bones.is_empty() {
         let n = out.skeleton.bones.len();
-        let mut used = vec![false; n];
-        if let Some(r) = used.first_mut() {
-            *r = true;
-        }
-        let mark = |used: &mut [bool], bi: usize| {
-            if let Some(u) = used.get_mut(bi) {
-                *u = true;
-            }
-        };
-
-        for s in &out.skeleton.slots {
-            mark(&mut used, s.bone_index);
-        }
-        for skin in std::iter::once(&out.skeleton.default_skin).chain(out.skeleton.skins.iter()) {
-            for att in skin.attachments.values() {
-                let ws: &[Vec<crate::skeleton::BoneWeight>] = match att {
-                    Attachment::Mesh(m) => &m.weights,
-                    Attachment::BoundingBox(bb) => &bb.weights,
-                    Attachment::Clipping(c) => &c.weights,
-                    _ => &[],
-                };
-                for vw in ws {
-                    for bw in vw {
-                        mark(&mut used, bw.bone_index);
-                    }
-                }
-            }
-        }
-        for ik in &out.constraints.ik {
-            for &bi in &ik.bones {
-                mark(&mut used, bi);
-            }
-            mark(&mut used, ik.target_bone);
-        }
-        for fb in &out.constraints.fabrik {
-            for &bi in &fb.bones {
-                mark(&mut used, bi);
-            }
-            mark(&mut used, fb.target_bone);
-        }
-        for tc in &out.constraints.transform {
-            for &bi in &tc.bones {
-                mark(&mut used, bi);
-            }
-            mark(&mut used, tc.target_bone);
-        }
-        for pc in &out.constraints.path {
-            for &bi in &pc.bones {
-                mark(&mut used, bi);
-            }
-        }
-        for ph in &out.constraints.physics {
-            mark(&mut used, ph.bone_index);
-        }
-        for ch in &out.physics_chains {
-            for &bi in &ch.bones {
-                mark(&mut used, bi);
-            }
-            for cap in &ch.colliders {
-                mark(&mut used, cap.bone_index);
-            }
-        }
-        for g in &out.skeleton.param_rig.grids {
-            for kf in &g.cells {
-                for bd in &kf.bone_deltas {
-                    if let Some(bi) = out.skeleton.find_bone(&bd.bone_name) {
-                        mark(&mut used, bi);
-                    }
-                }
-            }
-        }
-        for clip in &out.animations {
-            for tl in &clip.bone_rotate {
-                mark(&mut used, tl.bone_index);
-            }
-            for tl in &clip.bone_translate {
-                mark(&mut used, tl.bone_index);
-            }
-            for tl in &clip.bone_scale {
-                mark(&mut used, tl.bone_index);
-            }
-            for tl in &clip.bone_shear {
-                mark(&mut used, tl.bone_index);
-            }
-        }
-
-        // Ancestor closure: every kept bone's parent chain must stay alive
-        for bi in (0..n).rev() {
-            if used.get(bi).copied().unwrap_or(false)
-                && let Some(pi) = out.skeleton.bones.get(bi).and_then(|b| b.parent)
-            {
-                mark(&mut used, pi);
-            }
-        }
+        let used = collect_used_bones(&out, false);
 
         let mut bone_remap: Vec<Option<usize>> = vec![None; n];
         let mut new_bones = Vec::with_capacity(n);
@@ -6326,13 +6124,7 @@ pub struct RenameReport {
 
 impl RenameReport {
     pub fn to_json(&self) -> crate::json::JsonValue {
-        use crate::json::JsonValue;
-        JsonValue::obj(vec![
-            ("bonesRenamed", JsonValue::int(self.bones_renamed as i64)),
-            ("slotsRenamed", JsonValue::int(self.slots_renamed as i64)),
-            ("clipsRenamed", JsonValue::int(self.clips_renamed as i64)),
-            ("skinsRenamed", JsonValue::int(self.skins_renamed as i64)),
-        ])
+        { let mut __o = crate::json::JsonObj::new(); __o.int("bonesRenamed", self.bones_renamed as i64); __o.int("slotsRenamed", self.slots_renamed as i64); __o.int("clipsRenamed", self.clips_renamed as i64); __o.int("skinsRenamed", self.skins_renamed as i64); __o.finish() }
     }
 
     pub fn format_human(&self) -> String {
